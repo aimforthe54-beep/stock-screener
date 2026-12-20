@@ -21,7 +21,7 @@ CONFIG = {
     "MIN_VOL_20D": 300_000,        # 共通：20日平均出来高の下限
     "MIN_VOL_SELLCLIMAX": 500_000, # セリクラ用：20日平均出来高の下限
     "MAX_DAYS_TO_COVER": 3.0,      # 買い残消化日数の上限
-    "CHUNK_SIZE": 500,             # yfinance一括取得銘柄数
+    "CHUNK_SIZE": 200,             # yfinance一括取得銘柄数（安定性重視で200）
 }
 
 WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL")
@@ -57,6 +57,7 @@ def get_prime_tickers() -> dict[str, str]:
                     if len(v) == 4 and v.isdigit():
                         tickers[f"{v}.T"] = vals[i + 1] if i + 1 < len(vals) else ""
                         break
+        print(f"プライム銘柄取得数: {len(tickers)}件")
         return tickers
     except Exception as e:
         print(f"[Error] 銘柄一覧取得失敗: {e}")
@@ -112,6 +113,7 @@ def get_margin_data() -> tuple[dict, dict]:
 
         curr = parse_excel(links[0]) if len(links) >= 1 else {}
         prev = parse_excel(links[1]) if len(links) >= 2 else {}
+        print(f"信用残データ取得数: 当週{len(curr)}件 / 前週{len(prev)}件")
         return curr, prev
     except Exception as e:
         print(f"[Error] 信用残取得失敗: {e}")
@@ -276,6 +278,10 @@ def send_discord(sections: list[str]) -> None:
 
 def main() -> None:
     tickers = get_prime_tickers()
+    if not tickers:
+        print("銘柄リストが空のため終了します")
+        return
+
     curr_m, prev_m = get_margin_data()
     codes = list(tickers.keys())
 
@@ -285,12 +291,19 @@ def main() -> None:
     for i in range(0, len(codes), chunk_size):
         chunk = codes[i : i + chunk_size]
         data = yf.download(chunk, period="10y", group_by="ticker", threads=True, progress=False)
+        if data is None or data.empty:
+            continue
 
+        is_multi = isinstance(data.columns, pd.MultiIndex)
         for code in chunk:
             try:
-                if code not in data.columns.levels[0]:
-                    continue
-                df = data[code].dropna()
+                if is_multi:
+                    if code not in data.columns.get_level_values(0):
+                        continue
+                    df = data[code].dropna()
+                else:
+                    df = data.dropna()
+
                 analyze_stock(code, tickers[code], df, curr_m, prev_m, results)
             except Exception:
                 continue
