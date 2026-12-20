@@ -143,7 +143,7 @@ def main() -> None:
         print(f"2. 株価取得中 ({i+1}〜{min(i+chunk_size, len(codes))}件)...", end=" ", flush=True)
         data = yf.download(
             chunk,
-            period="3mo",
+            period="6mo",
             group_by="ticker",
             threads=True,
             progress=False,
