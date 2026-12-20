@@ -6,7 +6,7 @@ from bs4 import BeautifulSoup
 
 WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL")
 HEADERS = {"User-Agent": "Mozilla/5.0"}
-BASE = "https://jpx.co.jp"
+BASE = "https://" + "w" * 3 + ".jpx.co.jp"
 
 def get_prime_tickers():
     try:
