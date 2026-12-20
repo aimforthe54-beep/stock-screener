@@ -64,6 +64,12 @@ def check_po(df):
     m5, m25, m75 = c.rolling(5).mean(), c.rolling(25).mean(), c.rolling(75).mean()
     return bool((c.iloc[-1] > m5.iloc[-1] > m25.iloc[-1] > m75.iloc[-1]) and (m5.iloc[-1] > m5.iloc[-2]) and (m25.iloc[-1] > m25.iloc[-2]) and (m75.iloc[-1] > m75.iloc[-2]))
 
+def check_rev_po(df):
+    if len(df) < 76: return False
+    c = df["Close"]
+    m5, m25, m75 = c.rolling(5).mean(), c.rolling(25).mean(), c.rolling(75).mean()
+    return bool((c.iloc[-1] < m5.iloc[-1] < m25.iloc[-1] < m75.iloc[-1]) and (m5.iloc[-1] < m5.iloc[-2]) and (m25.iloc[-1] < m25.iloc[-2]) and (m75.iloc[-1] < m75.iloc[-2]))
+
 def main():
     tickers = get_prime_tickers()
     curr_m, prev_m = get_margin_data()
@@ -100,7 +106,7 @@ def main():
                 v_spike3 = float(vs.iloc[-3:].max()) / v20
                 v_spike5 = float(vs.iloc[-5:].max()) / v20
                 is_rebound_bar = (cl > op) or ((cl - lo) > (hi - cl))
-                if v20 >= 500_000 and (kairi <= -8.0 or lo <= float(bbl.iloc[-1])) and v_spike3 >= 1.8 and is_rebound_bar:
+                if v20 >= 500_000 and check_rev_po(df) and (kairi <= -10.0) and (lo <= float(bbl.iloc[-1])) and v_spike3 >= 1.8 and is_rebound_bar:
                     m_info = f" / 買残{mcp:.1f}%" if mcp is not None else ""
                     sc_l.append(f"・{name} ({sc})：{cl:,.0f}円 (乖離{kairi:.1f}%{m_info})")
                 if dtc is not None and dtc > 3.0: continue
@@ -126,7 +132,7 @@ def main():
         f"【順張り】日・週・月足 フルPO（{len(po)}件）\n" + ("\n".join(po[:15]) if po else "・該当なし"),
         f"【押し目】3日内MA25タッチ＋5MA上抜け（{len(ma25_l)}件）\n" + ("\n".join(ma25_l[:15]) if ma25_l else "・該当なし"),
         f"【初動】BBスクイーズ＋MACD反転（{len(bb_l)}件）\n" + ("\n".join(bb_l[:15]) if bb_l else "・該当なし"),
-        f"【セリクラ】出来高50万超×急落×底打ち反発（{len(sc_l)}件）\n" + ("\n".join(sc_l[:15]) if sc_l else "・該当なし"),
+        f"【セリクラ】逆PO×乖離-10%超×大出来高×底打ち（{len(sc_l)}件）\n" + ("\n".join(sc_l[:15]) if sc_l else "・該当なし"),
         f"【踏み上げ】売り長or倍率4倍以下で需給急良化（{len(sqz_m_l)}件）\n" + ("\n".join(sqz_m_l[:15]) if sqz_m_l else "・該当なし"),
     ]
     if WEBHOOK_URL:
