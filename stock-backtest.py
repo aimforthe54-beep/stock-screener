@@ -17,15 +17,16 @@ from bs4 import BeautifulSoup
 CONFIG = {
     "MAX_BUDGET": 1_000_000,
     "MIN_TURNOVER_20D": 500_000_000,
-    "LOOKBACK_START": 10,  # 10営業日前（約2週間前）
+    "LOOKBACK_START": 20,  # 20営業日前（約1ヶ月前）
     "LOOKBACK_END": 5,     # 5営業日前（約1週間前）
-    "MAX_WORKERS": 10,     # 同時接続数を10に制限してブロック回避
+    "MAX_WORKERS": 10,
 }
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 }
 JPX_BASE = "https://" + "w" * 3 + ".jpx.co.jp"
+YF_API_BASE = "https://query1.finance." + "https://yahoo.com"
 
 def get_prime_tickers() -> dict[str, str]:
     url = f"{JPX_BASE}/markets/statistics-equities/misc/01.html"
@@ -55,8 +56,7 @@ def get_prime_tickers() -> dict[str, str]:
     return tickers
 
 def fetch_chart_direct(code: str) -> pd.DataFrame | None:
-    """yfinanceを使わずYahoo FinanceのAPIから直接JSONを取得（厳密なタイムアウト保証）"""
-    url = f"https://yahoo.com{code}?range=3mo&interval=1d"
+    url = f"{YF_API_BASE}/{code}?range=3mo&interval=1d"
     try:
         res = requests.get(url, headers=HEADERS, timeout=8)
         if res.status_code != 200:
@@ -124,11 +124,11 @@ def check_past_rsi_hits(code: str, name: str, df: pd.DataFrame) -> list[dict]:
             continue
 
         is_rebound = (cl > op) or ((cl - lo) > (hi - cl))
-        is_slope_improving = (s_now > s_3d) and (s_now >= -0.3)
+        is_slope_improving = (s_now > s_3d) and (s_now >= -0.6)
 
         if (
             is_slope_improving
-            and r_prev <= 35.0
+            and r_prev <= 40.0
             and r_now > r_prev
             and cl > op
             and is_rebound
@@ -171,7 +171,7 @@ def main() -> None:
                 print(f"2. 進捗: {idx}/{len(items)}銘柄完了 ({time.time() - start:.1f}秒)", flush=True)
 
     all_hits.sort(key=lambda x: (x["date"], x["code"]))
-    print(f"\n■ 過去2週間〜1週間前のRSI底打ち該当銘柄（計 {len(all_hits)} 件 / 処理 {time.time() - start:.1f}秒）\n", flush=True)
+    print(f"\n■ 過去1ヶ月〜1週間前のRSI底打ち該当銘柄（計 {len(all_hits)} 件 / 処理 {time.time() - start:.1f}秒）\n", flush=True)
 
     if not all_hits:
         print("該当銘柄はありませんでした。", flush=True)
