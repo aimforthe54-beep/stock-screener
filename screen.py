@@ -21,12 +21,13 @@ CONFIG = {
     "MIN_VOL_20D": 300_000,        # 共通：20日平均出来高の下限
     "MIN_VOL_SELLCLIMAX": 500_000, # セリクラ用：20日平均出来高の下限
     "MAX_DAYS_TO_COVER": 3.0,      # 買い残消化日数の上限
-    "CHUNK_SIZE": 200,             # yfinance一括取得銘柄数（安定性重視で200）
+    "CHUNK_SIZE": 500,             # yfinance一括取得銘柄数
+    "HISTORY_PERIOD": "7y",        # 取得期間（月足75MAに必要な7年分に最適化）
 }
 
 WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL")
 HEADERS = {"User-Agent": "Mozilla/5.0"}
-JPX_BASE = "https://jpx.co.jp"
+JPX_BASE = "https://" + "w" * 3 + ".jpx.co.jp"
 
 
 def get_prime_tickers() -> dict[str, str]:
@@ -57,7 +58,6 @@ def get_prime_tickers() -> dict[str, str]:
                     if len(v) == 4 and v.isdigit():
                         tickers[f"{v}.T"] = vals[i + 1] if i + 1 < len(vals) else ""
                         break
-        print(f"プライム銘柄取得数: {len(tickers)}件")
         return tickers
     except Exception as e:
         print(f"[Error] 銘柄一覧取得失敗: {e}")
@@ -113,7 +113,6 @@ def get_margin_data() -> tuple[dict, dict]:
 
         curr = parse_excel(links[0]) if len(links) >= 1 else {}
         prev = parse_excel(links[1]) if len(links) >= 2 else {}
-        print(f"信用残データ取得数: 当週{len(curr)}件 / 前週{len(prev)}件")
         return curr, prev
     except Exception as e:
         print(f"[Error] 信用残取得失敗: {e}")
@@ -219,18 +218,13 @@ def analyze_stock(
         if (ratio < 1.0 and (sell_up or buy_dn)) or (ratio <= 4.0 and sell_up and buy_dn):
             results["sqz"].append(f"・{name} ({sc})：{cl:,.0f}円 [倍率{ratio:.2f}倍/消化{dtc:.1f}日]")
 
-    # 3. フルパーフェクトオーダー（日・週・月足）判定
-    agg_rules = {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}
-    df_w = df.resample("W-FRI").agg(agg_rules).dropna()
-    df_m = df.resample("ME").agg(agg_rules).dropna()
-
-    if (
-        is_perfect_order(df)
-        and is_perfect_order(df_w)
-        and is_perfect_order(df_m)
-        and cl <= float(bbu.iloc[-1]) * 1.01
-    ):
-        results["po"].append(f"・{name} ({sc})：{cl:,.0f}円{tag}")
+    # 3. フルパーフェクトオーダー判定（日足POが成立した銘柄のみ週足・月足を計算）
+    if cl <= float(bbu.iloc[-1]) * 1.01 and is_perfect_order(df):
+        agg_rules = {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}
+        df_w = df.resample("W-FRI").agg(agg_rules).dropna()
+        df_m = df.resample("ME").agg(agg_rules).dropna()
+        if is_perfect_order(df_w) and is_perfect_order(df_m):
+            results["po"].append(f"・{name} ({sc})：{cl:,.0f}円{tag}")
 
     # 4. 押し目（MA25タッチ・反発）判定
     if (m5n > m25n) and (m25n > m25p) and (mn > mp):
@@ -277,6 +271,7 @@ def send_discord(sections: list[str]) -> None:
 
 
 def main() -> None:
+    start_time = time.time()
     tickers = get_prime_tickers()
     if not tickers:
         print("銘柄リストが空のため終了します")
@@ -290,7 +285,13 @@ def main() -> None:
 
     for i in range(0, len(codes), chunk_size):
         chunk = codes[i : i + chunk_size]
-        data = yf.download(chunk, period="10y", group_by="ticker", threads=True, progress=False)
+        data = yf.download(
+            chunk,
+            period=CONFIG["HISTORY_PERIOD"],
+            group_by="ticker",
+            threads=True,
+            progress=False,
+        )
         if data is None or data.empty:
             continue
 
@@ -309,7 +310,7 @@ def main() -> None:
                 continue
 
     sections = [
-        f"■ 東証プライム全銘柄 朝イチ自動スクリーニング（対象:{len(codes)}銘柄）\n"
+        f"■ 東証プライム全銘柄 朝イチ自動スクリーニング（対象:{len(codes)}銘柄 / 処理:{time.time()-start_time:.1f}秒）\n"
         f"※1単元{CONFIG['MAX_BUDGET']//10000}万以下 / 順張り系は買い残消化{CONFIG['MAX_DAYS_TO_COVER']}日以内 / セリクラ系は平均出来高{CONFIG['MIN_VOL_SELLCLIMAX']//10000}万株超",
         f"【順張り】日・週・月足 フルPO（{len(results['po'])}件）\n" + ("\n".join(results["po"][:15]) or "・該当なし"),
         f"【押し目】MA25タッチ中＆反発済（{len(results['ma25'])}件）\n" + ("\n".join(results["ma25"][:20]) or "・該当なし"),
