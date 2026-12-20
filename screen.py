@@ -30,7 +30,6 @@ WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL")
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 JPX_BASE = "https://" + "w" * 3 + ".jpx.co.jp"
 
-
 def get_prime_tickers() -> dict[str, str]:
     try:
         url = f"{JPX_BASE}/markets/statistics-equities/misc/01.html"
@@ -62,7 +61,6 @@ def get_prime_tickers() -> dict[str, str]:
     except Exception as e:
         print(f"[Error] 銘柄一覧取得失敗: {e}")
         return {}
-
 
 def parse_margin_excel(file_url: str) -> dict[str, tuple[float, float | None]]:
     content = requests.get(file_url, headers=HEADERS, timeout=20).content
@@ -103,7 +101,6 @@ def parse_margin_excel(file_url: str) -> dict[str, tuple[float, float | None]]:
                 out[f"{code}.T"] = (float(bv), float(sv) if pd.notna(sv) else None)
     return out
 
-
 def get_margin_data() -> tuple[dict, dict]:
     try:
         url = f"{JPX_BASE}/markets/statistics-equities/margin/04.html"
@@ -123,7 +120,6 @@ def get_margin_data() -> tuple[dict, dict]:
     except Exception as e:
         print(f"[Error] 信用残取得失敗: {e}")
         return {}, {}
-
 
 def is_perfect_order(df: pd.DataFrame, reverse: bool = False) -> bool:
     if len(df) < 76:
@@ -147,7 +143,6 @@ def is_perfect_order(df: pd.DataFrame, reverse: bool = False) -> bool:
         and (ma25.iloc[-1] < ma25.iloc[-2])
         and (ma75.iloc[-1] < ma75.iloc[-2])
     )
-
 
 def calc_indicators(
     df: pd.DataFrame,
@@ -211,6 +206,8 @@ def calc_indicators(
     ma5_now = float(ma5.iloc[-1])
     ma25_now = float(ma25.iloc[-1])
     ma25_prev = float(ma25.iloc[-2])
+    ma25_3d = float(ma25.iloc[-4])
+    ma25_4d = float(ma25.iloc[-5])
 
     return {
         "open": open_p,
@@ -233,6 +230,7 @@ def calc_indicators(
         "ma25_now": ma25_now,
         "ma25_prev": ma25_prev,
         "ma25_slope": ((ma25_now - ma25_prev) / ma25_prev) * 100,
+        "ma25_slope_3d": ((ma25_3d - ma25_4d) / ma25_4d) * 100,
         "kairi_25": ((close_p - ma25_now) / ma25_now) * 100,
         "bb_upper_now": float(bb_upper.iloc[-1]),
         "bb_lower_now": float(bb_lower.iloc[-1]),
@@ -270,7 +268,6 @@ def check_sell_climax(
     elif kairi <= -10.0:
         results["sc"].append(f"・{label}：{cl:,.0f}円 (乖離{kairi:.1f}%{m_info})")
 
-
 def check_squeeze(ind: dict[str, Any], label: str, results: dict[str, list[str]]) -> None:
     ratio = ind["margin_ratio"]
     if ratio is None or ind["close"] <= ind["ma25_now"] or ind["vol_spike_5d"] < 1.3:
@@ -293,7 +290,6 @@ def check_squeeze(ind: dict[str, Any], label: str, results: dict[str, list[str]]
         cl = ind["close"]
         results["sqz"].append(f"・{label}：{cl:,.0f}円 [倍率{ratio:.2f}倍/消化{dtc_str}日]")
 
-
 def check_full_po(
     df: pd.DataFrame, ind: dict[str, Any], label: str, tag: str, results: dict[str, list[str]]
 ) -> None:
@@ -307,7 +303,6 @@ def check_full_po(
     if is_perfect_order(df_w) and is_perfect_order(df_m):
         cl = ind["close"]
         results["po"].append(f"・{label}：{cl:,.0f}円{tag}")
-
 
 def check_pullback_ma25(
     ind: dict[str, Any], label: str, tag: str, results: dict[str, list[str]]
@@ -325,7 +320,6 @@ def check_pullback_ma25(
     elif is_touch_now:
         results["ma25"].append(f"・[タッチ中]{label}：{cl:,.0f}円 (MA25:{ma25:,.0f}){tag}")
 
-
 def check_bb_squeeze_macd(
     ind: dict[str, Any], label: str, tag: str, results: dict[str, list[str]]
 ) -> None:
@@ -339,7 +333,6 @@ def check_bb_squeeze_macd(
         cl = ind["close"]
         results["bb"].append(f"・{label}：{cl:,.0f}円{tag}")
 
-
 def check_new_high_breakout(
     ind: dict[str, Any], label: str, tag: str, results: dict[str, list[str]]
 ) -> None:
@@ -352,21 +345,27 @@ def check_new_high_breakout(
     ):
         results["nh"].append(f"・{label}：{cl:,.0f}円{tag}")
 
-
 def check_rsi_rebound(
     ind: dict[str, Any], label: str, tag: str, results: dict[str, list[str]]
 ) -> None:
     cl = ind["close"]
+    slope_now = ind["ma25_slope"]
+    slope_3d = ind["ma25_slope_3d"]
+
+    is_slope_improving = (slope_now > slope_3d) and (slope_now >= -0.3)
+
     if (
-        ind["rsi_prev"] <= 32.0
+        is_slope_improving
+        and ind["rsi_prev"] <= 35.0
         and ind["rsi_now"] > ind["rsi_prev"]
         and cl > ind["open"]
         and ind["is_rebound_bar"]
     ):
         r_prev = ind["rsi_prev"]
         r_now = ind["rsi_now"]
-        results["rsi"].append(f"・{label}：{cl:,.0f}円 (RSI:{r_prev:.1f}→{r_now:.1f}){tag}")
-
+        results["rsi"].append(
+            f"・{label}：{cl:,.0f}円 (RSI:{r_prev:.1f}→{r_now:.1f} / 25MA傾き:{slope_now:+.2f}%){tag}"
+        )
 
 def analyze_stock(
     code: str,
@@ -397,7 +396,6 @@ def analyze_stock(
     check_new_high_breakout(ind, label, tag, results)
     check_rsi_rebound(ind, label, tag, results)
 
-
 def send_discord(sections: list[str]) -> None:
     if not WEBHOOK_URL:
         print("\n\n".join(sections))
@@ -419,7 +417,6 @@ def send_discord(sections: list[str]) -> None:
 
     if buffer:
         requests.post(WEBHOOK_URL, json={"content": buffer}, timeout=15)
-
 
 def main() -> None:
     start_time = time.time()
@@ -474,14 +471,13 @@ def main() -> None:
         f"【押し目】MA25タッチ中＆反発済（{len(results['ma25'])}件）\n" + ("\n".join(results["ma25"][:20]) or "・該当なし"),
         f"【初動】BBスクイーズ＋MACD反転（{len(results['bb'])}件）\n" + ("\n".join(results["bb"][:15]) or "・該当なし"),
         f"【新高値】52週高値ブレイク×当日出来高急増（{len(results['nh'])}件）\n" + ("\n".join(results["nh"][:15]) or "・該当なし"),
-        f"【RSI底打ち】RSI32以下反転×陽線（{len(results['rsi'])}件）\n" + ("\n".join(results["rsi"][:15]) or "・該当なし"),
+        f"【RSI底打ち】RSI35以下反転×25MA傾き改善（{len(results['rsi'])}件）\n" + ("\n".join(results["rsi"][:15]) or "・該当なし"),
         f"【セリクラ】逆PO×乖離-10%超×大出来高×底打ち（{len(results['sc'])}件）\n" + ("\n".join(results["sc"][:15]) or "・該当なし"),
         f"【ディープセリクラ】25MA急落中×乖離-15%超×大底狙い（{len(results['dsc'])}件）\n" + ("\n".join(results["dsc"][:15]) or "・該当なし"),
         f"【踏み上げ】売り長or倍率4倍以下で需給急良化（{len(results['sqz'])}件）\n" + ("\n".join(results["sqz"][:15]) or "・該当なし"),
     ]
 
     send_discord(sections)
-
 
 if __name__ == "__main__":
     main()
