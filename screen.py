@@ -123,10 +123,14 @@ def main():
                 df_m = df.resample("ME").agg({"Open":"first","High":"max","Low":"min","Close":"last","Volume":"sum"}).dropna()
                 if check_po(df) and check_po(df_w) and check_po(df_m) and cl <= float(bbu.iloc[-1]) * 1.01:
                     po.append(f"・{name} ({sc})：{cl:,.0f}円{tag}")
-                recent_low3 = float(df["Low"].iloc[-3:].min())
-                is_touched_3d = (recent_low3 <= m25n * 1.02) and (recent_low3 >= m25n * 0.97)
-                if (m5n > m25n) and (m25n > m25p) and is_touched_3d and (cl > m5n) and (mn > mp):
-                    ma25_l.append(f"・{name} ({sc})：{cl:,.0f}円 (MA25:{m25n:,.0f}){tag}")
+                if (m5n > m25n) and (m25n > m25p) and (mn > mp):
+                    recent_low3 = float(df["Low"].iloc[-3:].min())
+                    is_touched_3d = (recent_low3 <= m25n * 1.02) and (recent_low3 >= m25n * 0.97)
+                    is_touch_now = (lo <= m25n * 1.015) and (cl >= m25n * 0.985)
+                    if is_touched_3d and (cl > m5n):
+                        ma25_l.append(f"・[反発済]{name} ({sc})：{cl:,.0f}円 (MA25:{m25n:,.0f}){tag}")
+                    elif is_touch_now:
+                        ma25_l.append(f"・[タッチ中]{name} ({sc})：{cl:,.0f}円 (MA25:{m25n:,.0f}){tag}")
                 if float(bbw.iloc[-1]) <= float(bbw.rolling(60).quantile(0.20).iloc[-1]) and (mn > sn) and (mn > mp) and (m25n >= m25p * 0.998) and (cl > float(m20.iloc[-1])):
                     bb_l.append(f"・{name} ({sc})：{cl:,.0f}円{tag}")
             except Exception:
@@ -134,7 +138,7 @@ def main():
     secs = [
         f"■ 東証プライム全銘柄 朝イチ自動スクリーニング（対象:{len(codes)}銘柄）\n※1単元100万以下 / A〜C・Fは買い残消化3.0日以内 / D・Eは平均出来高50万株超限定",
         f"【順張り】日・週・月足 フルPO（{len(po)}件）\n" + ("\n".join(po[:15]) if po else "・該当なし"),
-        f"【押し目】3日内MA25タッチ＋5MA上抜け（{len(ma25_l)}件）\n" + ("\n".join(ma25_l[:15]) if ma25_l else "・該当なし"),
+        f"【押し目】MA25タッチ中＆反発済（{len(ma25_l)}件）\n" + ("\n".join(ma25_l[:20]) if ma25_l else "・該当なし"),
         f"【初動】BBスクイーズ＋MACD反転（{len(bb_l)}件）\n" + ("\n".join(bb_l[:15]) if bb_l else "・該当なし"),
         f"【セリクラ】逆PO×乖離-10%超×大出来高×底打ち（{len(sc_l)}件）\n" + ("\n".join(sc_l[:15]) if sc_l else "・該当なし"),
         f"【ディープセリクラ】25MA急落中×乖離-15%超×大底狙い（{len(dsc_l)}件）\n" + ("\n".join(dsc_l[:15]) if dsc_l else "・該当なし"),
