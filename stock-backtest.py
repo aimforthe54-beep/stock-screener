@@ -1,3 +1,4 @@
+import concurrent.futures
 import io
 import subprocess
 import sys
@@ -11,23 +12,24 @@ for pkg in ("openpyxl", "xlrd"):
 
 import pandas as pd
 import requests
-import yfinance as yf
 from bs4 import BeautifulSoup
 
 CONFIG = {
     "MAX_BUDGET": 1_000_000,
     "MIN_TURNOVER_20D": 500_000_000,
-    "CHUNK_SIZE": 200,
     "LOOKBACK_START": 10,  # 10営業日前（約2週間前）
     "LOOKBACK_END": 5,     # 5営業日前（約1週間前）
+    "MAX_WORKERS": 10,     # 同時接続数を10に制限してブロック回避
 }
 
-HEADERS = {"User-Agent": "Mozilla/5.0"}
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+}
 JPX_BASE = "https://" + "w" * 3 + ".jpx.co.jp"
 
 def get_prime_tickers() -> dict[str, str]:
     url = f"{JPX_BASE}/markets/statistics-equities/misc/01.html"
-    res = requests.get(url, headers=HEADERS, timeout=20)
+    res = requests.get(url, headers=HEADERS, timeout=15)
     res.encoding = res.apparent_encoding
     soup = BeautifulSoup(res.text, "html.parser")
 
@@ -39,7 +41,7 @@ def get_prime_tickers() -> dict[str, str]:
         ),
         f"{JPX_BASE}/markets/statistics-equities/misc/tvdivq0000001vg2-att/data_j.xls",
     )
-    xls_data = requests.get(xls_url, headers=HEADERS, timeout=20).content
+    xls_data = requests.get(xls_url, headers=HEADERS, timeout=15).content
     df = pd.read_excel(io.BytesIO(xls_data))
 
     tickers = {}
@@ -52,8 +54,31 @@ def get_prime_tickers() -> dict[str, str]:
                     break
     return tickers
 
+def fetch_chart_direct(code: str) -> pd.DataFrame | None:
+    """yfinanceを使わずYahoo FinanceのAPIから直接JSONを取得（厳密なタイムアウト保証）"""
+    url = f"https://yahoo.com{code}?range=3mo&interval=1d"
+    try:
+        res = requests.get(url, headers=HEADERS, timeout=8)
+        if res.status_code != 200:
+            return None
+        data = res.json()
+        result = data["chart"]["result"][0]
+        timestamps = result["timestamp"]
+        quote = result["indicators"]["quote"][0]
+
+        df = pd.DataFrame({
+            "Open": quote["open"],
+            "High": quote["high"],
+            "Low": quote["low"],
+            "Close": quote["close"],
+            "Volume": quote["volume"],
+        }, index=pd.to_datetime(timestamps, unit="s", utc=True).tz_convert("Asia/Tokyo"))
+        return df.dropna()
+    except Exception:
+        return None
+
 def check_past_rsi_hits(code: str, name: str, df: pd.DataFrame) -> list[dict]:
-    if len(df) < 60:
+    if df is None or len(df) < 55:
         return []
 
     close_s = df["Close"]
@@ -126,30 +151,24 @@ def check_past_rsi_hits(code: str, name: str, df: pd.DataFrame) -> list[dict]:
             })
     return hits
 
+def process_single(item: tuple[str, str]) -> list[dict]:
+    code, name = item
+    df = fetch_chart_direct(code)
+    return check_past_rsi_hits(code, name, df) if df is not None else []
+
 def main() -> None:
     start = time.time()
     print("1. 銘柄一覧を取得中...", flush=True)
     tickers = get_prime_tickers()
-    codes = list(tickers.keys())
-    print(f"   対象: {len(codes)}銘柄", flush=True)
+    items = list(tickers.items())
+    print(f"   対象: {len(items)}銘柄", flush=True)
 
     all_hits = []
-    chunk_size = CONFIG["CHUNK_SIZE"]
-    for i in range(0, len(codes), chunk_size):
-        chunk = codes[i : i + chunk_size]
-        print(f"2. 株価取得中 ({i+1}〜{min(i+chunk_size, len(codes))}件)...", flush=True)
-        data = yf.download(chunk, period="3mo", group_by="ticker", threads=True, progress=False)
-        if data is None or data.empty:
-            continue
-
-        is_multi = isinstance(data.columns, pd.MultiIndex)
-        for code in chunk:
-            try:
-                df = data[code].dropna() if is_multi else data.dropna()
-                all_hits.extend(check_past_rsi_hits(code, tickers[code], df))
-            except Exception:
-                continue
-        time.sleep(1.0)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=CONFIG["MAX_WORKERS"]) as executor:
+        for idx, res in enumerate(executor.map(process_single, items), 1):
+            all_hits.extend(res)
+            if idx % 300 == 0 or idx == len(items):
+                print(f"2. 進捗: {idx}/{len(items)}銘柄完了 ({time.time() - start:.1f}秒)", flush=True)
 
     all_hits.sort(key=lambda x: (x["date"], x["code"]))
     print(f"\n■ 過去2週間〜1週間前のRSI底打ち該当銘柄（計 {len(all_hits)} 件 / 処理 {time.time() - start:.1f}秒）\n", flush=True)
