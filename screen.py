@@ -77,7 +77,8 @@ def main():
                 if code not in data.columns.levels[0]: continue
                 df = data[code].dropna()
                 if len(df) < 80: continue
-                cl, lo, vs = float(df["Close"].iloc[-1]), float(df["Low"].iloc[-1]), df["Volume"]
+                op, hi, cl, lo = float(df["Open"].iloc[-1]), float(df["High"].iloc[-1]), float(df["Close"].iloc[-1]), float(df["Low"].iloc[-1])
+                vs = df["Volume"]
                 v20 = float(vs.rolling(20).mean().iloc[-1])
                 if cl * 100 > 1_000_000 or v20 < 300_000: continue
                 name, sc = tickers[code], code.replace(".T", "")
@@ -96,20 +97,25 @@ def main():
                 m5n, m25n, m25p = float(m5.iloc[-1]), float(m25.iloc[-1]), float(m25.iloc[-2])
                 mn, mp, sn = float(macd.iloc[-1]), float(macd.iloc[-2]), float(sig.iloc[-1])
                 kairi = ((cl - m25n) / m25n) * 100
-                v_spike = float(vs.iloc[-5:].max()) / v20
-                if v20 >= 500_000 and mcp is not None and mcp <= -10.0 and (kairi <= -10.0 or lo <= float(bbl.iloc[-1])) and v_spike >= 1.8:
-                    sc_l.append(f"・{name} ({sc})：{cl:,.0f}円 (乖離{kairi:.1f}% / 買残{mcp:.1f}%)")
+                v_spike3 = float(vs.iloc[-3:].max()) / v20
+                v_spike5 = float(vs.iloc[-5:].max()) / v20
+                is_rebound_bar = (cl > op) or ((cl - lo) > (hi - cl))
+                if v20 >= 500_000 and (kairi <= -8.0 or lo <= float(bbl.iloc[-1])) and v_spike3 >= 1.8 and is_rebound_bar:
+                    m_info = f" / 買残{mcp:.1f}%" if mcp is not None else ""
+                    sc_l.append(f"・{name} ({sc})：{cl:,.0f}円 (乖離{kairi:.1f}%{m_info})")
                 if dtc is not None and dtc > 3.0: continue
-                if ratio is not None and ratio < 1.0 and cl > m25n and v_spike >= 1.3:
+                if ratio is not None and cl > m25n and v_spike5 >= 1.3:
                     sell_up = (ms is not None and ps is not None and ms > ps)
                     buy_dn = (mb is not None and pb is not None and mb < pb)
-                    if sell_up or buy_dn:
+                    if (ratio < 1.0 and (sell_up or buy_dn)) or (ratio <= 4.0 and sell_up and buy_dn):
                         sqz_m_l.append(f"・{name} ({sc})：{cl:,.0f}円 [倍率{ratio:.2f}倍/消化{dtc:.1f}日]")
                 df_w = df.resample("W-FRI").agg({"Open":"first","High":"max","Low":"min","Close":"last","Volume":"sum"}).dropna()
                 df_m = df.resample("ME").agg({"Open":"first","High":"max","Low":"min","Close":"last","Volume":"sum"}).dropna()
                 if check_po(df) and check_po(df_w) and check_po(df_m) and cl <= float(bbu.iloc[-1]) * 1.01:
                     po.append(f"・{name} ({sc})：{cl:,.0f}円{tag}")
-                if (m5n > m25n) and (m25n > m25p) and (lo <= m25n * 1.015) and (cl >= m25n * 0.985) and (mn > mp):
+                recent_low3 = float(df["Low"].iloc[-3:].min())
+                is_touched_3d = (recent_low3 <= m25n * 1.02) and (recent_low3 >= m25n * 0.97)
+                if (m5n > m25n) and (m25n > m25p) and is_touched_3d and (cl > m5n) and (mn > mp):
                     ma25_l.append(f"・{name} ({sc})：{cl:,.0f}円 (MA25:{m25n:,.0f}){tag}")
                 if float(bbw.iloc[-1]) <= float(bbw.rolling(60).quantile(0.20).iloc[-1]) and (mn > sn) and (mn > mp) and (m25n >= m25p * 0.998) and (cl > float(m20.iloc[-1])):
                     bb_l.append(f"・{name} ({sc})：{cl:,.0f}円{tag}")
@@ -118,10 +124,10 @@ def main():
     secs = [
         f"■ 東証プライム全銘柄 朝イチ自動スクリーニング（対象:{len(codes)}銘柄）\n※1単元100万以下 / A〜C・Eは買い残消化3.0日以内 / Dは平均出来高50万株超限定",
         f"【順張り】日・週・月足 フルPO（{len(po)}件）\n" + ("\n".join(po[:15]) if po else "・該当なし"),
-        f"【押し目】GC＋MA25上向き＋MA25タッチ（{len(ma25_l)}件）\n" + ("\n".join(ma25_l[:15]) if ma25_l else "・該当なし"),
+        f"【押し目】3日内MA25タッチ＋5MA上抜け（{len(ma25_l)}件）\n" + ("\n".join(ma25_l[:15]) if ma25_l else "・該当なし"),
         f"【初動】BBスクイーズ＋MACD反転（{len(bb_l)}件）\n" + ("\n".join(bb_l[:15]) if bb_l else "・該当なし"),
-        f"【セリクラ】大出来高×買残急減(-10%超)×急落（{len(sc_l)}件）\n" + ("\n".join(sc_l[:15]) if sc_l else "・該当なし"),
-        f"【踏み上げ】信用倍率1.0倍未満×売り長＋25MA上（{len(sqz_m_l)}件）\n" + ("\n".join(sqz_m_l[:15]) if sqz_m_l else "・該当なし"),
+        f"【セリクラ】出来高50万超×急落×底打ち反発（{len(sc_l)}件）\n" + ("\n".join(sc_l[:15]) if sc_l else "・該当なし"),
+        f"【踏み上げ】売り長or倍率4倍以下で需給急良化（{len(sqz_m_l)}件）\n" + ("\n".join(sqz_m_l[:15]) if sqz_m_l else "・該当なし"),
     ]
     if WEBHOOK_URL:
         requests.post(WEBHOOK_URL, json={"content": "\n\n".join(secs[:3])})
