@@ -97,7 +97,7 @@ def main():
                 mn, mp, sn = float(macd.iloc[-1]), float(macd.iloc[-2]), float(sig.iloc[-1])
                 kairi = ((cl - m25n) / m25n) * 100
                 v_spike = float(vs.iloc[-5:].max()) / v20
-                if v20 >= 1_000_000 and mcp is not None and mcp <= -10.0 and (kairi <= -10.0 or lo <= float(bbl.iloc[-1])) and v_spike >= 1.8:
+                if v20 >= 500_000 and mcp is not None and mcp <= -10.0 and (kairi <= -10.0 or lo <= float(bbl.iloc[-1])) and v_spike >= 1.8:
                     sc_l.append(f"・{name} ({sc})：{cl:,.0f}円 (乖離{kairi:.1f}% / 買残{mcp:.1f}%)")
                 if dtc is not None and dtc > 3.0: continue
                 if ratio is not None and ratio < 1.0 and cl > m25n and v_spike >= 1.3:
@@ -116,7 +116,7 @@ def main():
             except Exception:
                 continue
     secs = [
-        f"■ 東証プライム全銘柄 朝イチ自動スクリーニング（対象:{len(codes)}銘柄）\n※1単元100万以下 / A〜C・Eは買い残消化3.0日以内 / Dは平均出来高100万株超限定",
+        f"■ 東証プライム全銘柄 朝イチ自動スクリーニング（対象:{len(codes)}銘柄）\n※1単元100万以下 / A〜C・Eは買い残消化3.0日以内 / Dは平均出来高50万株超限定",
         f"【順張り】日・週・月足 フルPO（{len(po)}件）\n" + ("\n".join(po[:15]) if po else "・該当なし"),
         f"【押し目】GC＋MA25上向き＋MA25タッチ（{len(ma25_l)}件）\n" + ("\n".join(ma25_l[:15]) if ma25_l else "・該当なし"),
         f"【初動】BBスクイーズ＋MACD反転（{len(bb_l)}件）\n" + ("\n".join(bb_l[:15]) if bb_l else "・該当なし"),
