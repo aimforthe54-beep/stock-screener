@@ -84,12 +84,9 @@ def parse_margin_excel(file_url: str) -> dict[str, tuple[float, float | None]]:
     df = df.iloc[header_idx + 1 :]
 
     code_col = next(c for c in df.columns if "コード" in c)
-    buy_col = next(
-        c for c in df.columns if ("買残" in c or "買い残" in c) and "前週" not in c
-    )
+    buy_col = next(c for c in df.columns if ("買残" in c or "買い残" in c) and "前週" not in c)
     sell_col = next(
-        (c for c in df.columns if ("売残" in c or "売り残" in c) and "前週" not in c),
-        None,
+        (c for c in df.columns if ("売残" in c or "売り残" in c) and "前週" not in c), None
     )
 
     out = {}
@@ -198,6 +195,18 @@ def calc_indicators(
     macd = close_s.ewm(span=12, adjust=False).mean() - close_s.ewm(span=26, adjust=False).mean()
     macd_sig = macd.ewm(span=9, adjust=False).mean()
 
+    high_52w = (
+        float(df["High"].iloc[-250:-1].max())
+        if len(df) >= 250
+        else float(df["High"].iloc[:-1].max())
+    )
+
+    delta = close_s.diff()
+    gain = delta.clip(lower=0).rolling(14).mean()
+    loss = (-delta.clip(upper=0)).rolling(14).mean()
+    rs = gain / loss.replace(0, float("nan"))
+    rsi = 100 - (100 / (1 + rs))
+
     ma5_now = float(ma5.iloc[-1])
     ma25_now = float(ma25.iloc[-1])
     ma25_prev = float(ma25.iloc[-2])
@@ -232,9 +241,10 @@ def calc_indicators(
         "macd_sig_now": float(macd_sig.iloc[-1]),
         "recent_low_3d": float(df["Low"].iloc[-3:].min()),
         "is_rebound_bar": (close_p > open_p) or ((close_p - low_p) > (high_p - close_p)),
+        "high_52w": high_52w,
+        "rsi_now": float(rsi.iloc[-1]) if pd.notna(rsi.iloc[-1]) else 50.0,
+        "rsi_prev": float(rsi.iloc[-2]) if pd.notna(rsi.iloc[-2]) else 50.0,
     }
-
-
 def check_sell_climax(
     df: pd.DataFrame, ind: dict[str, Any], label: str, results: dict[str, list[str]]
 ) -> None:
@@ -279,7 +289,7 @@ def check_squeeze(ind: dict[str, Any], label: str, results: dict[str, list[str]]
         dtc = ind["days_to_cover"]
         dtc_str = f"{dtc:.1f}" if dtc is not None else "-"
         cl = ind["close"]
-        results["sqz"].append(f"・{label}：{cl:,.0f}円 (倍率{ratio:.2f}倍/消化{dtc_str}日)")
+        results["sqz"].append(f"・{label}：{cl:,.0f}円 [倍率{ratio:.2f}倍/消化{dtc_str}日]")
 
 
 def check_full_po(
@@ -295,6 +305,8 @@ def check_full_po(
     if is_perfect_order(df_w) and is_perfect_order(df_m):
         cl = ind["close"]
         results["po"].append(f"・{label}：{cl:,.0f}円{tag}")
+
+
 def check_pullback_ma25(
     ind: dict[str, Any], label: str, tag: str, results: dict[str, list[str]]
 ) -> None:
@@ -326,6 +338,34 @@ def check_bb_squeeze_macd(
         results["bb"].append(f"・{label}：{cl:,.0f}円{tag}")
 
 
+def check_new_high_breakout(
+    ind: dict[str, Any], label: str, tag: str, results: dict[str, list[str]]
+) -> None:
+    cl = ind["close"]
+    if (
+        cl > ind["high_52w"]
+        and ind["vol_spike_3d"] >= 1.5
+        and cl > ind["open"]
+        and (ind["high"] - cl) <= (cl - ind["open"])
+    ):
+        results["nh"].append(f"・{label}：{cl:,.0f}円{tag}")
+
+
+def check_rsi_rebound(
+    ind: dict[str, Any], label: str, tag: str, results: dict[str, list[str]]
+) -> None:
+    cl = ind["close"]
+    if (
+        ind["rsi_prev"] <= 30.0
+        and ind["rsi_now"] > ind["rsi_prev"]
+        and cl > ind["ma5_now"]
+        and ind["is_rebound_bar"]
+    ):
+        r_prev = ind["rsi_prev"]
+        r_now = ind["rsi_now"]
+        results["rsi"].append(f"・{label}：{cl:,.0f}円 (RSI:{r_prev:.1f}→{r_now:.1f}){tag}")
+
+
 def analyze_stock(
     code: str,
     name: str,
@@ -352,6 +392,8 @@ def analyze_stock(
     check_full_po(df, ind, label, tag, results)
     check_pullback_ma25(ind, label, tag, results)
     check_bb_squeeze_macd(ind, label, tag, results)
+    check_new_high_breakout(ind, label, tag, results)
+    check_rsi_rebound(ind, label, tag, results)
 
 
 def send_discord(sections: list[str]) -> None:
@@ -386,7 +428,9 @@ def main() -> None:
 
     curr_m, prev_m = get_margin_data()
     codes = list(tickers.keys())
-    results: dict[str, list[str]] = {k: [] for k in ("po", "ma25", "bb", "sc", "dsc", "sqz")}
+    results: dict[str, list[str]] = {
+        k: [] for k in ("po", "ma25", "bb", "sc", "dsc", "sqz", "nh", "rsi")
+    }
 
     chunk_size = CONFIG["CHUNK_SIZE"]
     for i in range(0, len(codes), chunk_size):
@@ -426,6 +470,8 @@ def main() -> None:
         f"【順張り】日・週・月足 フルPO（{len(results['po'])}件）\n" + ("\n".join(results["po"][:15]) or "・該当なし"),
         f"【押し目】MA25タッチ中＆反発済（{len(results['ma25'])}件）\n" + ("\n".join(results["ma25"][:20]) or "・該当なし"),
         f"【初動】BBスクイーズ＋MACD反転（{len(results['bb'])}件）\n" + ("\n".join(results["bb"][:15]) or "・該当なし"),
+        f"【新高値】52週高値ブレイク×出来高急増（{len(results['nh'])}件）\n" + ("\n".join(results["nh"][:15]) or "・該当なし"),
+        f"【RSI底打ち】RSI30以下反転×5日線超え（{len(results['rsi'])}件）\n" + ("\n".join(results["rsi"][:15]) or "・該当なし"),
         f"【セリクラ】逆PO×乖離-10%超×大出来高×底打ち（{len(results['sc'])}件）\n" + ("\n".join(results["sc"][:15]) or "・該当なし"),
         f"【ディープセリクラ】25MA急落中×乖離-15%超×大底狙い（{len(results['dsc'])}件）\n" + ("\n".join(results["dsc"][:15]) or "・該当なし"),
         f"【踏み上げ】売り長or倍率4倍以下で需給急良化（{len(results['sqz'])}件）\n" + ("\n".join(results["sqz"][:15]) or "・該当なし"),
