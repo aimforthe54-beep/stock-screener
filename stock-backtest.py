@@ -1,5 +1,14 @@
 import io
+import subprocess
+import sys
 import time
+
+for pkg in ("openpyxl", "xlrd"):
+    try:
+        __import__(pkg)
+    except ImportError:
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", pkg])
+
 import pandas as pd
 import requests
 import yfinance as yf
@@ -8,14 +17,13 @@ from bs4 import BeautifulSoup
 CONFIG = {
     "MAX_BUDGET": 1_000_000,
     "MIN_TURNOVER_20D": 500_000_000,
-    "CHUNK_SIZE": 500,
+    "CHUNK_SIZE": 200,
     "LOOKBACK_START": 10,  # 10営業日前（約2週間前）
     "LOOKBACK_END": 5,     # 5営業日前（約1週間前）
 }
 
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 JPX_BASE = "https://" + "w" * 3 + ".jpx.co.jp"
-
 
 def get_prime_tickers() -> dict[str, str]:
     url = f"{JPX_BASE}/markets/statistics-equities/misc/01.html"
@@ -44,7 +52,6 @@ def get_prime_tickers() -> dict[str, str]:
                     break
     return tickers
 
-
 def check_past_rsi_hits(code: str, name: str, df: pd.DataFrame) -> list[dict]:
     if len(df) < 60:
         return []
@@ -69,7 +76,6 @@ def check_past_rsi_hits(code: str, name: str, df: pd.DataFrame) -> list[dict]:
     hits = []
     latest_close = float(close_s.iloc[-1])
 
-    # 10営業日前〜5営業日前まで1日ずつ遡って判定
     for offset in range(CONFIG["LOOKBACK_START"], CONFIG["LOOKBACK_END"] - 1, -1):
         idx = -1 - offset
         if abs(idx) >= len(df) - 30:
@@ -120,16 +126,19 @@ def check_past_rsi_hits(code: str, name: str, df: pd.DataFrame) -> list[dict]:
             })
     return hits
 
-
 def main() -> None:
     start = time.time()
+    print("1. 銘柄一覧を取得中...", flush=True)
     tickers = get_prime_tickers()
     codes = list(tickers.keys())
-    all_hits = []
+    print(f"   対象: {len(codes)}銘柄", flush=True)
 
-    for i in range(0, len(codes), CONFIG["CHUNK_SIZE"]):
-        chunk = codes[i : i + CONFIG["CHUNK_SIZE"]]
-        data = yf.download(chunk, period="6mo", group_by="ticker", threads=True, progress=False)
+    all_hits = []
+    chunk_size = CONFIG["CHUNK_SIZE"]
+    for i in range(0, len(codes), chunk_size):
+        chunk = codes[i : i + chunk_size]
+        print(f"2. 株価取得中 ({i+1}〜{min(i+chunk_size, len(codes))}件)...", flush=True)
+        data = yf.download(chunk, period="3mo", group_by="ticker", threads=True, progress=False)
         if data is None or data.empty:
             continue
 
@@ -140,25 +149,26 @@ def main() -> None:
                 all_hits.extend(check_past_rsi_hits(code, tickers[code], df))
             except Exception:
                 continue
+        time.sleep(1.0)
 
     all_hits.sort(key=lambda x: (x["date"], x["code"]))
-    print(f"■ 過去2週間〜1週間前のRSI底打ち該当銘柄（計 {len(all_hits)} 件 / 処理 {time.time() - start:.1f}秒）\n")
+    print(f"\n■ 過去2週間〜1週間前のRSI底打ち該当銘柄（計 {len(all_hits)} 件 / 処理 {time.time() - start:.1f}秒）\n", flush=True)
 
     if not all_hits:
-        print("該当銘柄はありませんでした。")
+        print("該当銘柄はありませんでした。", flush=True)
         return
 
     wins_5d = sum(1 for h in all_hits if h["ret_5d"] > 0)
     avg_5d = sum(h["ret_5d"] for h in all_hits) / len(all_hits)
-    print(f"【5営業日後の成績】勝率: {wins_5d}/{len(all_hits)} ({wins_5d/len(all_hits)*100:.1f}%) / 平均騰落率: {avg_5d:+.2f}%\n")
+    print(f"【5営業日後の成績】勝率: {wins_5d}/{len(all_hits)} ({wins_5d/len(all_hits)*100:.1f}%) / 平均騰落率: {avg_5d:+.2f}%\n", flush=True)
 
     for h in all_hits:
         print(
             f"{h['date']} | {h['name']} ({h['code']}) | 点灯時:{h['sig_close']:,.0f}円 "
             f"| 5日後:{h['ret_5d']:+.2f}% | 現在:{h['ret_now']:+.2f}% "
-            f"(RSI:{h['rsi_prev']:.1f}→{h['rsi_now']:.1f}, 25MA傾き:{h['slope']:+.2f}%)"
+            f"(RSI:{h['rsi_prev']:.1f}→{h['rsi_now']:.1f}, 25MA傾き:{h['slope']:+.2f}%)",
+            flush=True,
         )
-
 
 if __name__ == "__main__":
     main()
