@@ -18,8 +18,8 @@ from bs4 import BeautifulSoup
 
 CONFIG = {
     "MAX_BUDGET": 1_000_000,
-    "MIN_VOL_20D": 300_000,
-    "MIN_VOL_SELLCLIMAX": 500_000,
+    "MIN_TURNOVER_20D": 500_000_000,  # 20日平均売買代金 5億円以上
+    "MIN_VOL_SELLCLIMAX": 500_000,    # セリクラ系は出来高50万株以上を維持
     "MAX_DAYS_TO_COVER": 3.0,
     "CHUNK_SIZE": 500,
     "HISTORY_PERIOD": "7y",
@@ -163,14 +163,15 @@ def calc_indicators(
     low_p = float(df["Low"].iloc[-1])
     vol = df["Volume"]
     vol_20d = float(vol.rolling(20).mean().iloc[-1])
+    turnover_20d = float((df["Close"] * vol).rolling(20).mean().iloc[-1])
 
-    if close_p * 100 > CONFIG["MAX_BUDGET"] or vol_20d < CONFIG["MIN_VOL_20D"]:
+    if close_p * 100 > CONFIG["MAX_BUDGET"] or turnover_20d < CONFIG["MIN_TURNOVER_20D"]:
         return None
 
     curr_buy, curr_sell = curr_margin
     prev_buy, prev_sell = prev_margin
 
-    days_to_cover = (curr_buy / vol_20d) if curr_buy is not None else None
+    days_to_cover = (curr_buy / vol_20d) if (curr_buy is not None and vol_20d > 0) else None
     buy_change_pct = (
         ((curr_buy - prev_buy) / prev_buy) * 100
         if (curr_buy is not None and prev_buy and prev_buy > 0)
@@ -217,8 +218,9 @@ def calc_indicators(
         "close": close_p,
         "low": low_p,
         "vol_20d": vol_20d,
-        "vol_spike_3d": float(vol.iloc[-3:].max()) / vol_20d,
-        "vol_spike_5d": float(vol.iloc[-5:].max()) / vol_20d,
+        "vol_today_ratio": float(vol.iloc[-1]) / vol_20d if vol_20d > 0 else 0.0,
+        "vol_spike_3d": float(vol.iloc[-3:].max()) / vol_20d if vol_20d > 0 else 0.0,
+        "vol_spike_5d": float(vol.iloc[-5:].max()) / vol_20d if vol_20d > 0 else 0.0,
         "curr_buy": curr_buy,
         "curr_sell": curr_sell,
         "prev_buy": prev_buy,
@@ -235,7 +237,7 @@ def calc_indicators(
         "bb_upper_now": float(bb_upper.iloc[-1]),
         "bb_lower_now": float(bb_lower.iloc[-1]),
         "bb_width_now": float(bb_width.iloc[-1]),
-        "bb_width_q20": float(bb_width.rolling(60).quantile(0.20).iloc[-1]),
+        "bb_width_q30": float(bb_width.rolling(60).quantile(0.30).iloc[-1]),
         "macd_now": float(macd.iloc[-1]),
         "macd_prev": float(macd.iloc[-2]),
         "macd_sig_now": float(macd_sig.iloc[-1]),
@@ -328,7 +330,7 @@ def check_bb_squeeze_macd(
     ind: dict[str, Any], label: str, tag: str, results: dict[str, list[str]]
 ) -> None:
     if (
-        ind["bb_width_now"] <= ind["bb_width_q20"]
+        ind["bb_width_now"] <= ind["bb_width_q30"]
         and ind["macd_now"] > ind["macd_sig_now"]
         and ind["macd_now"] > ind["macd_prev"]
         and ind["ma25_now"] >= ind["ma25_prev"] * 0.998
@@ -344,7 +346,7 @@ def check_new_high_breakout(
     cl = ind["close"]
     if (
         cl > ind["high_52w"]
-        and ind["vol_spike_3d"] >= 1.5
+        and ind["vol_today_ratio"] >= 1.5
         and cl > ind["open"]
         and (ind["high"] - cl) <= (cl - ind["open"])
     ):
@@ -356,9 +358,9 @@ def check_rsi_rebound(
 ) -> None:
     cl = ind["close"]
     if (
-        ind["rsi_prev"] <= 30.0
+        ind["rsi_prev"] <= 32.0
         and ind["rsi_now"] > ind["rsi_prev"]
-        and cl > ind["ma5_now"]
+        and cl > ind["open"]
         and ind["is_rebound_bar"]
     ):
         r_prev = ind["rsi_prev"]
@@ -461,17 +463,18 @@ def main() -> None:
 
     elapsed = time.time() - start_time
     budget_man = CONFIG["MAX_BUDGET"] // 10000
+    turnover_oku = CONFIG["MIN_TURNOVER_20D"] // 100_000_000
     dtc_max = CONFIG["MAX_DAYS_TO_COVER"]
     vol_sc_man = CONFIG["MIN_VOL_SELLCLIMAX"] // 10000
 
     sections = [
         f"■ 東証プライム全銘柄 朝イチ自動スクリーニング（対象:{len(codes)}銘柄 / 処理:{elapsed:.1f}秒）\n"
-        f"※1単元{budget_man}万以下 / 順張り系は買い残消化{dtc_max}日以内 / セリクラ系は平均出来高{vol_sc_man}万株超",
+        f"※1単元{budget_man}万以下 / 平均売買代金{turnover_oku}億以上 / 順張り系は買い残消化{dtc_max}日以内 / セリクラ系は出来高{vol_sc_man}万株超",
         f"【順張り】日・週・月足 フルPO（{len(results['po'])}件）\n" + ("\n".join(results["po"][:15]) or "・該当なし"),
         f"【押し目】MA25タッチ中＆反発済（{len(results['ma25'])}件）\n" + ("\n".join(results["ma25"][:20]) or "・該当なし"),
         f"【初動】BBスクイーズ＋MACD反転（{len(results['bb'])}件）\n" + ("\n".join(results["bb"][:15]) or "・該当なし"),
-        f"【新高値】52週高値ブレイク×出来高急増（{len(results['nh'])}件）\n" + ("\n".join(results["nh"][:15]) or "・該当なし"),
-        f"【RSI底打ち】RSI30以下反転×5日線超え（{len(results['rsi'])}件）\n" + ("\n".join(results["rsi"][:15]) or "・該当なし"),
+        f"【新高値】52週高値ブレイク×当日出来高急増（{len(results['nh'])}件）\n" + ("\n".join(results["nh"][:15]) or "・該当なし"),
+        f"【RSI底打ち】RSI32以下反転×陽線（{len(results['rsi'])}件）\n" + ("\n".join(results["rsi"][:15]) or "・該当なし"),
         f"【セリクラ】逆PO×乖離-10%超×大出来高×底打ち（{len(results['sc'])}件）\n" + ("\n".join(results["sc"][:15]) or "・該当なし"),
         f"【ディープセリクラ】25MA急落中×乖離-15%超×大底狙い（{len(results['dsc'])}件）\n" + ("\n".join(results["dsc"][:15]) or "・該当なし"),
         f"【踏み上げ】売り長or倍率4倍以下で需給急良化（{len(results['sqz'])}件）\n" + ("\n".join(results["sqz"][:15]) or "・該当なし"),
