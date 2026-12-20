@@ -74,7 +74,7 @@ def main():
     tickers = get_prime_tickers()
     curr_m, prev_m = get_margin_data()
     codes = list(tickers.keys())
-    po, ma25_l, bb_l, sc_l, sqz_m_l = [], [], [], [], []
+    po, ma25_l, bb_l, sc_l, dsc_l, sqz_m_l = [], [], [], [], [], []
     for i in range(0, len(codes), 200):
         chunk = codes[i:i+200]
         data = yf.download(chunk, period="10y", group_by="ticker", threads=True, progress=False)
@@ -103,12 +103,16 @@ def main():
                 m5n, m25n, m25p = float(m5.iloc[-1]), float(m25.iloc[-1]), float(m25.iloc[-2])
                 mn, mp, sn = float(macd.iloc[-1]), float(macd.iloc[-2]), float(sig.iloc[-1])
                 kairi = ((cl - m25n) / m25n) * 100
+                m25_slope = ((m25n - m25p) / m25p) * 100
                 v_spike3 = float(vs.iloc[-3:].max()) / v20
                 v_spike5 = float(vs.iloc[-5:].max()) / v20
                 is_rebound_bar = (cl > op) or ((cl - lo) > (hi - cl))
-                if v20 >= 500_000 and check_rev_po(df) and (kairi <= -10.0) and (lo <= float(bbl.iloc[-1])) and v_spike3 >= 1.8 and is_rebound_bar:
+                if v20 >= 500_000 and check_rev_po(df) and (lo <= float(bbl.iloc[-1])) and v_spike3 >= 1.8 and is_rebound_bar:
                     m_info = f" / 買残{mcp:.1f}%" if mcp is not None else ""
-                    sc_l.append(f"・{name} ({sc})：{cl:,.0f}円 (乖離{kairi:.1f}%{m_info})")
+                    if (m25_slope <= -0.5) and (kairi <= -15.0):
+                        dsc_l.append(f"・{name} ({sc})：{cl:,.0f}円 (乖離{kairi:.1f}% / 25MA傾き{m25_slope:.2f}%{m_info})")
+                    elif kairi <= -10.0:
+                        sc_l.append(f"・{name} ({sc})：{cl:,.0f}円 (乖離{kairi:.1f}%{m_info})")
                 if dtc is not None and dtc > 3.0: continue
                 if ratio is not None and cl > m25n and v_spike5 >= 1.3:
                     sell_up = (ms is not None and ps is not None and ms > ps)
@@ -128,16 +132,17 @@ def main():
             except Exception:
                 continue
     secs = [
-        f"■ 東証プライム全銘柄 朝イチ自動スクリーニング（対象:{len(codes)}銘柄）\n※1単元100万以下 / A〜C・Eは買い残消化3.0日以内 / Dは平均出来高50万株超限定",
+        f"■ 東証プライム全銘柄 朝イチ自動スクリーニング（対象:{len(codes)}銘柄）\n※1単元100万以下 / A〜C・Fは買い残消化3.0日以内 / D・Eは平均出来高50万株超限定",
         f"【順張り】日・週・月足 フルPO（{len(po)}件）\n" + ("\n".join(po[:15]) if po else "・該当なし"),
         f"【押し目】3日内MA25タッチ＋5MA上抜け（{len(ma25_l)}件）\n" + ("\n".join(ma25_l[:15]) if ma25_l else "・該当なし"),
         f"【初動】BBスクイーズ＋MACD反転（{len(bb_l)}件）\n" + ("\n".join(bb_l[:15]) if bb_l else "・該当なし"),
         f"【セリクラ】逆PO×乖離-10%超×大出来高×底打ち（{len(sc_l)}件）\n" + ("\n".join(sc_l[:15]) if sc_l else "・該当なし"),
+        f"【ディープセリクラ】25MA急落中×乖離-15%超×大底狙い（{len(dsc_l)}件）\n" + ("\n".join(dsc_l[:15]) if dsc_l else "・該当なし"),
         f"【踏み上げ】売り長or倍率4倍以下で需給急良化（{len(sqz_m_l)}件）\n" + ("\n".join(sqz_m_l[:15]) if sqz_m_l else "・該当なし"),
     ]
     if WEBHOOK_URL:
-        requests.post(WEBHOOK_URL, json={"content": "\n\n".join(secs[:3])})
-        requests.post(WEBHOOK_URL, json={"content": "\n\n".join(secs[3:])})
+        requests.post(WEBHOOK_URL, json={"content": "\n\n".join(secs[:4])})
+        requests.post(WEBHOOK_URL, json={"content": "\n\n".join(secs[4:])})
 
 if __name__ == "__main__":
     main()
