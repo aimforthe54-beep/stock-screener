@@ -1,11 +1,15 @@
-import os, io, requests, pandas as pd, yfinance as yf
+import os, io, sys, subprocess
+subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "openpyxl", "xlrd"])
+
+import requests, pandas as pd, yfinance as yf
 from bs4 import BeautifulSoup
 
 WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL")
 HEADERS = {"User-Agent": "Mozilla/5.0"}
-BASE = "https://jpx.co.jp"
+BASE = "https://www.jpx.co.jp"
 
 def get_prime_tickers():
+    err_msg = ""
     try:
         res = requests.get(f"{BASE}/markets/statistics-equities/misc/01.html", headers=HEADERS, timeout=20)
         res.encoding = res.apparent_encoding
@@ -17,7 +21,8 @@ def get_prime_tickers():
                 break
         if not xls_url:
             xls_url = f"{BASE}/markets/statistics-equities/misc/tvdivq0000001vg2-att/data_j.xls"
-        df = pd.read_excel(io.BytesIO(requests.get(xls_url, headers=HEADERS, timeout=20).content))
+        r = requests.get(xls_url, headers=HEADERS, timeout=20)
+        df = pd.read_excel(io.BytesIO(r.content))
         tickers = {}
         for _, row in df.iterrows():
             vals = [str(v).strip() for v in row.values]
@@ -26,9 +31,9 @@ def get_prime_tickers():
                     if len(v) == 4 and v.isdigit():
                         tickers[f"{v}.T"] = vals[i + 1] if i + 1 < len(vals) else ""
                         break
-        return tickers
-    except Exception:
-        return {}
+        return tickers, err_msg
+    except Exception as e:
+        return {}, str(e)
 
 def get_margin_data():
     try:
@@ -62,7 +67,7 @@ def check_po(df):
     return bool((c.iloc[-1] > m5.iloc[-1] > m25.iloc[-1] > m75.iloc[-1]) and (m5.iloc[-1] > m5.iloc[-2]) and (m25.iloc[-1] > m25.iloc[-2]) and (m75.iloc[-1] > m75.iloc[-2]))
 
 def main():
-    tickers = get_prime_tickers()
+    tickers, err_msg = get_prime_tickers()
     curr_m, prev_m = get_margin_data()
     codes = list(tickers.keys())
     po, ma25_l, bb_l, sc_l = [], [], [], []
@@ -104,8 +109,11 @@ def main():
                     bb_l.append(f"・{name} ({sc})：{cl:,.0f}円{tag}")
             except Exception:
                 continue
+    header = f"■ 東証プライム全銘柄 朝イチ自動スクリーニング（対象:{len(codes)}銘柄）"
+    if err_msg:
+        header += f"\n※取得エラー詳細: {err_msg}"
     secs = [
-        f"■ 東証プライム全銘柄 朝イチ自動スクリーニング（対象:{len(codes)}銘柄）\n※1単元100万以下 / A〜Cは買い残消化3.0日以内 / Dは平均出来高100万株超限定",
+        header + "\n※1単元100万以下 / A〜Cは買い残消化3.0日以内 / Dは平均出来高100万株超限定",
         f"【順張り】日・週・月足 フルPO（{len(po)}件）\n" + ("\n".join(po[:15]) if po else "・該当なし"),
         f"【押し目】GC＋MA25上向き＋MA25タッチ（{len(ma25_l)}件）\n" + ("\n".join(ma25_l[:15]) if ma25_l else "・該当なし"),
         f"【初動】BBスクイーズ＋MACD反転（{len(bb_l)}件）\n" + ("\n".join(bb_l[:15]) if bb_l else "・該当なし"),
