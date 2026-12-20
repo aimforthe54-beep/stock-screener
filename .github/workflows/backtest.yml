@@ -3,9 +3,14 @@ name: Run RSI Backtest
 on:
   workflow_dispatch:
 
+concurrency:
+  group: rsi-backtest
+  cancel-in-progress: true
+
 jobs:
   backtest:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
