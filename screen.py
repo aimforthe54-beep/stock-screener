@@ -3,19 +3,20 @@ from bs4 import BeautifulSoup
 
 WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL")
 HEADERS = {"User-Agent": "Mozilla/5.0"}
+BASE = "https://jpx.co.jp"
 
 def get_prime_tickers():
     try:
-        res = requests.get("https://jpx.co.jp", headers=HEADERS, timeout=20)
+        res = requests.get(f"{BASE}/markets/statistics-equities/misc/01.html", headers=HEADERS, timeout=20)
         res.encoding = res.apparent_encoding
         soup = BeautifulSoup(res.text, "html.parser")
         xls_url = ""
         for a in soup.find_all("a", href=True):
             if "data_j" in a["href"] and a["href"].endswith((".xls", ".xlsx")):
-                xls_url = a["href"] if a["href"].startswith("http") else "https://jpx.co.jp" + a["href"]
+                xls_url = a["href"] if a["href"].startswith("http") else BASE + a["href"]
                 break
         if not xls_url:
-            xls_url = "https://jpx.co.jp"
+            xls_url = f"{BASE}/markets/statistics-equities/misc/tvdivq0000001vg2-att/data_j.xls"
         df = pd.read_excel(io.BytesIO(requests.get(xls_url, headers=HEADERS, timeout=20).content))
         tickers = {}
         for _, row in df.iterrows():
@@ -31,10 +32,10 @@ def get_prime_tickers():
 
 def get_margin_data():
     try:
-        res = requests.get("https://jpx.co.jp", headers=HEADERS, timeout=20)
+        res = requests.get(f"{BASE}/markets/statistics-equities/margin/04.html", headers=HEADERS, timeout=20)
         res.encoding = res.apparent_encoding
         soup = BeautifulSoup(res.text, "html.parser")
-        links = [a["href"] if a["href"].startswith("http") else "https://jpx.co.jp" + a["href"] for a in soup.find_all("a", href=True) if a["href"].endswith((".xls", ".xlsx"))][:2]
+        links = [a["href"] if a["href"].startswith("http") else BASE + a["href"] for a in soup.find_all("a", href=True) if a["href"].endswith((".xls", ".xlsx"))][:2]
         def parse(u):
             df = pd.read_excel(io.BytesIO(requests.get(u, headers=HEADERS, timeout=20).content), header=None)
             h = next((i for i, r in df.iterrows() if "コード" in " ".join(r.astype(str)) and ("買残" in " ".join(r.astype(str)) or "買い残" in " ".join(r.astype(str)))), None)
