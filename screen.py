@@ -6,23 +6,17 @@ from bs4 import BeautifulSoup
 
 WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL")
 HEADERS = {"User-Agent": "Mozilla/5.0"}
-BASE = "https://www.jpx.co.jp"
+BASE = "https://jpx.co.jp"
 
 def get_prime_tickers():
-    err_msg = ""
     try:
         res = requests.get(f"{BASE}/markets/statistics-equities/misc/01.html", headers=HEADERS, timeout=20)
         res.encoding = res.apparent_encoding
         soup = BeautifulSoup(res.text, "html.parser")
-        xls_url = ""
-        for a in soup.find_all("a", href=True):
-            if "data_j" in a["href"] and a["href"].endswith((".xls", ".xlsx")):
-                xls_url = a["href"] if a["href"].startswith("http") else BASE + a["href"]
-                break
+        xls_url = next((a["href"] if a["href"].startswith("http") else BASE + a["href"] for a in soup.find_all("a", href=True) if "data_j" in a["href"] and a["href"].endswith((".xls", ".xlsx"))), "")
         if not xls_url:
             xls_url = f"{BASE}/markets/statistics-equities/misc/tvdivq0000001vg2-att/data_j.xls"
-        r = requests.get(xls_url, headers=HEADERS, timeout=20)
-        df = pd.read_excel(io.BytesIO(r.content))
+        df = pd.read_excel(io.BytesIO(requests.get(xls_url, headers=HEADERS, timeout=20).content))
         tickers = {}
         for _, row in df.iterrows():
             vals = [str(v).strip() for v in row.values]
@@ -31,9 +25,9 @@ def get_prime_tickers():
                     if len(v) == 4 and v.isdigit():
                         tickers[f"{v}.T"] = vals[i + 1] if i + 1 < len(vals) else ""
                         break
-        return tickers, err_msg
-    except Exception as e:
-        return {}, str(e)
+        return tickers
+    except Exception:
+        return {}
 
 def get_margin_data():
     try:
@@ -49,12 +43,16 @@ def get_margin_data():
             df = df.iloc[h + 1:]
             cc = [c for c in df.columns if "コード" in c][0]
             bc = [c for c in df.columns if ("買残" in c or "買い残" in c) and "前週" not in c][0]
+            sc_list = [c for c in df.columns if ("売残" in c or "売り残" in c) and "前週" not in c]
+            sc_col = sc_list[0] if sc_list else None
             out = {}
             for _, r in df.iterrows():
                 c = str(r[cc]).strip()[:4]
                 if len(c) == 4 and c.isdigit():
-                    v = pd.to_numeric(str(r[bc]).replace(",", ""), errors="coerce")
-                    if pd.notna(v): out[f"{c}.T"] = float(v)
+                    bv = pd.to_numeric(str(r[bc]).replace(",", ""), errors="coerce")
+                    sv = pd.to_numeric(str(r[sc_col]).replace(",", ""), errors="coerce") if sc_col else None
+                    if pd.notna(bv):
+                        out[f"{c}.T"] = (float(bv), float(sv) if pd.notna(sv) else None)
             return out
         return (parse(links[0]) if len(links) >= 1 else {}), (parse(links[1]) if len(links) >= 2 else {})
     except Exception:
@@ -67,10 +65,10 @@ def check_po(df):
     return bool((c.iloc[-1] > m5.iloc[-1] > m25.iloc[-1] > m75.iloc[-1]) and (m5.iloc[-1] > m5.iloc[-2]) and (m25.iloc[-1] > m25.iloc[-2]) and (m75.iloc[-1] > m75.iloc[-2]))
 
 def main():
-    tickers, err_msg = get_prime_tickers()
+    tickers = get_prime_tickers()
     curr_m, prev_m = get_margin_data()
     codes = list(tickers.keys())
-    po, ma25_l, bb_l, sc_l = [], [], [], []
+    po, ma25_l, bb_l, sc_l, sqz_m_l = [], [], [], [], []
     for i in range(0, len(codes), 200):
         chunk = codes[i:i+200]
         data = yf.download(chunk, period="10y", group_by="ticker", threads=True, progress=False)
@@ -83,9 +81,11 @@ def main():
                 v20 = float(vs.rolling(20).mean().iloc[-1])
                 if cl * 100 > 1_000_000 or v20 < 300_000: continue
                 name, sc = tickers[code], code.replace(".T", "")
-                mb, pb = curr_m.get(code), prev_m.get(code)
+                mb, ms = curr_m.get(code, (None, None))
+                pb, ps = prev_m.get(code, (None, None))
                 dtc = (mb / v20) if mb is not None else None
                 mcp = ((mb - pb) / pb) * 100 if (mb is not None and pb and pb > 0) else None
+                ratio = (mb / ms) if (mb is not None and ms and ms > 0) else None
                 tag = f" [消化{dtc:.1f}日]" if dtc is not None else ""
                 cs = df["Close"]
                 m5, m20, m25, s20 = cs.rolling(5).mean(), cs.rolling(20).mean(), cs.rolling(25).mean(), cs.rolling(20).std()
@@ -96,9 +96,15 @@ def main():
                 m5n, m25n, m25p = float(m5.iloc[-1]), float(m25.iloc[-1]), float(m25.iloc[-2])
                 mn, mp, sn = float(macd.iloc[-1]), float(macd.iloc[-2]), float(sig.iloc[-1])
                 kairi = ((cl - m25n) / m25n) * 100
-                if v20 >= 1_000_000 and mcp is not None and mcp <= -10.0 and (kairi <= -10.0 or lo <= float(bbl.iloc[-1])) and (float(vs.iloc[-5:].max()) / v20) >= 1.8:
+                v_spike = float(vs.iloc[-5:].max()) / v20
+                if v20 >= 1_000_000 and mcp is not None and mcp <= -10.0 and (kairi <= -10.0 or lo <= float(bbl.iloc[-1])) and v_spike >= 1.8:
                     sc_l.append(f"・{name} ({sc})：{cl:,.0f}円 (乖離{kairi:.1f}% / 買残{mcp:.1f}%)")
                 if dtc is not None and dtc > 3.0: continue
+                if ratio is not None and ratio < 1.0 and cl > m25n and v_spike >= 1.3:
+                    sell_up = (ms is not None and ps is not None and ms > ps)
+                    buy_dn = (mb is not None and pb is not None and mb < pb)
+                    if sell_up or buy_dn:
+                        sqz_m_l.append(f"・{name} ({sc})：{cl:,.0f}円 [倍率{ratio:.2f}倍/消化{dtc:.1f}日]")
                 df_w = df.resample("W-FRI").agg({"Open":"first","High":"max","Low":"min","Close":"last","Volume":"sum"}).dropna()
                 df_m = df.resample("ME").agg({"Open":"first","High":"max","Low":"min","Close":"last","Volume":"sum"}).dropna()
                 if check_po(df) and check_po(df_w) and check_po(df_m) and cl <= float(bbu.iloc[-1]) * 1.01:
@@ -109,24 +115,17 @@ def main():
                     bb_l.append(f"・{name} ({sc})：{cl:,.0f}円{tag}")
             except Exception:
                 continue
-    header = f"■ 東証プライム全銘柄 朝イチ自動スクリーニング（対象:{len(codes)}銘柄）"
-    if err_msg:
-        header += f"\n※取得エラー詳細: {err_msg}"
     secs = [
-        header + "\n※1単元100万以下 / A〜Cは買い残消化3.0日以内 / Dは平均出来高100万株超限定",
+        f"■ 東証プライム全銘柄 朝イチ自動スクリーニング（対象:{len(codes)}銘柄）\n※1単元100万以下 / A〜C・Eは買い残消化3.0日以内 / Dは平均出来高100万株超限定",
         f"【順張り】日・週・月足 フルPO（{len(po)}件）\n" + ("\n".join(po[:15]) if po else "・該当なし"),
         f"【押し目】GC＋MA25上向き＋MA25タッチ（{len(ma25_l)}件）\n" + ("\n".join(ma25_l[:15]) if ma25_l else "・該当なし"),
         f"【初動】BBスクイーズ＋MACD反転（{len(bb_l)}件）\n" + ("\n".join(bb_l[:15]) if bb_l else "・該当なし"),
         f"【セリクラ】大出来高×買残急減(-10%超)×急落（{len(sc_l)}件）\n" + ("\n".join(sc_l[:15]) if sc_l else "・該当なし"),
+        f"【踏み上げ】信用倍率1.0倍未満×売り長＋25MA上（{len(sqz_m_l)}件）\n" + ("\n".join(sqz_m_l[:15]) if sqz_m_l else "・該当なし"),
     ]
-    msg = "\n\n".join(secs)
-    print(msg)
     if WEBHOOK_URL:
-        if len(msg) <= 1950:
-            requests.post(WEBHOOK_URL, json={"content": msg})
-        else:
-            requests.post(WEBHOOK_URL, json={"content": "\n\n".join(secs[:3])})
-            requests.post(WEBHOOK_URL, json={"content": "\n\n".join(secs[3:])})
+        requests.post(WEBHOOK_URL, json={"content": "\n\n".join(secs[:3])})
+        requests.post(WEBHOOK_URL, json={"content": "\n\n".join(secs[3:])})
 
 if __name__ == "__main__":
     main()
