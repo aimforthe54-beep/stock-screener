@@ -1,0 +1,27 @@
+name: Daily Stock Screener
+
+on:
+  schedule:
+    # 月〜金の朝7:45（日本時間）に自動実行（UTC 22:45 日〜木）
+    - cron: "45 22 * * 0-4"
+  workflow_dispatch:
+
+jobs:
+  run-screener:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run screening script
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: python screen.py
