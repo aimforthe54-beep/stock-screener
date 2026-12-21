@@ -16,15 +16,19 @@ import yfinance as yf
 from bs4 import BeautifulSoup
 
 BT_CONFIG = {
-    "INITIAL_CAPITAL": 3_000_000,
-    "MAX_POSITIONS": 3,
-    "HISTORY_PERIOD": "730d",
+    "INITIAL_CAPITAL": 3_000_000,  # 初期資金 300万円
+    "MAX_POSITIONS": 3,            # 最大同時保有数（1枠＝総資産の1/3）
+    "HISTORY_PERIOD": "730d",      # 直近730日（約2年）の1時間足検証
     "MAX_BUDGET": 1_000_000,
     "MIN_TURNOVER_20D": 500_000_000,
     "MIN_VOL_SELLCLIMAX": 500_000,
     "MAX_KAIRI_5MA": 5.0,
     "MAX_DAILY_GAIN": 3.5,
+    "MAX_DROP_30D_HIGH": -10.0,
     "MIN_RR_LIMIT": 1.35,
+    "MIN_RR_DIRECT": 1.30,
+    "MAX_GAP_UP_PCT": 1.5,         # 成行エントリー時の高値掴み防止（前日終値+1.5%超は除外）
+    "PANIC_ALERT_COUNT": 8,
     "PRE_PANIC_CRASH_COUNT": 15,
     "MAX_HOLD_DAYS": 10,
     "TAX_RATE": 0.20315,
@@ -33,6 +37,21 @@ BT_CONFIG = {
 
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 JPX_BASE = "https://" + "w" * 3 + ".jpx.co.jp"
+
+# 1時間足で勝率が証明された精鋭4戦略
+STRATEGY_PRIORITY = {
+    "dsc": 1,
+    "ma25": 2,
+    "rsi": 3,
+    "bb": 4,
+}
+
+STRATEGY_LABELS = {
+    "dsc": "1位:ディープセリクラ(成行)",
+    "ma25": "2位:新MA25押し目(指値)",
+    "rsi": "3位:RSI押し目(成行)",
+    "bb": "4位:BBスクイーズMACD(指値)",
+}
 
 def get_prime_tickers() -> dict[str, str]:
     try:
@@ -96,122 +115,16 @@ def fetch_hourly_data(codes: list[str]) -> dict[str, pd.DataFrame]:
         time.sleep(1.0)
     return hourly_map
 
-def extract_new_ma25_signals(
-    code: str,
-    name: str,
-    df: pd.DataFrame,
-    pre_panic_by_date: dict[Any, int],
-) -> list[dict[str, Any]]:
-    if len(df) < 100:
-        return []
-
-    close = df["Close"]
-    open_p = df["Open"]
-    high = df["High"]
-    low = df["Low"]
-    vol = df["Volume"]
-
-    ma5 = close.rolling(5).mean()
-    ma25 = close.rolling(25).mean()
-    ma75 = close.rolling(75).mean()
-    ma25_5d_ago = ma25.shift(5)
-    ma25_slope_5d = ((ma25 - ma25_5d_ago) / ma25_5d_ago) * 100
-
-    macd = close.ewm(span=12, adjust=False).mean() - close.ewm(span=26, adjust=False).mean()
-    vol_20d = vol.rolling(20).mean()
-    turnover_20d = (close * vol).rolling(20).mean()
-
-    tr = pd.concat(
-        [high - low, (high - close.shift(1)).abs(), (low - close.shift(1)).abs()],
-        axis=1,
-    ).max(axis=1)
-    atr14 = tr.rolling(14).mean()
-    recent_low_3d = low.rolling(3).min()
-
-    signals = []
-    dates = df.index
-    n = len(df)
-    short_code = code.replace(".T", "")
-
-    for i in range(80, n - BT_CONFIG["MAX_HOLD_DAYS"] - 1):
-        c_now = float(close.iloc[i])
-        c_prev = float(close.iloc[i - 1])
-        o_now = float(open_p.iloc[i])
-        h_now = float(high.iloc[i])
-        l_now = float(low.iloc[i])
-        v_20 = float(vol_20d.iloc[i])
-
-        if c_now * 100 > BT_CONFIG["MAX_BUDGET"] or float(turnover_20d.iloc[i]) < BT_CONFIG["MIN_TURNOVER_20D"]:
-            continue
-
-        m5 = float(ma5.iloc[i])
-        m5_prev = float(ma5.iloc[i - 1])
-        m25 = float(ma25.iloc[i])
-        m25_prev = float(ma25.iloc[i - 1])
-        m75 = float(ma75.iloc[i])
-        m75_prev = float(ma75.iloc[i - 1])
-
-        is_rpo = (c_now < m5 < m25 < m75) and (m5 < m5_prev) and (m25 < m25_prev) and (m75 < m75_prev)
-        kairi_25 = ((c_now - m25) / m25) * 100
-        d_key = dates[i]
-
-        if is_rpo and kairi_25 <= -7.0 and v_20 >= BT_CONFIG["MIN_VOL_SELLCLIMAX"]:
-            pre_panic_by_date[d_key] = pre_panic_by_date.get(d_key, 0) + 1
-
-        daily_gain = ((c_now - c_prev) / c_prev) * 100 if c_prev > 0 else 0.0
-        kairi_5 = ((c_now - m5) / m5) * 100 if m5 > 0 else 99.0
-        if daily_gain >= BT_CONFIG["MAX_DAILY_GAIN"] or kairi_5 >= BT_CONFIG["MAX_KAIRI_5MA"]:
-            continue
-
-        macd_now = float(macd.iloc[i])
-        macd_prev = float(macd.iloc[i - 1])
-        is_rebound = (c_now > o_now) or ((c_now - l_now) > (h_now - c_now))
-
-        # GC判定（1〜12日前まで幅広く判定し、後でパターン別に振り分け）
-        gc_2_7 = (m5 > m25) and any(
-            float(ma5.iloc[i - d]) <= float(ma25.iloc[i - d]) for d in range(2, 8)
-        )
-        gc_1_12 = (m5 > m25) and any(
-            float(ma5.iloc[i - d]) <= float(ma25.iloc[i - d]) for d in range(1, 13)
-        )
-
-        is_macd_positive = (macd_now > 0) and (macd_now >= macd_prev)
-        is_ma25_not_falling_hard = float(ma25_slope_5d.iloc[i]) >= -0.1
-
-        # パターンA: 下ヒゲがMA25を完全に割り込み終値でMA25上回復
-        wick_strict = (l_now < m25) and (c_now >= m25) and (c_now > o_now) and is_rebound
-        # パターンB: 安値がMA25付近(+0.3%以内)まで接近し終値でMA25上回復
-        wick_near = (l_now <= m25 * 1.003) and (c_now >= m25) and (c_now > o_now) and is_rebound
-
-        if gc_1_12 and is_macd_positive and wick_near and is_ma25_not_falling_hard and m25 > m75:
-            atr = float(atr14.iloc[i])
-            limit_buy = min(max(c_now - atr * 0.35, c_now * 0.985), c_now * 0.994)
-            sl_support = float(recent_low_3d.iloc[i]) * 0.997
-            sl_limit = max(min(max(sl_support, limit_buy - atr * 1.2), limit_buy * 0.982), limit_buy * 0.945)
-            rr_limit = (limit_buy * 1.03 - limit_buy) / (limit_buy - sl_limit)
-
-            if rr_limit >= BT_CONFIG["MIN_RR_LIMIT"]:
-                signals.append({
-                    "ticker": code,
-                    "code": short_code,
-                    "name": name,
-                    "signal_date": d_key,
-                    "sig_idx": i,
-                    "c_now": c_now,
-                    "limit_buy": limit_buy,
-                    "sl_limit": sl_limit,
-                    "rr_limit": rr_limit,
-                    "is_gc_2_7": gc_2_7,
-                    "is_wick_strict": wick_strict,
-                })
-
-    return signals
-def simulate_ma25_hourly(
+def simulate_trade_outcome_hourly(
     df_daily: pd.DataFrame,
     df_hourly: pd.DataFrame | None,
     sig_idx: int,
+    strategy: str,
+    mode: str,
+    c_now: float,
     limit_buy: float,
     sl: float,
+    tp: float,
 ) -> dict[str, Any] | None:
     if df_hourly is None or df_hourly.empty:
         return None
@@ -241,18 +154,30 @@ def simulate_ma25_hourly(
         b_open = float(bar["Open"])
         b_low = float(bar["Low"])
 
-        if ts == day1_bars.index[0] and b_open <= sl:
-            return None
-        if b_low <= limit_buy:
-            actual_entry = min(b_open, limit_buy)
+        if mode == "limit":
+            if ts == day1_bars.index[0] and b_open <= sl:
+                return None
+            if b_low <= limit_buy:
+                actual_entry = min(b_open, limit_buy)
+                entry_time = ts
+                break
+        else:
+            max_allowed_open = c_now * (1.0 + BT_CONFIG["MAX_GAP_UP_PCT"] / 100.0)
+            if b_open <= sl or b_open > max_allowed_open:
+                return None
+            actual_entry = b_open
             entry_time = ts
             break
 
     if actual_entry is None or entry_time is None:
         return None
 
-    actual_tp = actual_entry * 1.03
-    actual_sl = min(sl, actual_entry * 0.982)
+    if strategy == "dsc":
+        actual_tp = actual_entry * 1.07
+        actual_sl = min(sl, actual_entry * 0.95)
+    else:
+        actual_tp = actual_entry * 1.03
+        actual_sl = min(sl, actual_entry * 0.982)
 
     after_entry = sub_h.loc[sub_h.index >= entry_time]
     exit_price = None
@@ -290,20 +215,212 @@ def simulate_ma25_hourly(
         "entry_price": actual_entry,
         "ret_pct": ret_pct,
     }
-
-def simulate_portfolio(
-    outcomes: list[dict[str, Any]],
+def extract_raw_candidates(
+    code: str,
+    name: str,
+    df: pd.DataFrame,
     pre_panic_by_date: dict[Any, int],
+    dsc_count_by_date: dict[Any, int],
+) -> list[dict[str, Any]]:
+    """精鋭4戦略のシグナル抽出（ディープセリクラ・新MA25指値・RSI成行・BBスクイーズ）"""
+    if len(df) < 100:
+        return []
+
+    close = df["Close"]
+    open_p = df["Open"]
+    high = df["High"]
+    low = df["Low"]
+    vol = df["Volume"]
+
+    ma5 = close.rolling(5).mean()
+    ma20 = close.rolling(20).mean()
+    ma25 = close.rolling(25).mean()
+    ma75 = close.rolling(75).mean()
+    ma25_5d_ago = ma25.shift(5)
+    ma25_slope_5d = ((ma25 - ma25_5d_ago) / ma25_5d_ago) * 100
+    std20 = close.rolling(20).std()
+
+    bb_upper = ma20 + std20 * 2
+    bb_lower = ma20 - std20 * 2
+    bb_width = (bb_upper - bb_lower) / ma20
+
+    macd = close.ewm(span=12, adjust=False).mean() - close.ewm(span=26, adjust=False).mean()
+    macd_sig = macd.ewm(span=9, adjust=False).mean()
+
+    vol_20d = vol.rolling(20).mean()
+    vol_spike_3d = vol.rolling(3).max() / vol_20d.replace(0, float("nan"))
+    turnover_20d = (close * vol).rolling(20).mean()
+    high_30d = high.rolling(30).max()
+    bb_width_q30 = bb_width.rolling(60).quantile(0.30)
+
+    delta = close.diff()
+    gain = delta.clip(lower=0).rolling(14).mean()
+    loss = (-delta.clip(upper=0)).rolling(14).mean()
+    rsi = 100 - (100 / (1 + (gain / loss.replace(0, float("nan")))))
+
+    tr = pd.concat(
+        [high - low, (high - close.shift(1)).abs(), (low - close.shift(1)).abs()],
+        axis=1,
+    ).max(axis=1)
+    atr14 = tr.rolling(14).mean()
+    recent_low_3d = low.rolling(3).min()
+
+    raw_signals = []
+    dates = df.index
+    n = len(df)
+    short_code = code.replace(".T", "")
+
+    for i in range(80, n - BT_CONFIG["MAX_HOLD_DAYS"] - 1):
+        c_now = float(close.iloc[i])
+        c_prev = float(close.iloc[i - 1])
+        o_now = float(open_p.iloc[i])
+        h_now = float(high.iloc[i])
+        l_now = float(low.iloc[i])
+        v_20 = float(vol_20d.iloc[i])
+
+        if c_now * 100 > BT_CONFIG["MAX_BUDGET"] or float(turnover_20d.iloc[i]) < BT_CONFIG["MIN_TURNOVER_20D"]:
+            continue
+
+        m5 = float(ma5.iloc[i])
+        m5_prev = float(ma5.iloc[i - 1])
+        m20 = float(ma20.iloc[i])
+        m25 = float(ma25.iloc[i])
+        m25_prev = float(ma25.iloc[i - 1])
+        m75 = float(ma75.iloc[i])
+        m75_prev = float(ma75.iloc[i - 1])
+
+        is_rpo = (c_now < m5 < m25 < m75) and (m5 < m5_prev) and (m25 < m25_prev) and (m75 < m75_prev)
+        kairi_25 = ((c_now - m25) / m25) * 100
+        ma25_slope = ((m25 - m25_prev) / m25_prev) * 100
+        is_rebound = (c_now > o_now) or ((c_now - l_now) > (h_now - c_now))
+        d_key = dates[i]
+
+        if is_rpo and kairi_25 <= -7.0 and v_20 >= BT_CONFIG["MIN_VOL_SELLCLIMAX"]:
+            pre_panic_by_date[d_key] = pre_panic_by_date.get(d_key, 0) + 1
+
+        atr = float(atr14.iloc[i])
+        limit_buy = min(max(c_now - atr * 0.35, c_now * 0.985), c_now * 0.994)
+        tp_limit = limit_buy * 1.03
+        tp_direct = c_now * 1.03
+        tp_dsc = c_now * 1.07
+
+        sl_support = float(recent_low_3d.iloc[i]) * 0.997
+        sl_direct = max(min(max(sl_support, c_now - atr * 1.5), c_now * 0.982), c_now * 0.94)
+        sl_limit = max(min(max(sl_support, limit_buy - atr * 1.2), limit_buy * 0.982), limit_buy * 0.945)
+        sl_dsc = min(max(sl_support, c_now * 0.92), c_now * 0.95)
+
+        rr_limit = (tp_limit - limit_buy) / (limit_buy - sl_limit)
+        rr_direct = (tp_direct - c_now) / (c_now - sl_direct)
+        rr_dsc = (tp_dsc - c_now) / (c_now - sl_dsc)
+
+        candidates: list[tuple[str, str, float, float, float, float]] = []
+
+        # 1. ディープセリクラ（成行）
+        if (
+            v_20 >= BT_CONFIG["MIN_VOL_SELLCLIMAX"]
+            and is_rpo
+            and l_now <= float(bb_lower.iloc[i])
+            and float(vol_spike_3d.iloc[i]) >= 1.8
+            and is_rebound
+            and ma25_slope <= -0.5
+            and kairi_25 <= -15.0
+        ):
+            dsc_count_by_date[d_key] = dsc_count_by_date.get(d_key, 0) + 1
+            candidates.append(("dsc", "direct", c_now, sl_dsc, tp_dsc, rr_dsc))
+
+        daily_gain = ((c_now - c_prev) / c_prev) * 100 if c_prev > 0 else 0.0
+        kairi_5 = ((c_now - m5) / m5) * 100 if m5 > 0 else 99.0
+        if daily_gain < BT_CONFIG["MAX_DAILY_GAIN"] and kairi_5 < BT_CONFIG["MAX_KAIRI_5MA"]:
+            r_now = float(rsi.iloc[i])
+            r_prev = float(rsi.iloc[i - 1])
+            macd_now = float(macd.iloc[i])
+            macd_prev = float(macd.iloc[i - 1])
+            macd_sig_now = float(macd_sig.iloc[i])
+
+            # 2. 新MA25押し目（GC 1〜12日前・MACDプラス圏・下ヒゲMA25完全割れ・5日傾き-0.1%以上・ATR指値）
+            had_recent_gc = (m5 > m25) and any(
+                float(ma5.iloc[i - d]) <= float(ma25.iloc[i - d]) for d in range(1, 13)
+            )
+            if (
+                had_recent_gc
+                and macd_now > 0
+                and macd_now >= macd_prev
+                and l_now < m25
+                and c_now >= m25
+                and c_now > o_now
+                and is_rebound
+                and float(ma25_slope_5d.iloc[i]) >= -0.1
+                and m25 > m75
+                and rr_limit >= BT_CONFIG["MIN_RR_LIMIT"]
+            ):
+                candidates.append(("ma25", "limit", limit_buy, sl_limit, tp_limit, rr_limit))
+
+            # 3. RSI押し目（寄り付き成行・+1.5%ギャップガード）
+            h30 = float(high_30d.iloc[i])
+            drop_from_30d = ((c_now - h30) / h30) * 100 if h30 > 0 else -99.0
+            if (
+                m75 > m75_prev and m25 > m75 and r_prev <= 42.0 and r_now > r_prev
+                and drop_from_30d >= BT_CONFIG["MAX_DROP_30D_HIGH"]
+                and c_now > o_now and is_rebound and rr_direct >= BT_CONFIG["MIN_RR_DIRECT"]
+            ):
+                candidates.append(("rsi", "direct", c_now, sl_direct, tp_direct, rr_direct))
+
+            # 4. BBスクイーズ＋MACD（ATR指値）
+            if (
+                float(bb_width.iloc[i]) <= float(bb_width_q30.iloc[i])
+                and macd_now > macd_sig_now and macd_now > macd_prev
+                and m25 >= m25_prev * 0.998 and c_now > m20 and rr_limit >= BT_CONFIG["MIN_RR_LIMIT"]
+            ):
+                candidates.append(("bb", "limit", limit_buy, sl_limit, tp_limit, rr_limit))
+
+        if candidates:
+            candidates.sort(key=lambda x: STRATEGY_PRIORITY[x[0]])
+            st_key, mode, lb, sl_p, tp_p, rr_val = candidates[0]
+            raw_signals.append({
+                "ticker": code,
+                "code": short_code,
+                "name": name,
+                "strategy": st_key,
+                "signal_date": d_key,
+                "sig_idx": i,
+                "mode": mode,
+                "c_now": c_now,
+                "limit_buy": lb,
+                "sl": sl_p,
+                "tp": tp_p,
+                "rr": rr_val,
+            })
+
+    return raw_signals
+def run_multi_strategy_simulation(
+    all_signals: list[dict[str, Any]],
+    pre_panic_by_date: dict[Any, int],
+    dsc_count_by_date: dict[Any, int],
+    use_cash_guard: bool = True,
 ) -> dict[str, Any]:
-    filtered = [
-        s for s in outcomes
-        if pre_panic_by_date.get(s["signal_date"], 0) < BT_CONFIG["PRE_PANIC_CRASH_COUNT"]
-    ]
-    if not filtered:
+    if not all_signals:
         return {}
 
-    sorted_sigs = sorted(filtered, key=lambda x: (x["entry_date"], -x["rr_limit"]))
-    all_dates = sorted(list({s["entry_date"] for s in sorted_sigs} | {s["exit_date"] for s in sorted_sigs}))
+    filtered_sigs = []
+    skipped_by_guard = 0
+    for s in all_signals:
+        if s["strategy"] == "dsc":
+            if dsc_count_by_date.get(s["signal_date"], 0) < BT_CONFIG["PANIC_ALERT_COUNT"]:
+                continue
+        if use_cash_guard and s["strategy"] != "dsc":
+            if pre_panic_by_date.get(s["signal_date"], 0) >= BT_CONFIG["PRE_PANIC_CRASH_COUNT"]:
+                skipped_by_guard += 1
+                continue
+        filtered_sigs.append(s)
+
+    sorted_sigs = sorted(
+        filtered_sigs,
+        key=lambda x: (x["entry_date"], STRATEGY_PRIORITY[x["strategy"]], -x["rr"]),
+    )
+
+    all_dates = sorted(
+        list({s["entry_date"] for s in sorted_sigs} | {s["exit_date"] for s in sorted_sigs})
+    )
 
     sigs_by_entry: dict[Any, list[dict[str, Any]]] = {}
     for s in sorted_sigs:
@@ -315,7 +432,9 @@ def simulate_portfolio(
 
     active_positions: list[dict[str, Any]] = []
     executed_trades: list[dict[str, Any]] = []
+    yearly_equity: dict[int, float] = {}
     yearly_profit_gross: dict[int, float] = {}
+
     peak_equity = cash
     max_dd_pct = 0.0
 
@@ -354,6 +473,7 @@ def simulate_portfolio(
         dd = ((current_equity - peak_equity) / peak_equity) * 100
         if dd < max_dd_pct:
             max_dd_pct = dd
+        yearly_equity[yr] = current_equity
 
     for pos in active_positions:
         yr = pos["exit_date"].year
@@ -361,21 +481,41 @@ def simulate_portfolio(
         yearly_profit_gross[yr] = yearly_profit_gross.get(yr, 0.0) + gross_pnl
         cash += pos["invested"] + gross_pnl
         executed_trades.append({**pos, "gross_pnl": gross_pnl})
+        yearly_equity[yr] = cash
 
     total_tax = sum(max(0.0, pnl) * tax_rate for pnl in yearly_profit_gross.values())
+    final_gross = cash
+    final_net = cash - total_tax
+
     wins = [t for t in executed_trades if t["gross_pnl"] > 0]
     losses = [t for t in executed_trades if t["gross_pnl"] <= 0]
+    win_rate = (len(wins) / len(executed_trades)) * 100 if executed_trades else 0.0
+    avg_win = sum(t["ret_pct"] for t in wins) / len(wins) if wins else 0.0
+    avg_loss = sum(t["ret_pct"] for t in losses) / len(losses) if losses else 0.0
+
+    by_strategy: dict[str, dict[str, Any]] = {}
+    for k in STRATEGY_PRIORITY.keys():
+        st_trades = [t for t in executed_trades if t["strategy"] == k]
+        st_wins = [t for t in st_trades if t["gross_pnl"] > 0]
+        by_strategy[k] = {
+            "count": len(st_trades),
+            "win_rate": (len(st_wins) / len(st_trades)) * 100 if st_trades else 0.0,
+            "pnl": sum(t["gross_pnl"] for t in st_trades),
+        }
 
     return {
-        "count": len(executed_trades),
-        "win_rate": (len(wins) / len(executed_trades)) * 100 if executed_trades else 0.0,
-        "avg_win": sum(t["ret_pct"] for t in wins) / len(wins) if wins else 0.0,
-        "avg_loss": sum(t["ret_pct"] for t in losses) / len(losses) if losses else 0.0,
-        "final_gross": cash,
-        "final_net": cash - total_tax,
+        "executed_count": len(executed_trades),
+        "skipped_by_guard": skipped_by_guard,
+        "win_rate": win_rate,
+        "avg_win": avg_win,
+        "avg_loss": avg_loss,
+        "final_gross": final_gross,
+        "final_net": final_net,
         "max_dd_pct": max_dd_pct,
+        "yearly_equity": yearly_equity,
+        "yearly_profit_gross": yearly_profit_gross,
+        "by_strategy": by_strategy,
     }
-
 def main() -> None:
     start_time = time.time()
     tickers = get_prime_tickers()
@@ -385,8 +525,9 @@ def main() -> None:
 
     codes = list(tickers.keys())
     daily_map: dict[str, pd.DataFrame] = {}
-    ma25_signals: list[dict[str, Any]] = []
+    raw_candidates: list[dict[str, Any]] = []
     pre_panic_by_date: dict[Any, int] = {}
+    dsc_count_by_date: dict[Any, int] = {}
 
     chunk_size = BT_CONFIG["CHUNK_SIZE"]
     for i in range(0, len(codes), chunk_size):
@@ -407,53 +548,56 @@ def main() -> None:
                 df = data[code].dropna() if is_multi else data.dropna()
                 if len(df) >= 100:
                     daily_map[code] = df
-                    sigs = extract_new_ma25_signals(code, tickers[code], df, pre_panic_by_date)
-                    ma25_signals.extend(sigs)
+                    cands = extract_raw_candidates(code, tickers[code], df, pre_panic_by_date, dsc_count_by_date)
+                    raw_candidates.extend(cands)
             except Exception:
                 continue
 
-    sig_tickers = sorted(list({s["ticker"] for s in ma25_signals}))
-    print(f"新MA25押し目候補総数: {len(ma25_signals)}件（対象: {len(sig_tickers)}銘柄）-> 1時間足取得中...")
+    sig_tickers = sorted(list({c["ticker"] for c in raw_candidates}))
+    print(f"精鋭4戦略シグナル候補: {len(raw_candidates)}件（対象: {len(sig_tickers)}銘柄）-> 1時間足取得中...")
     hourly_map = fetch_hourly_data(sig_tickers)
 
-    # 全候補の1時間足約定結果を一度だけ計算して高速比較
-    all_outcomes: list[dict[str, Any]] = []
-    for s in ma25_signals:
-        out = simulate_ma25_hourly(
-            daily_map[s["ticker"]],
-            hourly_map.get(s["ticker"]),
-            s["sig_idx"],
-            s["limit_buy"],
-            s["sl_limit"],
+    hourly_outcomes: list[dict[str, Any]] = []
+    for c in raw_candidates:
+        code = c["ticker"]
+        out_h = simulate_trade_outcome_hourly(
+            daily_map[code],
+            hourly_map.get(code),
+            c["sig_idx"],
+            c["strategy"],
+            c["mode"],
+            c["c_now"],
+            c["limit_buy"],
+            c["sl"],
+            c["tp"],
         )
-        if out is not None:
-            all_outcomes.append({**s, **out})
+        if out_h is not None:
+            hourly_outcomes.append({**c, **out_h})
 
-    variants = [
-        ("① 従来基準（GC 2〜7日前 ＋ MA25下ヒゲ完全割れ）", lambda x: x["is_gc_2_7"] and x["is_wick_strict"]),
-        ("② GC拡大版（GC 1〜12日前 ＋ MA25下ヒゲ完全割れ）", lambda x: x["is_wick_strict"]),
-        ("③ GC拡大＋タッチ緩和（GC 1〜12日前 ＋ MA25 +0.3%接近）", lambda x: True),
-    ]
+    res_hourly = run_multi_strategy_simulation(hourly_outcomes, pre_panic_by_date, dsc_count_by_date, use_cash_guard=True)
+    elapsed = time.time() - start_time
 
     print("=" * 72)
-    print("■ 【新MA25押し目 条件拡大パターン別 1時間足（1h）比較（直近730日）】")
-    print("※初期資金:300万円 / 最大3銘柄同時保有・100株単元複利 / ATR指値")
+    print(f"■ 【精鋭4戦略（新MA25指値＋RSI成行＋ディープ＋BB）1時間足・統合検証】（{elapsed:.1f}秒）")
+    print("※直近730日 / 初期資金:300万円 / 最大3銘柄同時保有・100株単元複利")
     print("=" * 72)
 
-    for label, cond_fn in variants:
-        sub_outcomes = [o for o in all_outcomes if cond_fn(o)]
-        res = simulate_portfolio(sub_outcomes, pre_panic_by_date)
-        if not res:
-            print(f"\n{label}\n・約定なし")
-            continue
+    if res_hourly:
+        print(f"・実約定数：{res_hourly['executed_count']:,}回（予兆回避スキップ：{res_hourly['skipped_by_guard']:,}回）")
+        print(f"・全体勝率：{res_hourly['win_rate']:.1f}%（平均勝ち:{res_hourly['avg_win']:+.2f}% / 平均負け:{res_hourly['avg_loss']:+.2f}%）")
+        print(f"・最大ドローダウン：{res_hourly['max_dd_pct']:.1f}%")
+        print(f"・最終資産（税引前）：{res_hourly['final_gross']/10000:,.1f}万円")
+        print(f"・最終資産（税引後）：{res_hourly['final_net']/10000:,.1f}万円")
+        print("\n【戦略別パフォーマンス内訳（1時間足ベース）】")
+        for k, st in res_hourly["by_strategy"].items():
+            print(f"  - {STRATEGY_LABELS[k]:<24}：約定 {st['count']:>4}回 / 勝率 {st['win_rate']:>5.1f}% / 損益 {st['pnl']/10000:>+7.1f}万円")
 
-        print(f"\n{label}")
-        print(f"・実約定数：{res['count']:,}回 / 勝率：{res['win_rate']:.1f}%（平均勝ち:{res['avg_win']:+.2f}% / 平均負け:{res['avg_loss']:+.2f}%）")
-        print(f"・最大ドローダウン：{res['max_dd_pct']:.1f}%")
-        print(f"・最終資産（税引前）：{res['final_gross']/10000:,.1f}万円（税引後：{res['final_net']/10000:,.1f}万円）")
-
-    print("\n" + "=" * 72)
-    print(f"完了時間: {time.time() - start_time:.1f}秒")
+        print("\n【年別資産推移（税引前）】")
+        for yr in sorted(res_hourly["yearly_equity"].keys()):
+            eq = res_hourly["yearly_equity"][yr]
+            pnl = res_hourly["yearly_profit_gross"].get(yr, 0.0)
+            print(f"  - {yr}年：年末資産 {eq/10000:>7,.1f}万円 (年間損益 {pnl/10000:>+6,.1f}万円)")
+    print("=" * 72)
 
 if __name__ == "__main__":
     main()
