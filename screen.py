@@ -17,7 +17,6 @@ for pkg in ("openpyxl", "xlrd", "jpholiday"):
         subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", pkg])
 
 import jpholiday
-
 import pandas as pd
 import requests
 import yfinance as yf
@@ -41,8 +40,7 @@ CONFIG = {
     "EARNINGS_WARN_DAYS": 7,
     "PANIC_ALERT_COUNT": 8,
     "PRE_PANIC_CRASH_COUNT": 15,
-    "PRE_PANIC_RPO_RATIO": 35.0,
-    "CHUNK_SIZE": 400,
+    "CHUNK_SIZE": 500,
     "HISTORY_PERIOD": "1y",
     "DISCORD_MAX_LEN": 1900,
     "LOG_CSV_PATH": "screening_log.csv",
@@ -53,14 +51,21 @@ WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 JPX_BASE = "https://" + "www." + "jpx.co.jp"
 
-
 def jst_today() -> datetime.date:
     return datetime.datetime.now(JST).date()
 
+def is_market_holiday(target_date: datetime.date) -> bool:
+    if target_date.weekday() >= 5:
+        return True
+    if (target_date.month == 12 and target_date.day == 31) or (
+        target_date.month == 1 and target_date.day <= 3
+    ):
+        return True
+    return jpholiday.is_holiday(target_date)
 
 def get_nikkei_status() -> tuple[str, float]:
     try:
-        nk = yf.download("^N225", period="3mo", progress=False, auto_adjust=False)
+        nk = yf.download("^N225", period="3mo", progress=False)
         if nk is None or nk.empty or len(nk) < 25:
             return "地合いデータ取得不可", 0.0
         close_col = nk["Close"]
@@ -76,7 +81,6 @@ def get_nikkei_status() -> tuple[str, float]:
         return f"日経平均:{nk_now:,.0f}円 (25MA比:{kairi:+.2f}% / {regime})", kairi
     except Exception:
         return "地合いデータ取得不可", 0.0
-
 
 def get_prime_tickers() -> dict[str, tuple[str, str]]:
     try:
@@ -150,7 +154,6 @@ def parse_margin_excel(file_url: str) -> dict[str, float]:
                 out[f"{code}.T"] = float(bv)
     return out
 
-
 def get_margin_data() -> tuple[dict[str, float], dict[str, float]]:
     try:
         url = f"{JPX_BASE}/markets/statistics-equities/margin/04.html"
@@ -171,7 +174,6 @@ def get_margin_data() -> tuple[dict[str, float], dict[str, float]]:
     except Exception as e:
         print(f"[Error] 信用残取得失敗: {e}")
         return {}, {}
-
 
 def is_perfect_order(df: pd.DataFrame, reverse: bool = False) -> bool:
     if len(df) < 76:
@@ -195,7 +197,6 @@ def is_perfect_order(df: pd.DataFrame, reverse: bool = False) -> bool:
         and (ma25.iloc[-1] < ma25.iloc[-2])
         and (ma75.iloc[-1] < ma75.iloc[-2])
     )
-
 
 def calc_indicators(
     df: pd.DataFrame,
@@ -357,7 +358,6 @@ def format_trade_guide(ind: dict[str, Any], mode: str = "direct") -> tuple[str, 
         rr = (tp - cl) / denom
         return f" → 成行(上限{ind['max_gap_open']:,.0f}) / +3%利確:{tp:,.0f} / 損切:{sl:,.0f}({sl_pct:.1f}%,RR:{rr:.1f})", rr, sl
 
-
 def check_deep_sell_climax(
     df: pd.DataFrame,
     ind: dict[str, Any],
@@ -398,7 +398,6 @@ def check_deep_sell_climax(
     text = f"・{label}：{cl:,.0f}円({ind['unit_cost_man']:.1f}万/代{ind['turnover_oku']:.0f}億) (乖離{kairi:.1f}% / 傾き{slope:.2f}%{m_info}){tag}{guide}"
     results["dsc"].append({"sort": kairi, "code": ind["code"], "text": text, "ind": ind_copy, "sub_tags": []})
     return True
-
 
 def check_core_pullback_strategies(
     ind: dict[str, Any], label: str, tag: str, dtc_sort: float, results: dict[str, list[dict[str, Any]]]
@@ -472,7 +471,6 @@ def check_core_pullback_strategies(
             top_item["sub_tags"] = [short_names[k] for k, _ in matched[1:]]
         results[top_key].append(top_item)
 
-
 def analyze_stock(
     code: str,
     name_sector: tuple[str, str],
@@ -534,7 +532,6 @@ def fetch_earnings_warning(short_code: str) -> str:
         return ""
     except Exception:
         return ""
-
 
 def enrich_and_save_csv(results: dict[str, list[dict[str, Any]]]) -> dict[str, str]:
     unique_codes = {
@@ -601,7 +598,6 @@ def enrich_and_save_csv(results: dict[str, list[dict[str, Any]]]) -> dict[str, s
 
     return earnings_map
 
-
 def format_section(title: str, items: list[dict[str, Any]], limit: int = 15) -> str:
     sorted_items = sorted(items, key=lambda x: x["sort"])[:limit]
     if not sorted_items:
@@ -609,7 +605,6 @@ def format_section(title: str, items: list[dict[str, Any]], limit: int = 15) -> 
     lines = [x["final_line"] for x in sorted_items]
     extra = f"\n…ほか {len(items) - limit}件（CSV参照）" if len(items) > limit else ""
     return f"{title}（{len(items)}件）\n" + "\n".join(lines) + extra
-
 
 def post_discord_with_retry(content: str) -> None:
     if not content.strip():
@@ -627,7 +622,6 @@ def post_discord_with_retry(content: str) -> None:
             if attempt == 2:
                 print(f"[Error] Discord送信失敗: {e}")
             time.sleep(1.5)
-
 
 def send_discord(sections: list[str]) -> None:
     if not WEBHOOK_URL:
@@ -663,7 +657,6 @@ def send_discord(sections: list[str]) -> None:
     if buffer:
         post_discord_with_retry(buffer)
 
-
 def extract_ticker_df(data: pd.DataFrame, code: str) -> pd.DataFrame | None:
     try:
         if isinstance(data.columns, pd.MultiIndex):
@@ -682,17 +675,6 @@ def extract_ticker_df(data: pd.DataFrame, code: str) -> pd.DataFrame | None:
         return df[req_cols].dropna()
     except Exception:
         return None
-def is_market_holiday(target_date: datetime.date) -> bool:
-    # 土日判定
-    if target_date.weekday() >= 5:
-        return True
-    # 東証の年末年始休場（12月31日〜1月3日）
-    if (target_date.month == 12 and target_date.day == 31) or (
-        target_date.month == 1 and target_date.day <= 3
-    ):
-        return True
-    # 日本の国民の祝日・振替休日
-    return jpholiday.is_holiday(target_date)
 
 def main() -> None:
     today = jst_today()
@@ -701,12 +683,7 @@ def main() -> None:
         return
 
     start_time = time.time()
-    # （以下は既存の main() の処理そのまま）
-
-
-def main() -> None:
-    start_time = time.time()
-    nk_status, nk_kairi = get_nikkei_status()
+    nk_status, _ = get_nikkei_status()
     tickers = get_prime_tickers()
     if not tickers:
         print("銘柄リストが空のため終了します")
@@ -729,7 +706,6 @@ def main() -> None:
                 group_by="ticker",
                 threads=True,
                 progress=False,
-                auto_adjust=False,
             )
         except Exception as e:
             print(f"[Warn] チャンク取得失敗 ({i}~): {e}")
@@ -758,12 +734,11 @@ def main() -> None:
     rpo_ratio = (market_stats["rpo_count"] / valid) * 100
     pre_panic = market_stats["pre_panic_count"]
 
-    is_deep_warning = (pre_panic >= CONFIG["PRE_PANIC_CRASH_COUNT"]) or (
-        rpo_ratio >= CONFIG["PRE_PANIC_RPO_RATIO"] and nk_kairi <= -3.0
-    )
+    # バックテスト完全一致：急落予備軍15銘柄以上でディープ予兆アラート発動
+    is_deep_warning = pre_panic >= CONFIG["PRE_PANIC_CRASH_COUNT"]
 
     header_lines = [
-        f"📊 **【精鋭4戦略スクリーニング結果（1h検証済仕様）】** ({jst_today().isoformat()} / {elapsed:.1f}秒)",
+        f"📊 **【精鋭4戦略スクリーニング結果（1h検証済仕様）】** ({today.isoformat()} / {elapsed:.1f}秒)",
         f"・地合い：{nk_status}",
         f"・市場体温：逆PO比率 {rpo_ratio:.1f}% / 急落予備軍 {pre_panic}銘柄 / セリクラ発生 {raw_dsc}件",
     ]
@@ -781,7 +756,6 @@ def main() -> None:
     ]
 
     send_discord(sections)
-
 
 if __name__ == "__main__":
     main()
