@@ -230,6 +230,7 @@ def extract_all_signals(
                 "ticker": code, "code": short_code, "name": name,
                 "signal_date": d_key, "sig_idx": i,
                 "entry_target": c_now, "tp_mult": 1.07, "sl": sl_dsc, "rr": rr_dsc,
+                "above_ma25": c_now > m25,
             })
             continue
 
@@ -274,6 +275,7 @@ def extract_all_signals(
                 "ticker": code, "code": short_code, "name": name,
                 "signal_date": d_key, "sig_idx": i,
                 "entry_target": limit_buy, "tp_mult": 1.03, "sl": sl_limit, "rr": rr_limit,
+                "above_ma25": c_now > m25,
             })
             continue
 
@@ -294,6 +296,7 @@ def extract_all_signals(
                 "ticker": code, "code": short_code, "name": name,
                 "signal_date": d_key, "sig_idx": i,
                 "entry_target": c_now, "tp_mult": 1.03, "sl": sl_direct, "rr": rr_direct,
+                "above_ma25": c_now > m25,
             })
             continue
 
@@ -313,6 +316,7 @@ def extract_all_signals(
                 "ticker": code, "code": short_code, "name": name,
                 "signal_date": d_key, "sig_idx": i,
                 "entry_target": limit_buy, "tp_mult": 1.03, "sl": sl_limit, "rr": rr_limit,
+                "above_ma25": c_now > m25,
             })
 
     return signals
@@ -409,74 +413,8 @@ def simulate_trade_hourly(
         "entry_price": actual_entry,
         "ret_pct": ret_pct,
     }
-def main() -> None:
-    start_time = time.time()
-    tickers = get_prime_tickers()
-    if not tickers:
-        print("銘柄リストが空のため終了します")
-        return
 
-    nk_df = yf.download("^N225", period=BT_CONFIG["HISTORY_PERIOD"], progress=False, auto_adjust=False)
-    nk_kairi_map: dict[Any, float] = {}
-    if nk_df is not None and not nk_df.empty:
-        nk_c = nk_df["Close"].iloc[:, 0] if isinstance(nk_df["Close"], pd.DataFrame) else nk_df["Close"]
-        nk_ma25 = nk_c.rolling(25).mean()
-        for dt, c_val, m_val in zip(nk_c.index, nk_c, nk_ma25):
-            if pd.notna(m_val) and m_val > 0:
-                nk_kairi_map[dt] = ((float(c_val) - float(m_val)) / float(m_val)) * 100
-
-    codes = list(tickers.keys())
-    daily_map: dict[str, pd.DataFrame] = {}
-    raw_signals: list[dict[str, Any]] = []
-    market_by_date: dict[Any, dict[str, int]] = {}
-
-    chunk_size = BT_CONFIG["CHUNK_SIZE"]
-    for i in range(0, len(codes), chunk_size):
-        chunk = codes[i : i + chunk_size]
-        data = yf.download(
-            chunk,
-            period=BT_CONFIG["HISTORY_PERIOD"],
-            group_by="ticker",
-            threads=True,
-            progress=False,
-            auto_adjust=False,
-        )
-        if data is None or data.empty:
-            continue
-        for code in chunk:
-            df = extract_df(data, code)
-            if df is not None and len(df) >= 100:
-                daily_map[code] = df
-                raw_signals.extend(extract_all_signals(code, tickers[code], df, market_by_date))
-
-    valid_signals = []
-    skipped_warn = 0
-    for s in raw_signals:
-        m = market_by_date.get(s["signal_date"], {"valid": 1, "rpo": 0, "pre_panic": 0, "raw_dsc": 0})
-        if s["strategy"] == "dsc":
-            if m["raw_dsc"] >= BT_CONFIG["PANIC_ALERT_COUNT"]:
-                valid_signals.append(s)
-        else:
-            rpo_ratio = (m["rpo"] / max(m["valid"], 1)) * 100
-            nk_k = nk_kairi_map.get(s["signal_date"], 0.0)
-            is_warn = (m["pre_panic"] >= BT_CONFIG["PRE_PANIC_CRASH_COUNT"]) or (
-                rpo_ratio >= BT_CONFIG["PRE_PANIC_RPO_RATIO"] and nk_k <= -3.0
-            )
-            if is_warn:
-                skipped_warn += 1
-            else:
-                valid_signals.append(s)
-
-    sig_tickers = sorted(list({s["ticker"] for s in valid_signals}))
-    print(f"最終精鋭4戦略シグナル候補: {len(valid_signals)}件（対象: {len(sig_tickers)}銘柄）-> 1時間足取得中...")
-    hourly_map = fetch_hourly_data(sig_tickers)
-
-    outcomes: list[dict[str, Any]] = []
-    for s in valid_signals:
-        out = simulate_trade_hourly(daily_map[s["ticker"]], hourly_map.get(s["ticker"]), s)
-        if out is not None:
-            outcomes.append({**s, **out})
-
+def run_portfolio_sim(outcomes: list[dict[str, Any]]) -> dict[str, Any]:
     sorted_sigs = sorted(outcomes, key=lambda x: (x["entry_date"], x["priority"], -x["rr"]))
     all_dates = sorted(list({s["entry_date"] for s in sorted_sigs} | {s["exit_date"] for s in sorted_sigs}))
     sigs_by_entry: dict[Any, list[dict[str, Any]]] = {}
@@ -539,15 +477,26 @@ def main() -> None:
     wins = [t for t in executed if t["gross_pnl"] > 0]
     losses = [t for t in executed if t["gross_pnl"] <= 0]
 
+    return {
+        "executed": executed,
+        "count": len(executed),
+        "win_rate": (len(wins) / max(len(executed), 1)) * 100,
+        "avg_win": sum(t["ret_pct"] for t in wins) / max(len(wins), 1),
+        "avg_loss": sum(t["ret_pct"] for t in losses) / max(len(losses), 1),
+        "max_dd": max_dd,
+        "final_gross": cash,
+        "final_net": cash - total_tax,
+        "yearly_end_eq": yearly_end_eq,
+    }
+def print_report(title: str, res: dict[str, Any], skipped_warn: int) -> None:
     print("=" * 72)
-    print(f"■ 【最終精鋭4戦略（screen.py完全同期）1時間足・統合検証】（{time.time() - start_time:.1f}秒）")
-    print("※直近725日 / 初期資金:300万円 / 最大3銘柄同時保有・100株単元複利")
+    print(f"■ {title}")
     print("=" * 72)
-    print(f"・実約定数：{len(executed)}回（予兆回避スキップ：{skipped_warn}回）")
-    print(f"・全体勝率：{(len(wins)/max(len(executed),1))*100:.1f}%（平均勝ち:{sum(t['ret_pct'] for t in wins)/max(len(wins),1):+.2f}% / 平均負け:{sum(t['ret_pct'] for t in losses)/max(len(losses),1):+.2f}%）")
-    print(f"・最大ドローダウン：{max_dd:.1f}%")
-    print(f"・最終資産（税引前）：{cash/10000:,.1f}万円")
-    print(f"・最終資産（税引後）：{(cash - total_tax)/10000:,.1f}万円")
+    print(f"・実約定数：{res['count']}回（予兆回避スキップ：{skipped_warn}回）")
+    print(f"・全体勝率：{res['win_rate']:.1f}%（平均勝ち:{res['avg_win']:+.2f}% / 平均負け:{res['avg_loss']:+.2f}%）")
+    print(f"・最大ドローダウン：{res['max_dd']:.1f}%")
+    print(f"・最終資産（税引前）：{res['final_gross']/10000:,.1f}万円")
+    print(f"・最終資産（税引後）：{res['final_net']/10000:,.1f}万円")
 
     print("\n【戦略別パフォーマンス内訳（1時間足ベース）】")
     labels = {
@@ -556,21 +505,96 @@ def main() -> None:
         "rsi": "3位:RSI押し目(成行)",
         "bb": "4位:BBスクイーズ(RSI45-65)",
     }
-    for k, title in labels.items():
+    executed = res["executed"]
+    for k, name in labels.items():
         sub = [t for t in executed if t["strategy"] == k]
         w = [t for t in sub if t["gross_pnl"] > 0]
         pnl_sum = sum(t["gross_pnl"] for t in sub) / 10000.0
         wr = (len(w) / len(sub) * 100) if sub else 0.0
-        print(f" - {title:<25}：約定 {len(sub):>3}回 / 勝率 {wr:>5.1f}% / 損益 {pnl_sum:>+7.1f}万円")
+        print(f" - {name:<25}：約定 {len(sub):>3}回 / 勝率 {wr:>5.1f}% / 損益 {pnl_sum:>+7.1f}万円")
 
-    print("\n【年別資産推移（税引前）】")
-    prev_eq = BT_CONFIG["INITIAL_CAPITAL"]
-    for yr in sorted(yearly_end_eq.keys()):
-        eq = yearly_end_eq[yr]
-        diff = eq - prev_eq
-        print(f" - {yr}年：年末資産 {eq/10000:,.1f}万円 (年間損益 {diff/10000:>+7.1f}万円)")
-        prev_eq = eq
+def main() -> None:
+    start_time = time.time()
+    tickers = get_prime_tickers()
+    if not tickers:
+        print("銘柄リストが空のため終了します")
+        return
+
+    nk_df = yf.download("^N225", period=BT_CONFIG["HISTORY_PERIOD"], progress=False, auto_adjust=False)
+    nk_kairi_map: dict[Any, float] = {}
+    if nk_df is not None and not nk_df.empty:
+        nk_c = nk_df["Close"].iloc[:, 0] if isinstance(nk_df["Close"], pd.DataFrame) else nk_df["Close"]
+        nk_ma25 = nk_c.rolling(25).mean()
+        for dt, c_val, m_val in zip(nk_c.index, nk_c, nk_ma25):
+            if pd.notna(m_val) and m_val > 0:
+                nk_kairi_map[dt] = ((float(c_val) - float(m_val)) / float(m_val)) * 100
+
+    codes = list(tickers.keys())
+    daily_map: dict[str, pd.DataFrame] = {}
+    raw_signals: list[dict[str, Any]] = []
+    market_by_date: dict[Any, dict[str, int]] = {}
+
+    chunk_size = BT_CONFIG["CHUNK_SIZE"]
+    for i in range(0, len(codes), chunk_size):
+        chunk = codes[i : i + chunk_size]
+        data = yf.download(
+            chunk,
+            period=BT_CONFIG["HISTORY_PERIOD"],
+            group_by="ticker",
+            threads=True,
+            progress=False,
+            auto_adjust=False,
+        )
+        if data is None or data.empty:
+            continue
+        for code in chunk:
+            df = extract_df(data, code)
+            if df is not None and len(df) >= 100:
+                daily_map[code] = df
+                raw_signals.extend(extract_all_signals(code, tickers[code], df, market_by_date))
+
+    valid_signals = []
+    skipped_warn = 0
+    for s in raw_signals:
+        m = market_by_date.get(s["signal_date"], {"valid": 1, "rpo": 0, "pre_panic": 0, "raw_dsc": 0})
+        if s["strategy"] == "dsc":
+            if m["raw_dsc"] >= BT_CONFIG["PANIC_ALERT_COUNT"]:
+                valid_signals.append(s)
+        else:
+            rpo_ratio = (m["rpo"] / max(m["valid"], 1)) * 100
+            nk_k = nk_kairi_map.get(s["signal_date"], 0.0)
+            is_warn = (m["pre_panic"] >= BT_CONFIG["PRE_PANIC_CRASH_COUNT"]) or (
+                rpo_ratio >= BT_CONFIG["PRE_PANIC_RPO_RATIO"] and nk_k <= -3.0
+            )
+            if is_warn:
+                skipped_warn += 1
+            else:
+                valid_signals.append(s)
+
+    sig_tickers = sorted(list({s["ticker"] for s in valid_signals}))
+    print(f"シグナル候補: {len(valid_signals)}件（対象: {len(sig_tickers)}銘柄）-> 1時間足取得中...")
+    hourly_map = fetch_hourly_data(sig_tickers)
+
+    outcomes_base: list[dict[str, Any]] = []
+    for s in valid_signals:
+        out = simulate_trade_hourly(daily_map[s["ticker"]], hourly_map.get(s["ticker"]), s)
+        if out is not None:
+            outcomes_base.append({**s, **out})
+
+    # パターン2：RSI押し目のみ「終値 > 25日線 (above_ma25)」を必須化
+    outcomes_ma25_filter = [
+        o for o in outcomes_base
+        if not (o["strategy"] == "rsi" and not o["above_ma25"])
+    ]
+
+    res_base = run_portfolio_sim(outcomes_base)
+    res_filtered = run_portfolio_sim(outcomes_ma25_filter)
+
+    print_report("① 現行4戦略ベース（RSI押し目・25日線制限なし）", res_base, skipped_warn)
+    print()
+    print_report("② 改良版4戦略（RSI押し目に「終値 > 25日線」を追加）", res_filtered, skipped_warn)
     print("=" * 72)
+    print(f"完了時間: {time.time() - start_time:.1f}秒")
 
 if __name__ == "__main__":
     main()
