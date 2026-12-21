@@ -2,7 +2,6 @@ import io
 import subprocess
 import sys
 import time
-from typing import Any
 
 for pkg in ("openpyxl", "xlrd"):
     try:
@@ -20,9 +19,9 @@ CONFIG = {
     "MIN_TURNOVER_20D": 500_000_000,
     "MAX_DAYS_TO_COVER": 3.0,
     "CHUNK_SIZE": 500,
-    "HISTORY_PERIOD": "1y",
-    "LOOKBACK_START": 45,  # 45営業日前（約2ヶ月前）
-    "LOOKBACK_END": 10,    # 10営業日後まで追跡するため10営業日前まで
+    "HISTORY_PERIOD": "2y",  # 1年検証＋助走期間（75日線・60日BB幅）用
+    "LOOKBACK_START": 240,   # 約1年前（240営業日前）
+    "LOOKBACK_END": 10,      # 10営業日後まで追跡するため10営業日前まで
 }
 
 HEADERS = {"User-Agent": "Mozilla/5.0"}
@@ -55,7 +54,7 @@ def get_prime_tickers() -> dict[str, str]:
                     break
     return tickers
 
-def parse_margin_excel(file_url: str) -> dict[str, tuple[float, float | None]]:
+def parse_margin_excel(file_url: str) -> dict[str, float]:
     content = requests.get(file_url, headers=HEADERS, timeout=20).content
     df = pd.read_excel(io.BytesIO(content), header=None)
 
@@ -83,10 +82,10 @@ def parse_margin_excel(file_url: str) -> dict[str, tuple[float, float | None]]:
         if len(code) == 4 and code.isdigit():
             bv = pd.to_numeric(str(r[buy_col]).replace(",", ""), errors="coerce")
             if pd.notna(bv):
-                out[f"{code}.T"] = (float(bv), None)
+                out[f"{code}.T"] = float(bv)
     return out
 
-def get_margin_data() -> dict:
+def get_margin_data() -> dict[str, float]:
     try:
         url = f"{JPX_BASE}/markets/statistics-equities/margin/04.html"
         res = requests.get(url, headers=HEADERS, timeout=20)
@@ -102,32 +101,18 @@ def get_margin_data() -> dict:
         return parse_margin_excel(links[0]) if links else {}
     except Exception:
         return {}
-
-def get_nikkei_bull_dates() -> set[str]:
-    """日経平均が25日移動平均線より上にあった日付（上昇地合い日）を取得"""
-    try:
-        nk = yf.download("^N225", period="1y", progress=False)
-        if nk is None or nk.empty:
-            return set()
-        close = nk["Close"].squeeze()
-        ma25 = close.rolling(25).mean()
-        bull_df = close[close > ma25]
-        return {d.strftime("%Y-%m-%d") for d in bull_df.index}
-    except Exception:
-        return set()
-def evaluate_trade(
-    df: pd.DataFrame, idx: int, sig_date: str, nk_bull_dates: set[str], stats: dict[str, list]
-) -> None:
+def evaluate_trade(df: pd.DataFrame, idx: int, stats: dict[str, list]) -> None:
     cl = float(df["Close"].iloc[idx])
-    future = df.iloc[idx + 1 : idx + 11]  # 翌営業日〜10営業日後
+    future = df.iloc[idx + 1 : idx + 11]
     if len(future) < 10:
         return
 
-    # ルール1：【基準】5営業日後の終値で勝敗
+    # 1. 5日後終値決済（勝敗と騰落率）
     close_5d = float(df["Close"].iloc[idx + 5])
-    stats["base_5d"].append(close_5d > cl)
+    ret_5d = ((close_5d - cl) / cl) * 100
+    stats["ret_5d"].append(ret_5d)
 
-    # ルール2：【+3%利確】10営業日以内に高値で一度でも+3.0%に到達（その前に-5.0%損切りに触れたら負け）
+    # 2. 10日以内 +3%利確 / -5%損切り
     tp_price = cl * 1.03
     sl_price = cl * 0.95
     won_tp = False
@@ -140,11 +125,7 @@ def evaluate_trade(
             break
     stats["tp3_sl5"].append(won_tp)
 
-    # ルール4：【地合い＋+3%利確】日経平均が25日線より上の日だけエントリー
-    if sig_date in nk_bull_dates:
-        stats["nk_bull_tp3"].append(won_tp)
-
-    # ルール3：【翌日-1.5%指値＋+3%利確】翌日安値が-1.5%以下なら約定し、そこから10日以内に+3%到達で勝ち
+    # 3. 翌日 -1.5% 指値約定 → +3%利確 / -5%損切り
     limit_buy = cl * 0.985
     if float(future["Low"].iloc[0]) <= limit_buy:
         tp_lim = limit_buy * 1.03
@@ -160,14 +141,12 @@ def evaluate_trade(
                 break
         stats["limit_tp3"].append(won_lim)
 
-def test_practical_rules(
-    code: str,
+def test_one_year(
     df: pd.DataFrame,
     curr_buy: float | None,
-    nk_bull_dates: set[str],
     all_stats: dict[str, dict[str, list]],
 ) -> None:
-    if len(df) < 90:
+    if len(df) < 330:
         return
 
     close_s = df["Close"]
@@ -178,11 +157,13 @@ def test_practical_rules(
 
     vol_20d = vol_s.rolling(20).mean()
     turnover_20d = (close_s * vol_s).rolling(20).mean()
+    ma5 = close_s.rolling(5).mean()
     ma20 = close_s.rolling(20).mean()
     ma25 = close_s.rolling(25).mean()
     ma75 = close_s.rolling(75).mean()
     std20 = close_s.rolling(20).std()
 
+    bb_upper = ma20 + std20 * 2
     bb_width = (std20 * 4) / ma20
     bb_width_q30 = bb_width.rolling(60).quantile(0.30)
 
@@ -195,9 +176,21 @@ def test_practical_rules(
     rs = gain / loss.replace(0, float("nan"))
     rsi = 100 - (100 / (1 + rs))
 
+    recent_low_3d = low_s.rolling(3).min()
+
+    # 日足PO判定（高速ベクトル化）
+    po_daily = (
+        (close_s > ma5)
+        & (ma5 > ma25)
+        & (ma25 > ma75)
+        & (ma5 > ma5.shift(1))
+        & (ma25 > ma25.shift(1))
+        & (ma75 > ma75.shift(1))
+    )
+
     for offset in range(CONFIG["LOOKBACK_START"], CONFIG["LOOKBACK_END"] - 1, -1):
         idx = -1 - offset
-        if abs(idx) >= len(df) - 76:
+        if abs(idx) >= len(df) - 80:
             continue
 
         cl = float(close_s.iloc[idx])
@@ -214,6 +207,7 @@ def test_practical_rules(
         if dtc is not None and dtc > CONFIG["MAX_DAYS_TO_COVER"]:
             continue
 
+        m5_n = float(ma5.iloc[idx])
         m20_n = float(ma20.iloc[idx])
         m25_n = float(ma25.iloc[idx])
         m25_p = float(ma25.iloc[idx - 1])
@@ -221,19 +215,20 @@ def test_practical_rules(
         m75_p = float(ma75.iloc[idx - 1])
         r_now = float(rsi.iloc[idx])
         r_prev = float(rsi.iloc[idx - 1])
+        bb_u = float(bb_upper.iloc[idx])
         bb_w = float(bb_width.iloc[idx])
         bb_q30 = float(bb_width_q30.iloc[idx])
         macd_n = float(macd.iloc[idx])
         macd_p = float(macd.iloc[idx - 1])
         macd_s = float(macd_sig.iloc[idx])
+        r_low_3d = float(recent_low_3d.iloc[idx])
 
-        if any(pd.isna(v) for v in (m20_n, m25_n, m25_p, m75_n, m75_p, r_now, r_prev, bb_w, bb_q30)):
+        if any(pd.isna(v) for v in (m5_n, m20_n, m25_n, m25_p, m75_n, m75_p, r_now, r_prev, bb_w, bb_q30)):
             continue
 
         is_rebound = (cl > op) or ((cl - lo) > (hi - cl))
-        sig_date = df.index[idx].strftime("%Y-%m-%d")
 
-        # 1. BBスクイーズ＋MACD（出来高条件なし・一番好成績だったロジック）
+        # 1. BBスクイーズ＋MACD
         if (
             bb_w <= bb_q30
             and macd_n > macd_s
@@ -241,9 +236,9 @@ def test_practical_rules(
             and m25_n >= m25_p * 0.998
             and cl > m20_n
         ):
-            evaluate_trade(df, idx, sig_date, nk_bull_dates, all_stats["bb"])
+            evaluate_trade(df, idx, all_stats["bb"])
 
-        # 2. 75MA上向き×RSI42以下反転（出来高条件なし）
+        # 2. 75MA上向き×RSI42以下反転
         if (
             m75_n > m75_p
             and m25_n > m75_n
@@ -252,45 +247,49 @@ def test_practical_rules(
             and cl > op
             and is_rebound
         ):
-            evaluate_trade(df, idx, sig_date, nk_bull_dates, all_stats["rsi"])
+            evaluate_trade(df, idx, all_stats["rsi"])
 
-        # 3. MA25押し目（厳密タッチ・RSI50以下）
+        # 3. MA25厳密タッチ×RSI50以下
         if (
             m25_n > m25_p
             and m25_n > m75_n
             and r_now <= 50.0
             and macd_n > macd_p
             and cl > op
-            and (lo <= m25_n * 1.005)
-            and (cl >= m25_n * 0.985)
-            and is_rebound
         ):
-            evaluate_trade(df, idx, sig_date, nk_bull_dates, all_stats["ma25"])
+            is_touched_3d = (r_low_3d <= m25_n * 1.005) and (r_low_3d >= m25_n * 0.97)
+            is_touch_now = (lo <= m25_n * 1.005) and (cl >= m25_n * 0.985) and is_rebound
+            if (is_touched_3d and cl > m5_n) or is_touch_now:
+                evaluate_trade(df, idx, all_stats["ma25"])
+
+        # 4. 日足PO初日限定（高値圏除外）
+        if cl <= bb_u * 1.01 and bool(po_daily.iloc[idx]) and not bool(po_daily.iloc[idx - 1]):
+            evaluate_trade(df, idx, all_stats["po"])
 
 def main() -> None:
     start = time.time()
-    print("1. 銘柄一覧・信用残・日経平均地合いを取得中...", flush=True)
+    print("1. 銘柄一覧・信用残を取得中...", flush=True)
     tickers = get_prime_tickers()
     curr_m = get_margin_data()
-    nk_bull_dates = get_nikkei_bull_dates()
     codes = list(tickers.keys())
-    print(f"   対象: {len(codes)}銘柄 / 上昇地合い日数: {len(nk_bull_dates)}日 ({time.time() - start:.1f}秒)", flush=True)
+    print(f"   対象: {len(codes)}銘柄 ({time.time() - start:.1f}秒)", flush=True)
 
     def make_bucket() -> dict[str, list]:
-        return {"base_5d": [], "tp3_sl5": [], "limit_tp3": [], "nk_bull_tp3": []}
+        return {"ret_5d": [], "tp3_sl5": [], "limit_tp3": []}
 
-    all_stats = {"bb": make_bucket(), "rsi": make_bucket(), "ma25": make_bucket()}
+    all_stats = {"bb": make_bucket(), "rsi": make_bucket(), "ma25": make_bucket(), "po": make_bucket()}
     titles = {
-        "bb": "【戦略1】BBスクイーズ＋MACD",
-        "rsi": "【戦略2】75MA上向き×RSI42以下押し目",
-        "ma25": "【戦略3】MA25厳密タッチ押し目",
+        "bb": "【最有力・初動】BBスクイーズ＋MACD",
+        "rsi": "【押し目】75MA上向き×RSI42以下反転",
+        "ma25": "【押し目】MA25厳密タッチ×RSI50以下",
+        "po": "【順張り】日足PO初日限定",
     }
 
     chunk_size = CONFIG["CHUNK_SIZE"]
     for i in range(0, len(codes), chunk_size):
         chunk = codes[i : i + chunk_size]
         t0 = time.time()
-        print(f"2. 過去2ヶ月シミュレーション中 ({i+1}〜{min(i+chunk_size, len(codes))}件)...", end=" ", flush=True)
+        print(f"2. 過去1年間（240営業日）検証中 ({i+1}〜{min(i+chunk_size, len(codes))}件)...", end=" ", flush=True)
         data = yf.download(
             chunk,
             period=CONFIG["HISTORY_PERIOD"],
@@ -306,30 +305,32 @@ def main() -> None:
         for code in chunk:
             try:
                 df = data[code].dropna() if is_multi else data.dropna()
-                curr_buy = curr_m.get(code, (None, None))[0]
-                test_practical_rules(code, df, curr_buy, nk_bull_dates, all_stats)
+                test_one_year(df, curr_m.get(code), all_stats)
             except Exception:
                 continue
         print(f"完了 ({time.time() - t0:.1f}秒)", flush=True)
 
-    print(f"\n■ 実戦ルール別 勝率シミュレーション結果（処理 {time.time() - start:.1f}秒）\n", flush=True)
-
-    rule_labels = [
-        ("base_5d", "① 基準（5日後終値で決済）"),
-        ("tp3_sl5", "② 利確（10日以内に+3%到達 / -5%損切）"),
-        ("limit_tp3", "③ 指値（翌日-1.5%指値約定 → +3%利確）"),
-        ("nk_bull_tp3", "④ 地合（日経25MA上のみ → +3%利確）"),
-    ]
+    print(f"\n■ 完成版ロジック 過去1年間（240営業日）フルバックテスト結果（処理 {time.time() - start:.1f}秒）\n", flush=True)
 
     for key, title in titles.items():
-        print(f"=== {title} ===", flush=True)
-        for r_key, r_name in rule_labels:
-            arr = all_stats[key][r_key]
-            if not arr:
-                print(f"  {r_name}：該当 0 件", flush=True)
-                continue
-            wins = sum(1 for x in arr if x)
-            print(f"  {r_name}：勝率 {wins}/{len(arr)} ({wins/len(arr)*100:.1f}%)", flush=True)
+        st = all_stats[key]
+        n = len(st["ret_5d"])
+        print(f"=== {title}（総シグナル数: {n}件 / 1日平均 {n/230:.1f}件） ===", flush=True)
+        if n == 0:
+            continue
+
+        w_5d = sum(1 for r in st["ret_5d"] if r > 0)
+        avg_5d = sum(st["ret_5d"]) / n
+        w_tp = sum(1 for x in st["tp3_sl5"] if x)
+
+        lim_arr = st["limit_tp3"]
+        n_lim = len(lim_arr)
+        w_lim = sum(1 for x in lim_arr if x)
+
+        print(f"  ① 5日後終値決済 ：勝率 {w_5d}/{n} ({w_5d/n*100:.1f}%) / 平均騰落率 {avg_5d:+.2f}%", flush=True)
+        print(f"  ② +3%利確(-5%損切)：勝率 {w_tp}/{n} ({w_tp/n*100:.1f}%)", flush=True)
+        if n_lim > 0:
+            print(f"  ③ 翌日-1.5%指値→+3%利確：約定 {n_lim}件 / 勝率 {w_lim}/{n_lim} ({w_lim/n_lim*100:.1f}%)", flush=True)
         print("", flush=True)
 
 if __name__ == "__main__":
