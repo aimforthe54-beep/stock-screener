@@ -1,8 +1,11 @@
+import csv
+import datetime
 import io
 import os
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 for pkg in ("openpyxl", "xlrd"):
@@ -21,15 +24,19 @@ CONFIG = {
     "MIN_TURNOVER_20D": 500_000_000,
     "MIN_VOL_SELLCLIMAX": 500_000,
     "MAX_DAYS_TO_COVER": 3.0,
-    "PANIC_ALERT_COUNT": 8,  # 8銘柄以上同時発生で「総悲観アラート」発動
+    "MAX_KAIRI_5MA": 5.0,          # 5日線乖離 +5%以上は高値掴み防止で除外（セリクラ除く）
+    "EARNINGS_WARN_DAYS": 7,       # 決算発表が7日以内なら警告マーク付与
+    "PANIC_ALERT_COUNT": 8,        # 8銘柄以上同時発生で「総悲観アラート」発動
     "CHUNK_SIZE": 500,
     "HISTORY_PERIOD": "7y",
-    "DISCORD_MAX_LEN": 1950,
+    "DISCORD_MAX_LEN": 1900,
+    "LOG_CSV_PATH": "screening_log.csv",
 }
 
 WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL")
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 JPX_BASE = "https://" + "w" * 3 + ".jpx.co.jp"
+
 
 def get_nikkei_status() -> str:
     try:
@@ -45,7 +52,9 @@ def get_nikkei_status() -> str:
     except Exception:
         return "地合いデータ取得不可"
 
-def get_prime_tickers() -> dict[str, str]:
+
+def get_prime_tickers() -> dict[str, tuple[str, str]]:
+    """東証プライム銘柄の {コード.T: (銘柄名, 33業種区分)} を取得"""
     try:
         url = f"{JPX_BASE}/markets/statistics-equities/misc/01.html"
         res = requests.get(url, headers=HEADERS, timeout=20)
@@ -63,19 +72,25 @@ def get_prime_tickers() -> dict[str, str]:
 
         xls_data = requests.get(xls_url, headers=HEADERS, timeout=20).content
         df = pd.read_excel(io.BytesIO(xls_data))
+        sector_col = next((c for c in df.columns if "33業種区分" in str(c)), None)
 
         tickers = {}
         for _, row in df.iterrows():
             vals = [str(v).strip() for v in row.values]
             if any("プライム" in v for v in vals):
+                sector = str(row[sector_col]).strip() if sector_col and pd.notna(row[sector_col]) else ""
+                if sector == "-":
+                    sector = ""
                 for i, v in enumerate(vals):
                     if len(v) == 4 and v.isdigit():
-                        tickers[f"{v}.T"] = vals[i + 1] if i + 1 < len(vals) else ""
+                        name = vals[i + 1] if i + 1 < len(vals) else ""
+                        tickers[f"{v}.T"] = (name, sector)
                         break
         return tickers
     except Exception as e:
         print(f"[Error] 銘柄一覧取得失敗: {e}")
         return {}
+
 
 def parse_margin_excel(file_url: str) -> dict[str, float]:
     content = requests.get(file_url, headers=HEADERS, timeout=20).content
@@ -108,6 +123,7 @@ def parse_margin_excel(file_url: str) -> dict[str, float]:
                 out[f"{code}.T"] = float(bv)
     return out
 
+
 def get_margin_data() -> tuple[dict[str, float], dict[str, float]]:
     try:
         url = f"{JPX_BASE}/markets/statistics-equities/margin/04.html"
@@ -127,7 +143,6 @@ def get_margin_data() -> tuple[dict[str, float], dict[str, float]]:
     except Exception as e:
         print(f"[Error] 信用残取得失敗: {e}")
         return {}, {}
-
 def is_perfect_order(df: pd.DataFrame, reverse: bool = False) -> bool:
     if len(df) < 76:
         return False
@@ -150,6 +165,8 @@ def is_perfect_order(df: pd.DataFrame, reverse: bool = False) -> bool:
         and (ma25.iloc[-1] < ma25.iloc[-2])
         and (ma75.iloc[-1] < ma75.iloc[-2])
     )
+
+
 def calc_indicators(
     df: pd.DataFrame,
     curr_buy: float | None,
@@ -162,6 +179,7 @@ def calc_indicators(
     high_p = float(df["High"].iloc[-1])
     close_p = float(df["Close"].iloc[-1])
     low_p = float(df["Low"].iloc[-1])
+    prev_close = float(df["Close"].iloc[-2])
     vol = df["Volume"]
     vol_20d = float(vol.rolling(20).mean().iloc[-1])
     turnover_20d = float((df["Close"] * vol).rolling(20).mean().iloc[-1])
@@ -202,6 +220,24 @@ def calc_indicators(
     rs = gain / loss.replace(0, float("nan"))
     rsi = 100 - (100 / (1 + rs))
 
+    # テクニカル損切り用：ATR(14) & 直近3日安値
+    tr = pd.concat(
+        [
+            df["High"] - df["Low"],
+            (df["High"] - close_s.shift(1)).abs(),
+            (df["Low"] - close_s.shift(1)).abs(),
+        ],
+        axis=1,
+    ).max(axis=1)
+    atr14 = float(tr.rolling(14).mean().iloc[-1])
+    recent_low_3d = float(df["Low"].iloc[-3:].min())
+
+    # テクニカル損切りライン：直近3日安値割れ(-0.3%) と 終値-1.5ATR を比較し、-1.5%〜-6.0%の範囲で設定
+    sl_support = recent_low_3d * 0.997
+    sl_atr = close_p - (atr14 * 1.5)
+    tech_sl = min(max(sl_support, sl_atr), close_p * 0.985)
+    tech_sl = max(tech_sl, close_p * 0.94)
+
     ma5_now = float(ma5.iloc[-1])
     ma5_prev = float(ma5.iloc[-2])
     ma25_now = float(ma25.iloc[-1])
@@ -213,12 +249,14 @@ def calc_indicators(
         "open": open_p,
         "high": high_p,
         "close": close_p,
-        "prev_close": float(close_s.iloc[-2]),
+        "prev_close": prev_close,
         "low": low_p,
+        "unit_cost_man": (close_p * 100) / 10000.0,
         "limit_buy": close_p * 0.985,
         "tp_from_limit": close_p * 0.985 * 1.03,
         "tp_direct": close_p * 1.03,
         "tp_dsc": close_p * 1.07,
+        "tech_sl": tech_sl,
         "vol_20d": vol_20d,
         "vol_today_ratio": float(vol.iloc[-1]) / vol_20d if vol_20d > 0 else 0.0,
         "vol_spike_3d": float(vol.iloc[-3:].max()) / vol_20d if vol_20d > 0 else 0.0,
@@ -232,6 +270,7 @@ def calc_indicators(
         "ma75_now": ma75_now,
         "ma75_prev": ma75_prev,
         "ma25_slope": ((ma25_now - ma25_prev) / ma25_prev) * 100,
+        "kairi_5": ((close_p - ma5_now) / ma5_now) * 100,
         "kairi_25": ((close_p - ma25_now) / ma25_now) * 100,
         "bb_upper_now": float(bb_upper.iloc[-1]),
         "bb_lower_now": float(bb_lower.iloc[-1]),
@@ -240,21 +279,41 @@ def calc_indicators(
         "macd_now": float(macd.iloc[-1]),
         "macd_prev": float(macd.iloc[-2]),
         "macd_sig_now": float(macd_sig.iloc[-1]),
-        "recent_low_3d": float(df["Low"].iloc[-3:].min()),
+        "recent_low_3d": recent_low_3d,
         "is_rebound_bar": (close_p > open_p) or ((close_p - low_p) > (high_p - close_p)),
         "high_52w": high_52w,
         "rsi_now": float(rsi.iloc[-1]) if pd.notna(rsi.iloc[-1]) else 50.0,
         "rsi_prev": float(rsi.iloc[-2]) if pd.notna(rsi.iloc[-2]) else 50.0,
     }
+def format_trade_guide(ind: dict[str, Any], mode: str = "direct") -> str:
+    """利確・テクニカル損切り・リスクリワード(RR比)を生成"""
+    cl = ind["close"]
+    sl = ind["tech_sl"]
+    sl_pct = ((sl - cl) / cl) * 100
 
-def guide_limit_priority(ind: dict[str, Any]) -> str:
-    return f" → 指値(-1.5%):{ind['limit_buy']:,.0f}円 / 利確:{ind['tp_from_limit']:,.0f}円"
+    if mode == "limit":
+        entry = ind["limit_buy"]
+        tp = ind["tp_from_limit"]
+        risk = max(entry - sl, entry * 0.005)
+        reward = tp - entry
+        rr = reward / risk
+        return f" → 指値(-1.5%):{entry:,.0f} / 利確:{tp:,.0f} / 損切:{sl:,.0f}({sl_pct:.1f}%,RR:{rr:.1f})"
+    elif mode == "dsc":
+        tp = ind["tp_dsc"]
+        risk = max(cl - sl, cl * 0.005)
+        reward = tp - cl
+        rr = reward / risk
+        return f" → 成行 / +7%利確:{tp:,.0f} / 損切:{sl:,.0f}({sl_pct:.1f}%,RR:{rr:.1f})"
+    else:
+        tp = ind["tp_direct"]
+        risk = max(cl - sl, cl * 0.005)
+        reward = tp - cl
+        rr = reward / risk
+        return f" → 成行 / +3%利確:{tp:,.0f} / 損切:{sl:,.0f}({sl_pct:.1f}%,RR:{rr:.1f})"
 
-def guide_direct_priority(ind: dict[str, Any]) -> str:
-    return f" → 成行目安 / +3%利確:{ind['tp_direct']:,.0f}円 (指値-1.5%:{ind['limit_buy']:,.0f}円)"
 
 def check_sell_climax(
-    df: pd.DataFrame, ind: dict[str, Any], label: str, results: dict[str, list[tuple[float, str]]]
+    df: pd.DataFrame, ind: dict[str, Any], label: str, results: dict[str, list[dict[str, Any]]]
 ) -> None:
     if not (
         ind["vol_20d"] >= CONFIG["MIN_VOL_SELLCLIMAX"]
@@ -272,17 +331,15 @@ def check_sell_climax(
     slope = ind["ma25_slope"]
 
     if slope <= -0.5 and kairi <= -15.0:
-        line = (
-            f"・{label}：{cl:,.0f}円 (乖離{kairi:.1f}% / 25MA傾き{slope:.2f}%{m_info})"
-            f" → 成行目安 / +7%利確:{ind['tp_dsc']:,.0f}円 (指値-1.5%:{ind['limit_buy']:,.0f}円)"
-        )
-        results["dsc"].append((kairi, line))
+        text = f"・{label}：{cl:,.0f}円({ind['unit_cost_man']:.1f}万) (乖離{kairi:.1f}% / 傾き{slope:.2f}%{m_info}){format_trade_guide(ind, 'dsc')}"
+        results["dsc"].append({"sort": kairi, "code": ind["code"], "text": text, "ind": ind})
     elif kairi <= -10.0:
-        line = f"・{label}：{cl:,.0f}円 (乖離{kairi:.1f}%{m_info}){guide_direct_priority(ind)}"
-        results["sc"].append((kairi, line))
+        text = f"・{label}：{cl:,.0f}円({ind['unit_cost_man']:.1f}万) (乖離{kairi:.1f}%{m_info}){format_trade_guide(ind, 'direct')}"
+        results["sc"].append({"sort": kairi, "code": ind["code"], "text": text, "ind": ind})
+
 
 def check_elliott_wave3(
-    df: pd.DataFrame, ind: dict[str, Any], label: str, tag: str, dtc_sort: float, results: dict[str, list[tuple[float, str]]]
+    df: pd.DataFrame, ind: dict[str, Any], label: str, tag: str, dtc_sort: float, results: dict[str, list[dict[str, Any]]]
 ) -> None:
     cl = ind["close"]
     if not (
@@ -300,10 +357,7 @@ def check_elliott_wave3(
     if win_start < 0:
         return
 
-    low_s = df["Low"]
-    high_s = df["High"]
-    vol_s = df["Volume"]
-
+    low_s, high_s, vol_s = df["Low"], df["High"], df["Volume"]
     low_slice = low_s.iloc[win_start : win_end - 5]
     wave1_start_pos = int(low_slice.values.argmin()) + win_start
     wave1_low = float(low_s.iloc[wave1_start_pos])
@@ -333,52 +387,44 @@ def check_elliott_wave3(
     if wave1_peak_vol <= 0 or wave2_avg_vol > wave1_peak_vol * 0.60:
         return
 
-    line = (
-        f"・{label}：{cl:,.0f}円 [1波:+{wave1_gain_pct:.0f}%/押し:{retracement*100:.0f}%]{tag}"
-        f"{guide_limit_priority(ind)}"
-    )
-    results["elliott"].append((dtc_sort, line))
-def check_pullback_ma25(
-    ind: dict[str, Any], label: str, tag: str, dtc_sort: float, results: dict[str, list[tuple[float, str]]]
+    text = f"・{label}：{cl:,.0f}円({ind['unit_cost_man']:.1f}万) [1波:+{wave1_gain_pct:.0f}%/押し:{retracement*100:.0f}%]{tag}{format_trade_guide(ind, 'limit')}"
+    results["elliott"].append({"sort": dtc_sort, "code": ind["code"], "text": text, "ind": ind})
+
+
+def check_other_strategies(
+    df: pd.DataFrame, ind: dict[str, Any], label: str, tag: str, dtc_sort: float, results: dict[str, list[dict[str, Any]]]
 ) -> None:
+    cl = ind["close"]
+
+    # MA25厳密タッチ
     ma25 = ind["ma25_now"]
-    if not (
+    if (
         ma25 > ind["ma25_prev"]
         and ma25 > ind["ma75_now"]
         and ind["rsi_now"] <= 50.0
         and ind["macd_now"] > ind["macd_prev"]
-        and ind["close"] > ind["open"]
+        and cl > ind["open"]
     ):
-        return
+        is_touched_3d = (ind["recent_low_3d"] <= ma25 * 1.005) and (ind["recent_low_3d"] >= ma25 * 0.97)
+        is_touch_now = (ind["low"] <= ma25 * 1.005) and (cl >= ma25 * 0.985) and ind["is_rebound_bar"]
+        if is_touched_3d and cl > ind["ma5_now"]:
+            text = f"・[反発済]{label}：{cl:,.0f}円({ind['unit_cost_man']:.1f}万) (MA25:{ma25:,.0f}){tag}{format_trade_guide(ind, 'direct')}"
+            results["ma25"].append({"sort": dtc_sort, "code": ind["code"], "text": text, "ind": ind})
+        elif is_touch_now:
+            text = f"・[タッチ中]{label}：{cl:,.0f}円({ind['unit_cost_man']:.1f}万) (MA25:{ma25:,.0f}){tag}{format_trade_guide(ind, 'limit')}"
+            results["ma25"].append({"sort": dtc_sort + 10.0, "code": ind["code"], "text": text, "ind": ind})
 
-    is_touched_3d = (ind["recent_low_3d"] <= ma25 * 1.005) and (ind["recent_low_3d"] >= ma25 * 0.97)
-    is_touch_now = (ind["low"] <= ma25 * 1.005) and (ind["close"] >= ma25 * 0.985) and ind["is_rebound_bar"]
-    cl = ind["close"]
-
-    if is_touched_3d and cl > ind["ma5_now"]:
-        line = f"・[反発済]{label}：{cl:,.0f}円 (MA25:{ma25:,.0f}){tag}{guide_direct_priority(ind)}"
-        results["ma25"].append((dtc_sort, line))
-    elif is_touch_now:
-        line = f"・[タッチ中]{label}：{cl:,.0f}円 (MA25:{ma25:,.0f}){tag}{guide_limit_priority(ind)}"
-        results["ma25"].append((dtc_sort + 10.0, line))
-
-def check_new_high_breakout(
-    ind: dict[str, Any], label: str, tag: str, dtc_sort: float, results: dict[str, list[tuple[float, str]]]
-) -> None:
-    cl = ind["close"]
+    # 52週新高値ブレイク
     if (
         cl > ind["high_52w"]
         and ind["vol_today_ratio"] >= 1.5
         and cl > ind["open"]
         and (ind["high"] - cl) <= (cl - ind["open"])
     ):
-        line = f"・{label}：{cl:,.0f}円{tag}{guide_direct_priority(ind)}"
-        results["nh"].append((dtc_sort, line))
+        text = f"・{label}：{cl:,.0f}円({ind['unit_cost_man']:.1f}万){tag}{format_trade_guide(ind, 'direct')}"
+        results["nh"].append({"sort": dtc_sort, "code": ind["code"], "text": text, "ind": ind})
 
-def check_rsi_pullback(
-    ind: dict[str, Any], label: str, tag: str, dtc_sort: float, results: dict[str, list[tuple[float, str]]]
-) -> None:
-    cl = ind["close"]
+    # RSI押し目
     if (
         ind["ma75_now"] > ind["ma75_prev"]
         and ind["ma25_now"] > ind["ma75_now"]
@@ -387,78 +433,156 @@ def check_rsi_pullback(
         and cl > ind["open"]
         and ind["is_rebound_bar"]
     ):
-        r_prev = ind["rsi_prev"]
-        r_now = ind["rsi_now"]
-        line = f"・{label}：{cl:,.0f}円 (RSI:{r_prev:.1f}→{r_now:.1f}){tag}{guide_direct_priority(ind)}"
-        results["rsi"].append((dtc_sort, line))
+        text = f"・{label}：{cl:,.0f}円({ind['unit_cost_man']:.1f}万) (RSI:{ind['rsi_prev']:.1f}→{ind['rsi_now']:.1f}){tag}{format_trade_guide(ind, 'direct')}"
+        results["rsi"].append({"sort": dtc_sort, "code": ind["code"], "text": text, "ind": ind})
 
-def check_bb_squeeze_macd(
-    ind: dict[str, Any], label: str, tag: str, dtc_sort: float, results: dict[str, list[tuple[float, str]]]
-) -> None:
+    # BBスクイーズ＋MACD
     if (
         ind["bb_width_now"] <= ind["bb_width_q30"]
         and ind["macd_now"] > ind["macd_sig_now"]
         and ind["macd_now"] > ind["macd_prev"]
         and ind["ma25_now"] >= ind["ma25_prev"] * 0.998
-        and ind["close"] > ind["ma20_now"]
+        and cl > ind["ma20_now"]
     ):
-        cl = ind["close"]
-        line = f"・{label}：{cl:,.0f}円{tag}{guide_limit_priority(ind)}"
-        results["bb"].append((dtc_sort, line))
+        text = f"・{label}：{cl:,.0f}円({ind['unit_cost_man']:.1f}万){tag}{format_trade_guide(ind, 'limit')}"
+        results["bb"].append({"sort": dtc_sort, "code": ind["code"], "text": text, "ind": ind})
 
-def check_full_po(
-    df: pd.DataFrame, ind: dict[str, Any], label: str, tag: str, dtc_sort: float, results: dict[str, list[tuple[float, str]]]
-) -> None:
+    # フルPO初日
     if (
-        ind["close"] > ind["bb_upper_now"] * 1.01
-        or not is_perfect_order(df)
-        or is_perfect_order(df.iloc[:-1])
+        cl <= ind["bb_upper_now"] * 1.01
+        and is_perfect_order(df)
+        and not is_perfect_order(df.iloc[:-1])
     ):
-        return
-
-    agg_rules = {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}
-    df_w = df.resample("W-FRI").agg(agg_rules).dropna()
-    df_m = df.resample("ME").agg(agg_rules).dropna()
-
-    if is_perfect_order(df_w) and is_perfect_order(df_m):
-        cl = ind["close"]
-        line = f"・{label}：{cl:,.0f}円{tag}{guide_direct_priority(ind)}"
-        results["po"].append((dtc_sort, line))
-
+        agg_rules = {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}
+        df_w = df.resample("W-FRI").agg(agg_rules).dropna()
+        df_m = df.resample("ME").agg(agg_rules).dropna()
+        if is_perfect_order(df_w) and is_perfect_order(df_m):
+            text = f"・{label}：{cl:,.0f}円({ind['unit_cost_man']:.1f}万){tag}{format_trade_guide(ind, 'direct')}"
+            results["po"].append({"sort": dtc_sort, "code": ind["code"], "text": text, "ind": ind})
 def analyze_stock(
     code: str,
-    name: str,
+    name_sector: tuple[str, str],
     df: pd.DataFrame,
     curr_m: dict[str, float],
     prev_m: dict[str, float],
-    results: dict[str, list[tuple[float, str]]],
+    results: dict[str, list[dict[str, Any]]],
 ) -> None:
     ind = calc_indicators(df, curr_m.get(code), prev_m.get(code))
     if ind is None:
         return
 
+    name, sector = name_sector
     short_code = code.replace(".T", "")
-    label = f"{name} ({short_code})"
+    ind["code"] = short_code
+    ind["name"] = name
+    ind["sector"] = sector
+
+    sec_tag = f"[{sector}]" if sector else ""
+    label = f"{name}({short_code}){sec_tag}"
     dtc = ind["days_to_cover"]
     tag = f" [消化{dtc:.1f}日]" if dtc is not None else ""
     dtc_sort = dtc if dtc is not None else 999.0
 
+    # セリクラ系は5MA乖離上限フィルターの対象外
     check_sell_climax(df, ind, label, results)
+
+    # 高値掴み防止：5日線から+5%以上乖離している銘柄は順張り・押し目系から除外
+    if ind["kairi_5"] >= CONFIG["MAX_KAIRI_5MA"]:
+        return
 
     if dtc is not None and dtc > CONFIG["MAX_DAYS_TO_COVER"]:
         return
 
     check_elliott_wave3(df, ind, label, tag, dtc_sort, results)
-    check_pullback_ma25(ind, label, tag, dtc_sort, results)
-    check_new_high_breakout(ind, label, tag, dtc_sort, results)
-    check_rsi_pullback(ind, label, tag, dtc_sort, results)
-    check_bb_squeeze_macd(ind, label, tag, dtc_sort, results)
-    check_full_po(df, ind, label, tag, dtc_sort, results)
+    check_other_strategies(df, ind, label, tag, dtc_sort, results)
 
-def format_section(title: str, items: list[tuple[float, str]], limit: int = 15) -> str:
-    sorted_lines = [line for _, line in sorted(items, key=lambda x: x[0])[:limit]]
-    body = "\n".join(sorted_lines) if sorted_lines else "・該当なし"
-    return f"{title}（{len(items)}件）\n{body}"
+
+def fetch_earnings_warning(short_code: str) -> str:
+    """ヒットした銘柄のみ決算予定日を高速チェック"""
+    try:
+        t = yf.Ticker(f"{short_code}.T")
+        cal = t.calendar
+        if not cal or "Earnings Date" not in cal:
+            return ""
+        dates = cal["Earnings Date"]
+        if not dates:
+            return ""
+        next_ed = dates[0]
+        if isinstance(next_ed, datetime.datetime):
+            next_ed = next_ed.date()
+        today = datetime.date.today()
+        diff = (next_ed - today).days
+        if 0 <= diff <= CONFIG["EARNINGS_WARN_DAYS"]:
+            return f" ⚠️決算({next_ed.month}/{next_ed.day})"
+        return ""
+    except Exception:
+        return ""
+
+
+def enrich_and_save_csv(results: dict[str, list[dict[str, Any]]]) -> dict[str, str]:
+    """ヒット銘柄限定で決算日取得・株探リンク付与・CSVログ保存"""
+    unique_codes = {
+        item["code"]
+        for items in results.values()
+        for item in items
+    }
+
+    earnings_map: dict[str, str] = {}
+    if unique_codes:
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            futures = {c: ex.submit(fetch_earnings_warning, c) for c in unique_codes}
+            for c, fut in futures.items():
+                earnings_map[c] = fut.result()
+
+    today_str = datetime.date.today().isoformat()
+    file_exists = os.path.exists(CONFIG["LOG_CSV_PATH"])
+    strategy_names = {
+        "dsc": "ディープセリクラ",
+        "elliott": "エリオット第3波",
+        "sc": "セリクラ",
+        "ma25": "MA25押し目",
+        "nh": "52週新高値",
+        "rsi": "RSI押し目",
+        "bb": "BBスクイーズMACD",
+        "po": "フルPO初日",
+    }
+
+    with open(CONFIG["LOG_CSV_PATH"], "a", newline="", encoding="utf-8-sig") as f:
+        writer = csv.writer(f)
+        if not file_exists:
+            writer.writerow(["日付", "戦略", "コード", "銘柄名", "業種", "終値", "指値目安", "利確目安", "損切目安", "買残消化日数", "決算警告"])
+
+        for key, items in results.items():
+            for item in items:
+                c = item["code"]
+                ind = item["ind"]
+                warn = earnings_map.get(c, "")
+                url = f"https://kabutan.jp{c}"
+                item["final_line"] = f"{item['text']}{warn} [チャート](<{url}>)"
+                writer.writerow([
+                    today_str,
+                    strategy_names.get(key, key),
+                    c,
+                    ind["name"],
+                    ind["sector"],
+                    round(ind["close"], 1),
+                    round(ind["limit_buy"], 1),
+                    round(ind["tp_direct"], 1),
+                    round(ind["tech_sl"], 1),
+                    round(ind["days_to_cover"], 2) if ind["days_to_cover"] is not None else "",
+                    warn.strip(),
+                ])
+
+    return earnings_map
+
+
+def format_section(title: str, items: list[dict[str, Any]], limit: int = 15) -> str:
+    sorted_items = sorted(items, key=lambda x: x["sort"])[:limit]
+    if not sorted_items:
+        return f"{title}（0件）\n・該当なし"
+    lines = [x["final_line"] for x in sorted_items]
+    return f"{title}（{len(items)}件）\n" + "\n".join(lines)
+
 
 def send_discord(sections: list[str]) -> None:
     if not WEBHOOK_URL:
@@ -466,21 +590,35 @@ def send_discord(sections: list[str]) -> None:
         return
 
     max_len = CONFIG["DISCORD_MAX_LEN"]
-    buffer = ""
+    chunks: list[str] = []
 
+    # 1セクションがmax_lenを超える場合は行単位で安全に分割
     for sec in sections:
-        if len(sec) > max_len:
-            sec = sec[:max_len] + "\n...(省略)"
+        if len(sec) <= max_len:
+            chunks.append(sec)
+        else:
+            part = ""
+            for line in sec.split("\n"):
+                if len(part) + len(line) + 1 > max_len:
+                    chunks.append(part)
+                    part = line
+                else:
+                    part = f"{part}\n{line}" if part else line
+            if part:
+                chunks.append(part)
 
-        if len(buffer) + len(sec) + 2 > max_len:
+    buffer = ""
+    for ch in chunks:
+        if len(buffer) + len(ch) + 2 > max_len:
             requests.post(WEBHOOK_URL, json={"content": buffer}, timeout=15)
             time.sleep(0.5)
-            buffer = sec
+            buffer = ch
         else:
-            buffer = f"{buffer}\n\n{sec}" if buffer else sec
+            buffer = f"{buffer}\n\n{ch}" if buffer else ch
 
     if buffer:
         requests.post(WEBHOOK_URL, json={"content": buffer}, timeout=15)
+
 
 def main() -> None:
     start_time = time.time()
@@ -492,7 +630,7 @@ def main() -> None:
 
     curr_m, prev_m = get_margin_data()
     codes = list(tickers.keys())
-    results: dict[str, list[tuple[float, str]]] = {
+    results: dict[str, list[dict[str, Any]]] = {
         k: [] for k in ("dsc", "elliott", "sc", "ma25", "nh", "rsi", "bb", "po")
     }
 
@@ -523,6 +661,8 @@ def main() -> None:
             except Exception:
                 continue
 
+    enrich_and_save_csv(results)
+
     elapsed = time.time() - start_time
     budget_man = CONFIG["MAX_BUDGET"] // 10000
     turnover_oku = CONFIG["MIN_TURNOVER_20D"] // 100_000_000
@@ -550,7 +690,7 @@ def main() -> None:
     sections = [
         f"■ 東証プライム全銘柄 朝イチ自動スクリーニング（対象:{len(codes)}銘柄 / 処理:{elapsed:.1f}秒）\n"
         f"【地合い】{nk_status}\n"
-        f"※1単元{budget_man}万以下 / 売買代金{turnover_oku}億以上 / 買残消化{dtc_max}日以内（需給軽い順）"
+        f"※1単元{budget_man}万以下 / 売買代金{turnover_oku}億以上 / 買残消化{dtc_max}日以内 / 5MA乖離+{CONFIG['MAX_KAIRI_5MA']:.0f}%未満"
         f"{panic_banner}",
         format_section(dsc_title, results["dsc"], dsc_limit),
         format_section("【2位・勝率64.0%】エリオット第3波初動（半値〜61.8%押し×点火初日）", results["elliott"], 15),
@@ -563,6 +703,7 @@ def main() -> None:
     ]
 
     send_discord(sections)
+
 
 if __name__ == "__main__":
     main()
