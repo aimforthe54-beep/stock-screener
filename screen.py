@@ -415,6 +415,21 @@ def check_other_strategies(
     min_rr_limit = CONFIG["MIN_RR_LIMIT"]
     min_rr_direct = CONFIG["MIN_RR_DIRECT"]
 
+    # RSI押し目（実戦主力：ATR連動指値メインに変更）
+    if (
+        ind["ma75_now"] > ind["ma75_prev"]
+        and ind["ma25_now"] > ind["ma75_now"]
+        and ind["rsi_prev"] <= 42.0
+        and ind["rsi_now"] > ind["rsi_prev"]
+        and cl > ind["open"]
+        and ind["is_rebound_bar"]
+    ):
+        guide, rr, sl = format_trade_guide(ind, "limit")
+        if rr >= min_rr_limit:
+            ind["used_sl"] = sl
+            text = f"・{label}：{cl:,.0f}円({ind['unit_cost_man']:.1f}万) (RSI:{ind['rsi_prev']:.1f}→{ind['rsi_now']:.1f}){tag}{guide}"
+            results["rsi"].append({"sort": dtc_sort, "code": ind["code"], "text": text, "ind": ind})
+
     # MA25厳密タッチ
     ma25 = ind["ma25_now"]
     if (
@@ -451,21 +466,6 @@ def check_other_strategies(
             ind["used_sl"] = sl
             text = f"・{label}：{cl:,.0f}円({ind['unit_cost_man']:.1f}万){tag}{guide}"
             results["nh"].append({"sort": dtc_sort, "code": ind["code"], "text": text, "ind": ind})
-
-    # RSI押し目
-    if (
-        ind["ma75_now"] > ind["ma75_prev"]
-        and ind["ma25_now"] > ind["ma75_now"]
-        and ind["rsi_prev"] <= 42.0
-        and ind["rsi_now"] > ind["rsi_prev"]
-        and cl > ind["open"]
-        and ind["is_rebound_bar"]
-    ):
-        guide, rr, sl = format_trade_guide(ind, "direct")
-        if rr >= min_rr_direct:
-            ind["used_sl"] = sl
-            text = f"・{label}：{cl:,.0f}円({ind['unit_cost_man']:.1f}万) (RSI:{ind['rsi_prev']:.1f}→{ind['rsi_now']:.1f}){tag}{guide}"
-            results["rsi"].append({"sort": dtc_sort, "code": ind["code"], "text": text, "ind": ind})
 
     # BBスクイーズ＋MACD
     if (
@@ -573,11 +573,11 @@ def enrich_and_save_csv(results: dict[str, list[dict[str, Any]]]) -> dict[str, s
     file_exists = os.path.exists(CONFIG["LOG_CSV_PATH"])
     strategy_names = {
         "dsc": "ディープセリクラ",
+        "rsi": "RSI押し目(ATR指値)",
         "elliott": "エリオット第3波",
         "sc": "セリクラ",
         "ma25": "MA25押し目",
         "nh": "52週新高値",
-        "rsi": "RSI押し目",
         "bb": "BBスクイーズMACD",
         "po": "フルPO初日",
     }
@@ -602,7 +602,7 @@ def enrich_and_save_csv(results: dict[str, list[dict[str, Any]]]) -> dict[str, s
                     ind["sector"],
                     round(ind["close"], 1),
                     round(ind["limit_buy"], 1),
-                    round(ind["tp_direct"], 1),
+                    round(ind["tp_from_limit"], 1) if key in ("rsi", "elliott", "bb") else round(ind["tp_direct"], 1),
                     round(ind.get("used_sl", ind["sl_direct"]), 1),
                     round(ind["days_to_cover"], 2) if ind["days_to_cover"] is not None else "",
                     warn.strip(),
@@ -662,7 +662,7 @@ def main() -> None:
     curr_m, prev_m = get_margin_data()
     codes = list(tickers.keys())
     results: dict[str, list[dict[str, Any]]] = {
-        k: [] for k in ("dsc", "elliott", "sc", "ma25", "nh", "rsi", "bb", "po")
+        k: [] for k in ("dsc", "rsi", "elliott", "sc", "ma25", "nh", "bb", "po")
     }
 
     chunk_size = CONFIG["CHUNK_SIZE"]
@@ -724,11 +724,11 @@ def main() -> None:
         f"※1単元{budget_man}万以下 / 売買代金{turnover_oku}億以上 / 買残消化{dtc_max}日以内 / 当日急騰+{CONFIG['MAX_DAILY_GAIN']:.1f}%未満 / RR{CONFIG['MIN_RR_LIMIT']:.2f}(成行{CONFIG['MIN_RR_DIRECT']:.1f})以上"
         f"{panic_banner}",
         format_section(dsc_title, results["dsc"], dsc_limit),
-        format_section("【2位・勝率64.0%】エリオット第3波初動（半値〜61.8%押し×点火初日）", results["elliott"], 15),
-        format_section("【3位・勝率61.5%】セリクラ（逆PO×乖離-10%超×底打ち）", results["sc"], 15),
-        format_section("【4位・主力押し目】MA25厳密タッチ（反発済・タッチ中）", results["ma25"], 20),
-        format_section("【5位・平均+0.66%】52週新高値ブレイク×当日出来高急増", results["nh"], 15),
-        format_section("【6位・勝率56.3%】75MA上向き×RSI42以下反転", results["rsi"], 15),
+        format_section("【2位・実戦主力】75MA上向き×RSI42以下反転（ATR連動指値）", results["rsi"], 20),
+        format_section("【3位・勝率64.0%】エリオット第3波初動（半値〜61.8%押し×点火初日）", results["elliott"], 15),
+        format_section("【4位・勝率61.5%】セリクラ（逆PO×乖離-10%超×底打ち）", results["sc"], 15),
+        format_section("【5位・主力押し目】MA25厳密タッチ（反発済・タッチ中）", results["ma25"], 20),
+        format_section("【6位・平均+0.66%】52週新高値ブレイク×当日出来高急増", results["nh"], 15),
         format_section("【7位・勝率55.2%】BBスクイーズ＋MACD反転", results["bb"], 15),
         format_section("【8位・参考】日・週・月足 フルPO初日", results["po"], 15),
     ]
