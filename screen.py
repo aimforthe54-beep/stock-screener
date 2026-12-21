@@ -18,8 +18,8 @@ from bs4 import BeautifulSoup
 
 CONFIG = {
     "MAX_BUDGET": 1_000_000,
-    "MIN_TURNOVER_20D": 500_000_000,  # 20日平均売買代金 5億円以上
-    "MIN_VOL_SELLCLIMAX": 500_000,    # セリクラ系は出来高50万株以上を維持
+    "MIN_TURNOVER_20D": 500_000_000,
+    "MIN_VOL_SELLCLIMAX": 500_000,
     "MAX_DAYS_TO_COVER": 3.0,
     "CHUNK_SIZE": 500,
     "HISTORY_PERIOD": "7y",
@@ -31,7 +31,6 @@ HEADERS = {"User-Agent": "Mozilla/5.0"}
 JPX_BASE = "https://" + "w" * 3 + ".jpx.co.jp"
 
 def get_nikkei_status() -> str:
-    """日経平均の現在値と25日線乖離率から地合いステータスを取得"""
     try:
         nk = yf.download("^N225", period="3mo", progress=False)
         if nk is None or nk.empty or len(nk) < 25:
@@ -86,21 +85,35 @@ def parse_margin_excel(file_url: str) -> dict[str, tuple[float, float | None]]:
             i
             for i, r in df.iterrows()
             if "コード" in " ".join(r.astype(str))
-            and any(k in " ".join(r.astype(str)) for k in ("買残", "買い残"))
+            and any(k in " ".join(r.astype(str)) for k in ("買残", "買い残", "買"))
         ),
         None,
     )
     if header_idx is None:
         return {}
 
-    df.columns = df.iloc[header_idx].astype(str).str.strip()
+    col_names = []
+    for col_i in range(df.shape[1]):
+        top_v = str(df.iloc[max(0, header_idx - 1), col_i]).strip()
+        cur_v = str(df.iloc[header_idx, col_i]).strip()
+        sub_v = str(df.iloc[min(len(df) - 1, header_idx + 1), col_i]).strip()
+        col_names.append(f"{top_v}_{cur_v}_{sub_v}")
+
+    df.columns = col_names
     df = df.iloc[header_idx + 1 :]
 
     code_col = next(c for c in df.columns if "コード" in c)
-    buy_col = next(c for c in df.columns if ("買残" in c or "買い残" in c) and "前週" not in c)
-    sell_col = next(
-        (c for c in df.columns if ("売残" in c or "売り残" in c) and "前週" not in c), None
+    buy_col = next(
+        (c for c in df.columns if any(k in c for k in ("買残", "買い残")) and "前週" not in c),
+        next((c for c in df.columns if "買" in c and "前週" not in c and "比率" not in c), None),
     )
+    sell_col = next(
+        (c for c in df.columns if any(k in c for k in ("売残", "売り残")) and "前週" not in c),
+        next((c for c in df.columns if "売" in c and "前週" not in c and "比率" not in c), None),
+    )
+
+    if buy_col is None:
+        return {}
 
     out = {}
     for _, r in df.iterrows():
@@ -115,7 +128,6 @@ def parse_margin_excel(file_url: str) -> dict[str, tuple[float, float | None]]:
             if pd.notna(bv):
                 out[f"{code}.T"] = (float(bv), float(sv) if pd.notna(sv) else None)
     return out
-
 def get_margin_data() -> tuple[dict, dict]:
     try:
         url = f"{JPX_BASE}/markets/statistics-equities/margin/04.html"
@@ -225,17 +237,14 @@ def calc_indicators(
     ma75_now = float(ma75.iloc[-1])
     ma75_prev = float(ma75.iloc[-2])
 
-    # 実戦指値・利確目安（翌日-1.5%指値 / 指値から+3%利確）
-    limit_buy = close_p * 0.985
-    tp_from_limit = limit_buy * 1.03
-
     return {
         "open": open_p,
         "high": high_p,
         "close": close_p,
         "low": low_p,
-        "limit_buy": limit_buy,
-        "tp_from_limit": tp_from_limit,
+        "limit_buy": close_p * 0.985,
+        "tp_from_limit": close_p * 0.985 * 1.03,
+        "tp_direct": close_p * 1.03,
         "vol_20d": vol_20d,
         "vol_today_ratio": float(vol.iloc[-1]) / vol_20d if vol_20d > 0 else 0.0,
         "vol_spike_3d": float(vol.iloc[-3:].max()) / vol_20d if vol_20d > 0 else 0.0,
@@ -268,98 +277,14 @@ def calc_indicators(
         "rsi_now": float(rsi.iloc[-1]) if pd.notna(rsi.iloc[-1]) else 50.0,
         "rsi_prev": float(rsi.iloc[-2]) if pd.notna(rsi.iloc[-2]) else 50.0,
     }
-def format_price_guide(ind: dict[str, Any]) -> str:
+def guide_direct(ind: dict[str, Any]) -> str:
+    return f" → 成行目安 / +3%利確:{ind['tp_direct']:,.0f}円"
+
+def guide_limit(ind: dict[str, Any]) -> str:
     return f" → 指値:{ind['limit_buy']:,.0f}円 / 利確:{ind['tp_from_limit']:,.0f}円"
 
-def check_bb_squeeze_macd(
-    ind: dict[str, Any], label: str, tag: str, results: dict[str, list[str]]
-) -> None:
-    if (
-        ind["bb_width_now"] <= ind["bb_width_q30"]
-        and ind["macd_now"] > ind["macd_sig_now"]
-        and ind["macd_now"] > ind["macd_prev"]
-        and ind["ma25_now"] >= ind["ma25_prev"] * 0.998
-        and ind["close"] > ind["ma20_now"]
-    ):
-        cl = ind["close"]
-        guide = format_price_guide(ind)
-        results["bb"].append(f"・{label}：{cl:,.0f}円{tag}{guide}")
-
-def check_rsi_pullback(
-    ind: dict[str, Any], label: str, tag: str, results: dict[str, list[str]]
-) -> None:
-    cl = ind["close"]
-    if (
-        ind["ma75_now"] > ind["ma75_prev"]
-        and ind["ma25_now"] > ind["ma75_now"]
-        and ind["rsi_prev"] <= 42.0
-        and ind["rsi_now"] > ind["rsi_prev"]
-        and cl > ind["open"]
-        and ind["is_rebound_bar"]
-    ):
-        r_prev = ind["rsi_prev"]
-        r_now = ind["rsi_now"]
-        tp_direct = cl * 1.03
-        results["rsi"].append(
-            f"・{label}：{cl:,.0f}円 (RSI:{r_prev:.1f}→{r_now:.1f}){tag} → +3%利確:{tp_direct:,.0f}円"
-        )
-
-def check_pullback_ma25(
-    ind: dict[str, Any], label: str, tag: str, results: dict[str, list[str]]
-) -> None:
-    ma25 = ind["ma25_now"]
-    if not (
-        ma25 > ind["ma25_prev"]
-        and ma25 > ind["ma75_now"]
-        and ind["rsi_now"] <= 50.0
-        and ind["macd_now"] > ind["macd_prev"]
-        and ind["close"] > ind["open"]
-    ):
-        return
-
-    is_touched_3d = (ind["recent_low_3d"] <= ma25 * 1.005) and (ind["recent_low_3d"] >= ma25 * 0.97)
-    is_touch_now = (ind["low"] <= ma25 * 1.005) and (ind["close"] >= ma25 * 0.985) and ind["is_rebound_bar"]
-    cl = ind["close"]
-    guide = format_price_guide(ind)
-
-    if is_touched_3d and cl > ind["ma5_now"]:
-        results["ma25"].append(f"・[反発済]{label}：{cl:,.0f}円 (MA25:{ma25:,.0f}){tag}{guide}")
-    elif is_touch_now:
-        results["ma25"].append(f"・[タッチ中]{label}：{cl:,.0f}円 (MA25:{ma25:,.0f}){tag}{guide}")
-
-def check_full_po(
-    df: pd.DataFrame, ind: dict[str, Any], label: str, tag: str, results: dict[str, list[str]]
-) -> None:
-    if (
-        ind["close"] > ind["bb_upper_now"] * 1.01
-        or not is_perfect_order(df)
-        or is_perfect_order(df.iloc[:-1])
-    ):
-        return
-
-    agg_rules = {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}
-    df_w = df.resample("W-FRI").agg(agg_rules).dropna()
-    df_m = df.resample("ME").agg(agg_rules).dropna()
-
-    if is_perfect_order(df_w) and is_perfect_order(df_m):
-        cl = ind["close"]
-        guide = format_price_guide(ind)
-        results["po"].append(f"・{label}：{cl:,.0f}円{tag}{guide}")
-
-def check_new_high_breakout(
-    ind: dict[str, Any], label: str, tag: str, results: dict[str, list[str]]
-) -> None:
-    cl = ind["close"]
-    if (
-        cl > ind["high_52w"]
-        and ind["vol_today_ratio"] >= 1.5
-        and cl > ind["open"]
-        and (ind["high"] - cl) <= (cl - ind["open"])
-    ):
-        results["nh"].append(f"・{label}：{cl:,.0f}円{tag}")
-
 def check_sell_climax(
-    df: pd.DataFrame, ind: dict[str, Any], label: str, results: dict[str, list[str]]
+    df: pd.DataFrame, ind: dict[str, Any], label: str, results: dict[str, list[tuple[float, str]]]
 ) -> None:
     if not (
         ind["vol_20d"] >= CONFIG["MIN_VOL_SELLCLIMAX"]
@@ -377,11 +302,83 @@ def check_sell_climax(
     slope = ind["ma25_slope"]
 
     if slope <= -0.5 and kairi <= -15.0:
-        results["dsc"].append(f"・{label}：{cl:,.0f}円 (乖離{kairi:.1f}% / 25MA傾き{slope:.2f}%{m_info})")
+        line = f"・{label}：{cl:,.0f}円 (乖離{kairi:.1f}% / 25MA傾き{slope:.2f}%{m_info}){guide_direct(ind)}"
+        results["dsc"].append((kairi, line))
     elif kairi <= -10.0:
-        results["sc"].append(f"・{label}：{cl:,.0f}円 (乖離{kairi:.1f}%{m_info})")
+        line = f"・{label}：{cl:,.0f}円 (乖離{kairi:.1f}%{m_info}){guide_direct(ind)}"
+        results["sc"].append((kairi, line))
 
-def check_squeeze(ind: dict[str, Any], label: str, results: dict[str, list[str]]) -> None:
+def check_pullback_ma25(
+    ind: dict[str, Any], label: str, tag: str, dtc_sort: float, results: dict[str, list[tuple[float, str]]]
+) -> None:
+    ma25 = ind["ma25_now"]
+    if not (
+        ma25 > ind["ma25_prev"]
+        and ma25 > ind["ma75_now"]
+        and ind["rsi_now"] <= 50.0
+        and ind["macd_now"] > ind["macd_prev"]
+        and ind["close"] > ind["open"]
+    ):
+        return
+
+    is_touched_3d = (ind["recent_low_3d"] <= ma25 * 1.005) and (ind["recent_low_3d"] >= ma25 * 0.97)
+    is_touch_now = (ind["low"] <= ma25 * 1.005) and (ind["close"] >= ma25 * 0.985) and ind["is_rebound_bar"]
+    cl = ind["close"]
+
+    if is_touched_3d and cl > ind["ma5_now"]:
+        line = f"・[反発済]{label}：{cl:,.0f}円 (MA25:{ma25:,.0f}){tag}{guide_direct(ind)}"
+        results["ma25"].append((dtc_sort, line))
+    elif is_touch_now:
+        line = f"・[タッチ中]{label}：{cl:,.0f}円 (MA25:{ma25:,.0f}){tag}{guide_limit(ind)}"
+        results["ma25"].append((dtc_sort + 10.0, line))
+
+def check_new_high_breakout(
+    ind: dict[str, Any], label: str, tag: str, dtc_sort: float, results: dict[str, list[tuple[float, str]]]
+) -> None:
+    cl = ind["close"]
+    if (
+        cl > ind["high_52w"]
+        and ind["vol_today_ratio"] >= 1.5
+        and cl > ind["open"]
+        and (ind["high"] - cl) <= (cl - ind["open"])
+    ):
+        line = f"・{label}：{cl:,.0f}円{tag}{guide_direct(ind)}"
+        results["nh"].append((dtc_sort, line))
+
+def check_rsi_pullback(
+    ind: dict[str, Any], label: str, tag: str, dtc_sort: float, results: dict[str, list[tuple[float, str]]]
+) -> None:
+    cl = ind["close"]
+    if (
+        ind["ma75_now"] > ind["ma75_prev"]
+        and ind["ma25_now"] > ind["ma75_now"]
+        and ind["rsi_prev"] <= 42.0
+        and ind["rsi_now"] > ind["rsi_prev"]
+        and cl > ind["open"]
+        and ind["is_rebound_bar"]
+    ):
+        r_prev = ind["rsi_prev"]
+        r_now = ind["rsi_now"]
+        line = f"・{label}：{cl:,.0f}円 (RSI:{r_prev:.1f}→{r_now:.1f}){tag}{guide_direct(ind)}"
+        results["rsi"].append((dtc_sort, line))
+
+def check_bb_squeeze_macd(
+    ind: dict[str, Any], label: str, tag: str, dtc_sort: float, results: dict[str, list[tuple[float, str]]]
+) -> None:
+    if (
+        ind["bb_width_now"] <= ind["bb_width_q30"]
+        and ind["macd_now"] > ind["macd_sig_now"]
+        and ind["macd_now"] > ind["macd_prev"]
+        and ind["ma25_now"] >= ind["ma25_prev"] * 0.998
+        and ind["close"] > ind["ma20_now"]
+    ):
+        cl = ind["close"]
+        line = f"・{label}：{cl:,.0f}円{tag}{guide_limit(ind)}"
+        results["bb"].append((dtc_sort, line))
+
+def check_squeeze(
+    ind: dict[str, Any], label: str, results: dict[str, list[tuple[float, str]]]
+) -> None:
     ratio = ind["margin_ratio"]
     if ratio is None or ind["close"] <= ind["ma25_now"] or ind["vol_spike_5d"] < 1.3:
         return
@@ -401,7 +398,27 @@ def check_squeeze(ind: dict[str, Any], label: str, results: dict[str, list[str]]
         dtc = ind["days_to_cover"]
         dtc_str = f"{dtc:.1f}" if dtc is not None else "-"
         cl = ind["close"]
-        results["sqz"].append(f"・{label}：{cl:,.0f}円 [倍率{ratio:.2f}倍/消化{dtc_str}日]")
+        line = f"・{label}：{cl:,.0f}円 [倍率{ratio:.2f}倍/消化{dtc_str}日]{guide_direct(ind)}"
+        results["sqz"].append((ratio, line))
+
+def check_full_po(
+    df: pd.DataFrame, ind: dict[str, Any], label: str, tag: str, dtc_sort: float, results: dict[str, list[tuple[float, str]]]
+) -> None:
+    if (
+        ind["close"] > ind["bb_upper_now"] * 1.01
+        or not is_perfect_order(df)
+        or is_perfect_order(df.iloc[:-1])
+    ):
+        return
+
+    agg_rules = {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}
+    df_w = df.resample("W-FRI").agg(agg_rules).dropna()
+    df_m = df.resample("ME").agg(agg_rules).dropna()
+
+    if is_perfect_order(df_w) and is_perfect_order(df_m):
+        cl = ind["close"]
+        line = f"・{label}：{cl:,.0f}円{tag}{guide_direct(ind)}"
+        results["po"].append((dtc_sort, line))
 
 def analyze_stock(
     code: str,
@@ -409,7 +426,7 @@ def analyze_stock(
     df: pd.DataFrame,
     curr_m: dict,
     prev_m: dict,
-    results: dict[str, list[str]],
+    results: dict[str, list[tuple[float, str]]],
 ) -> None:
     ind = calc_indicators(df, curr_m.get(code, (None, None)), prev_m.get(code, (None, None)))
     if ind is None:
@@ -419,18 +436,24 @@ def analyze_stock(
     label = f"{name} ({short_code})"
     dtc = ind["days_to_cover"]
     tag = f" [消化{dtc:.1f}日]" if dtc is not None else ""
+    dtc_sort = dtc if dtc is not None else 999.0
 
     check_sell_climax(df, ind, label, results)
 
     if dtc is not None and dtc > CONFIG["MAX_DAYS_TO_COVER"]:
         return
 
-    check_bb_squeeze_macd(ind, label, tag, results)
-    check_rsi_pullback(ind, label, tag, results)
-    check_pullback_ma25(ind, label, tag, results)
-    check_full_po(df, ind, label, tag, results)
-    check_new_high_breakout(ind, label, tag, results)
+    check_pullback_ma25(ind, label, tag, dtc_sort, results)
+    check_new_high_breakout(ind, label, tag, dtc_sort, results)
+    check_rsi_pullback(ind, label, tag, dtc_sort, results)
+    check_bb_squeeze_macd(ind, label, tag, dtc_sort, results)
     check_squeeze(ind, label, results)
+    check_full_po(df, ind, label, tag, dtc_sort, results)
+
+def format_section(title: str, items: list[tuple[float, str]], limit: int = 15) -> str:
+    sorted_lines = [line for _, line in sorted(items, key=lambda x: x[0])[:limit]]
+    body = "\n".join(sorted_lines) if sorted_lines else "・該当なし"
+    return f"{title}（{len(items)}件）\n{body}"
 
 def send_discord(sections: list[str]) -> None:
     if not WEBHOOK_URL:
@@ -464,8 +487,8 @@ def main() -> None:
 
     curr_m, prev_m = get_margin_data()
     codes = list(tickers.keys())
-    results: dict[str, list[str]] = {
-        k: [] for k in ("bb", "rsi", "ma25", "po", "nh", "sc", "dsc", "sqz")
+    results: dict[str, list[tuple[float, str]]] = {
+        k: [] for k in ("dsc", "sc", "ma25", "nh", "rsi", "bb", "sqz", "po")
     }
 
     chunk_size = CONFIG["CHUNK_SIZE"]
@@ -503,15 +526,15 @@ def main() -> None:
     sections = [
         f"■ 東証プライム全銘柄 朝イチ自動スクリーニング（対象:{len(codes)}銘柄 / 処理:{elapsed:.1f}秒）\n"
         f"【地合い】{nk_status}\n"
-        f"※1単元{budget_man}万以下 / 平均売買代金{turnover_oku}億以上 / 買残消化{dtc_max}日以内 / 指値は翌日-1.5%目安",
-        f"【最有力・初動】BBスクイーズ＋MACD反転（{len(results['bb'])}件）\n" + ("\n".join(results["bb"][:15]) or "・該当なし"),
-        f"【押し目】75MA上向き×RSI42以下反転（{len(results['rsi'])}件）\n" + ("\n".join(results["rsi"][:15]) or "・該当なし"),
-        f"【押し目】MA25厳密タッチ×RSI50以下（{len(results['ma25'])}件）\n" + ("\n".join(results["ma25"][:15]) or "・該当なし"),
-        f"【順張り】日・週・月足 フルPO初日（{len(results['po'])}件）\n" + ("\n".join(results["po"][:15]) or "・該当なし"),
-        f"【新高値】52週高値ブレイク×当日出来高急増（{len(results['nh'])}件）\n" + ("\n".join(results["nh"][:15]) or "・該当なし"),
-        f"【ディープセリクラ】25MA急落中×乖離-15%超（{len(results['dsc'])}件）\n" + ("\n".join(results["dsc"][:15]) or "・該当なし"),
-        f"【セリクラ】逆PO×乖離-10%超（{len(results['sc'])}件）\n" + ("\n".join(results["sc"][:15]) or "・該当なし"),
-        f"【踏み上げ】売り長or倍率4倍以下で需給急良化（{len(results['sqz'])}件）\n" + ("\n".join(results["sqz"][:15]) or "・該当なし"),
+        f"※1単元{budget_man}万以下 / 売買代金{turnover_oku}億以上 / 買残消化{dtc_max}日以内（需給軽い順表示）",
+        format_section("【1位・勝率74.5%】ディープセリクラ（乖離-15%超×底打ち）", results["dsc"], 15),
+        format_section("【2位・勝率61.5%】セリクラ（逆PO×乖離-10%超×底打ち）", results["sc"], 15),
+        format_section("【3位・主力押し目】MA25厳密タッチ（反発済・タッチ中）", results["ma25"], 20),
+        format_section("【4位・平均+0.67%】52週新高値ブレイク×当日出来高急増", results["nh"], 15),
+        format_section("【5位・勝率56.3%】75MA上向き×RSI42以下反転", results["rsi"], 15),
+        format_section("【6位・勝率55.2%】BBスクイーズ＋MACD反転", results["bb"], 15),
+        format_section("【7位・需給良化】踏み上げ候補（売り長or倍率4倍以下）", results["sqz"], 15),
+        format_section("【8位・参考】日・週・月足 フルPO初日", results["po"], 15),
     ]
 
     send_discord(sections)
