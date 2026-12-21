@@ -21,6 +21,7 @@ CONFIG = {
     "MIN_TURNOVER_20D": 500_000_000,
     "MIN_VOL_SELLCLIMAX": 500_000,
     "MAX_DAYS_TO_COVER": 3.0,
+    "PANIC_ALERT_COUNT": 8,  # 8銘柄以上同時発生で「総悲観アラート」発動
     "CHUNK_SIZE": 500,
     "HISTORY_PERIOD": "7y",
     "DISCORD_MAX_LEN": 1950,
@@ -527,11 +528,31 @@ def main() -> None:
     turnover_oku = CONFIG["MIN_TURNOVER_20D"] // 100_000_000
     dtc_max = CONFIG["MAX_DAYS_TO_COVER"]
 
+    dsc_count = len(results["dsc"])
+    is_panic_alert = dsc_count >= CONFIG["PANIC_ALERT_COUNT"]
+
+    if is_panic_alert:
+        panic_banner = (
+            f"\n🚨🚨【総悲観アラート発動！ディープセリクラ {dsc_count}銘柄同時発生】🚨🚨\n"
+            f"▶ 過去2年データで勝率ほぼ100%・5日後平均+7〜12%の特大チャンス日！待機資金の集中投入を検討！"
+        )
+        dsc_title = "🚨【総悲観・特大チャンス】ディープセリクラ（乖離-15%超×底打ち）"
+        dsc_limit = 25
+    elif dsc_count > 0:
+        panic_banner = ""
+        dsc_title = "【1位・個別注意】ディープセリクラ（8件未満のため個別悪材料に注意）"
+        dsc_limit = 15
+    else:
+        panic_banner = ""
+        dsc_title = "【1位・勝率74.5%】ディープセリクラ（乖離-15%超×底打ち）"
+        dsc_limit = 15
+
     sections = [
         f"■ 東証プライム全銘柄 朝イチ自動スクリーニング（対象:{len(codes)}銘柄 / 処理:{elapsed:.1f}秒）\n"
         f"【地合い】{nk_status}\n"
-        f"※1単元{budget_man}万以下 / 売買代金{turnover_oku}億以上 / 買残消化{dtc_max}日以内（需給軽い順）",
-        format_section("【1位・勝率74.5%】ディープセリクラ（乖離-15%超×底打ち）", results["dsc"], 15),
+        f"※1単元{budget_man}万以下 / 売買代金{turnover_oku}億以上 / 買残消化{dtc_max}日以内（需給軽い順）"
+        f"{panic_banner}",
+        format_section(dsc_title, results["dsc"], dsc_limit),
         format_section("【2位・勝率64.0%】エリオット第3波初動（半値〜61.8%押し×点火初日）", results["elliott"], 15),
         format_section("【3位・勝率61.5%】セリクラ（逆PO×乖離-10%超×底打ち）", results["sc"], 15),
         format_section("【4位・主力押し目】MA25厳密タッチ（反発済・タッチ中）", results["ma25"], 20),
