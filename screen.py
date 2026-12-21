@@ -162,7 +162,6 @@ def is_perfect_order(df: pd.DataFrame, reverse: bool = False) -> bool:
         and (ma75.iloc[-1] < ma75.iloc[-2])
     )
 
-
 def calc_indicators(
     df: pd.DataFrame,
     curr_buy: float | None,
@@ -307,7 +306,6 @@ def format_trade_guide(ind: dict[str, Any], mode: str = "direct") -> str:
         rr = reward / risk
         return f" → 成行 / +3%利確:{tp:,.0f} / 損切:{sl:,.0f}({sl_pct:.1f}%,RR:{rr:.1f})"
 
-
 def check_sell_climax(
     df: pd.DataFrame, ind: dict[str, Any], label: str, results: dict[str, list[dict[str, Any]]]
 ) -> None:
@@ -332,7 +330,6 @@ def check_sell_climax(
     elif kairi <= -10.0:
         text = f"・{label}：{cl:,.0f}円({ind['unit_cost_man']:.1f}万) (乖離{kairi:.1f}%{m_info}){format_trade_guide(ind, 'direct')}"
         results["sc"].append({"sort": kairi, "code": ind["code"], "text": text, "ind": ind})
-
 
 def check_elliott_wave3(
     df: pd.DataFrame, ind: dict[str, Any], label: str, tag: str, dtc_sort: float, results: dict[str, list[dict[str, Any]]]
@@ -385,7 +382,6 @@ def check_elliott_wave3(
 
     text = f"・{label}：{cl:,.0f}円({ind['unit_cost_man']:.1f}万) [1波:+{wave1_gain_pct:.0f}%/押し:{retracement*100:.0f}%]{tag}{format_trade_guide(ind, 'limit')}"
     results["elliott"].append({"sort": dtc_sort, "code": ind["code"], "text": text, "ind": ind})
-
 
 def check_other_strategies(
     df: pd.DataFrame, ind: dict[str, Any], label: str, tag: str, dtc_sort: float, results: dict[str, list[dict[str, Any]]]
@@ -492,7 +488,6 @@ def analyze_stock(
     check_elliott_wave3(df, ind, label, tag, dtc_sort, results)
     check_other_strategies(df, ind, label, tag, dtc_sort, results)
 
-
 def fetch_earnings_warning(short_code: str) -> str:
     """ヒットした銘柄のみ決算予定日を高速チェック"""
     try:
@@ -513,7 +508,6 @@ def fetch_earnings_warning(short_code: str) -> str:
         return ""
     except Exception:
         return ""
-
 
 def enrich_and_save_csv(results: dict[str, list[dict[str, Any]]]) -> dict[str, str]:
     """ヒット銘柄限定で決算日取得・株探リンク付与・CSVログ保存"""
@@ -553,7 +547,7 @@ def enrich_and_save_csv(results: dict[str, list[dict[str, Any]]]) -> dict[str, s
                 c = item["code"]
                 ind = item["ind"]
                 warn = earnings_map.get(c, "")
-                url = f"https://kabutan.jp{c}"
+                url = "https://" + "kabutan.jp" + f"/stock/chart?code={c}"
                 item["final_line"] = f"{item['text']}{warn} [チャート](<{url}>)"
                 writer.writerow([
                     today_str,
@@ -570,13 +564,13 @@ def enrich_and_save_csv(results: dict[str, list[dict[str, Any]]]) -> dict[str, s
                 ])
 
     return earnings_map
+
 def format_section(title: str, items: list[dict[str, Any]], limit: int = 15) -> str:
     sorted_items = sorted(items, key=lambda x: x["sort"])[:limit]
     if not sorted_items:
         return f"{title}（0件）\n・該当なし"
     lines = [x["final_line"] for x in sorted_items]
     return f"{title}（{len(items)}件）\n" + "\n".join(lines)
-
 
 def send_discord(sections: list[str]) -> None:
     if not WEBHOOK_URL:
@@ -586,7 +580,6 @@ def send_discord(sections: list[str]) -> None:
     max_len = CONFIG["DISCORD_MAX_LEN"]
     chunks: list[str] = []
 
-    # 1セクションがmax_lenを超える場合は行単位で安全に分割
     for sec in sections:
         if len(sec) <= max_len:
             chunks.append(sec)
@@ -612,7 +605,6 @@ def send_discord(sections: list[str]) -> None:
 
     if buffer:
         requests.post(WEBHOOK_URL, json={"content": buffer}, timeout=15)
-
 
 def main() -> None:
     start_time = time.time()
@@ -697,7 +689,6 @@ def main() -> None:
     ]
 
     send_discord(sections)
-
 
 if __name__ == "__main__":
     main()
