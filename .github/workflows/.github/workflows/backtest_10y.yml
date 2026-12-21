@@ -1,0 +1,28 @@
+name: 10-Year Backtest (RSI ATR Limit)
+
+on:
+  workflow_dispatch:  # GitHubの「Actions」タブから手動で実行ボタンを押したときだけ動く
+
+jobs:
+  run-backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pandas requests yfinance beautifulsoup4 openpyxl xlrd
+
+      - name: Run 10-year backtest
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: python backtest_10y.py
