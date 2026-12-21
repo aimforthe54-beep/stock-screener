@@ -10,11 +10,13 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from zoneinfo import ZoneInfo
 
-for pkg in ("openpyxl", "xlrd"):
+for pkg in ("openpyxl", "xlrd", "jpholiday"):
     try:
         __import__(pkg)
     except ImportError:
         subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", pkg])
+
+import jpholiday
 
 import pandas as pd
 import requests
