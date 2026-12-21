@@ -48,7 +48,7 @@ STRATEGY_PRIORITY = {
 
 STRATEGY_LABELS = {
     "dsc": "1位:ディープセリクラ",
-    "rsi": "2位:RSI押し目(ATR指値)",
+    "rsi": "2位:鉄壁RSI押し目(ATR指値)",
     "elliott": "3位:エリオット第3波",
     "sc": "4位:セリクラ",
     "ma25": "5位:MA25押し目",
@@ -260,9 +260,10 @@ def extract_all_signals(
             macd_prev = float(macd.iloc[i - 1])
             macd_sig_now = float(macd_sig.iloc[i])
 
-            # 2. RSI押し目 (ATR指値)
+            # 2. RSI押し目 (75MA＆25MAの両方が右肩上がり × RSI42以下反転 × ATR指値)
             if (
-                m75 > m75_prev and m25 > m75 and r_prev <= 42.0 and r_now > r_prev
+                m75 > m75_prev and m25 > m25_prev and m25 > m75
+                and r_prev <= 42.0 and r_now > r_prev
                 and c_now > o_now and is_rebound and rr_limit >= BT_CONFIG["MIN_RR_LIMIT"]
             ):
                 candidates.append(("rsi", "limit", limit_buy, sl_limit, tp_limit, rr_limit))
@@ -313,7 +314,7 @@ def extract_all_signals(
             ):
                 candidates.append(("bb", "limit", limit_buy, sl_limit, tp_limit, rr_limit))
 
-            # 8. 日足PO初日（高速化のため日足PO転換＋BB上限内）
+            # 8. 日足PO初日
             c_m5_p = float(ma5.iloc[i - 1])
             c_m25_p = float(ma25.iloc[i - 1])
             c_m75_p = float(ma75.iloc[i - 1])
@@ -347,7 +348,6 @@ def run_multi_strategy_simulation(
     filtered_sigs = []
     skipped_by_guard = 0
     for s in all_signals:
-        # 予兆ガードON時：シグナル日の急落予備軍が15件以上なら「ディープセリクラ以外」の新規買いを見送り
         if use_cash_guard and s["strategy"] != "dsc":
             if pre_panic_by_date.get(s["signal_date"], 0) >= BT_CONFIG["PRE_PANIC_CRASH_COUNT"]:
                 skipped_by_guard += 1
@@ -438,7 +438,6 @@ def run_multi_strategy_simulation(
     years_count = max(len(yearly_equity), 1)
     cagr_net = ((final_net / BT_CONFIG["INITIAL_CAPITAL"]) ** (1.0 / years_count) - 1.0) * 100
 
-    # 戦略別内訳の集計
     by_strategy: dict[str, dict[str, Any]] = {}
     for k in STRATEGY_PRIORITY.keys():
         st_trades = [t for t in executed_trades if t["strategy"] == k]
@@ -502,8 +501,8 @@ def main() -> None:
     elapsed = time.time() - start_time
 
     print("=" * 65)
-    print(f"■ 【全8戦略合算 10年バックテスト結果】（処理時間: {elapsed:.1f}秒）")
-    print(f"※初期資金:300万円 / 最大3銘柄同時保有・100株単元複利")
+    print(f"■ 【全8戦略合算 10年バックテスト結果（75MA&25MA右肩上がり条件）】（処理: {elapsed:.1f}秒）")
+    print(f"※初期資金:300万円 / 最大3銘柄同時保有・100株単元複利 / Discord通知なし")
     print("=" * 65)
 
     for label, res in [
@@ -523,7 +522,7 @@ def main() -> None:
         print("\n" + "-" * 65)
         print("【パターンA（予兆ガードあり）戦略別パフォーマンス内訳】")
         for k, st in res_guard["by_strategy"].items():
-            print(f"・{STRATEGY_LABELS[k]:<22}：約定 {st['count']:>4}回 / 勝率 {st['win_rate']:>5.1f}% / 累計損益 {st['pnl']/10000:>+8.1f}万円")
+            print(f"・{STRATEGY_LABELS[k]:<24}：約定 {st['count']:>4}回 / 勝率 {st['win_rate']:>5.1f}% / 累計損益 {st['pnl']/10000:>+8.1f}万円")
 
         print("\n" + "-" * 65)
         print("【パターンA（予兆ガードあり）年別資産推移（税引前）】")
