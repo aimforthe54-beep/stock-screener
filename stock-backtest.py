@@ -19,7 +19,7 @@ CONFIG = {
     "MIN_TURNOVER_20D": 500_000_000,
     "MAX_DAYS_TO_COVER": 3.0,
     "CHUNK_SIZE": 500,
-    "HISTORY_PERIOD": "3y",  # 2年検証＋助走期間用
+    "HISTORY_PERIOD": "3y",
     "LOOKBACK_START": 480,   # 約2年前（480営業日前）
     "LOOKBACK_END": 10,      # 10営業日後まで追跡するため10営業日前まで
 }
@@ -101,7 +101,6 @@ def get_margin_data() -> dict[str, float]:
         return parse_margin_excel(links[0]) if links else {}
     except Exception:
         return {}
-
 def evaluate_elliott_trade(df: pd.DataFrame, idx: int, stats: dict[str, list]) -> None:
     cl = float(df["Close"].iloc[idx])
     future = df.iloc[idx + 1 : idx + 11]
@@ -112,7 +111,7 @@ def evaluate_elliott_trade(df: pd.DataFrame, idx: int, stats: dict[str, list]) -
     close_5d = float(df["Close"].iloc[idx + 5])
     stats["ret_5d"].append(((close_5d - cl) / cl) * 100)
 
-    # 2. 10日後終値決済（第3波の伸び確認用）
+    # 2. 10日後終値決済
     close_10d = float(df["Close"].iloc[idx + 10])
     stats["ret_10d"].append(((close_10d - cl) / cl) * 100)
 
@@ -157,7 +156,7 @@ def evaluate_elliott_trade(df: pd.DataFrame, idx: int, stats: dict[str, list]) -
                 break
         stats["limit_tp3"].append(won_lim)
 
-def test_elliott_two_years(
+def test_strict_elliott_two_years(
     code: str,
     name: str,
     df: pd.DataFrame,
@@ -190,8 +189,6 @@ def test_elliott_two_years(
 
         cl = float(close_s.iloc[idx])
         op = float(open_s.iloc[idx])
-        hi = float(high_s.iloc[idx])
-        lo = float(low_s.iloc[idx])
         v20 = float(vol_20d.iloc[idx])
         to20 = float(turnover_20d.iloc[idx])
 
@@ -216,7 +213,6 @@ def test_elliott_two_years(
         if not (cl > op and cl > m5_n and cl > m75_n and m25_n > m25_p and macd_n > macd_p):
             continue
 
-        # 過去60日間の安値（第1波の起点）と、その後に付けた直近20日間の高値（第1波の頂点）を探索
         win_start = len(df) + idx - 60
         win_end = len(df) + idx + 1
         if win_start < 0:
@@ -226,7 +222,6 @@ def test_elliott_two_years(
         wave1_start_pos = int(low_slice.values.argmin()) + win_start
         wave1_low = float(low_s.iloc[wave1_start_pos])
 
-        # 起点より後ろ〜昨日までの最高値（第1波の頂点）
         if wave1_start_pos >= win_end - 3:
             continue
         high_slice = high_s.iloc[wave1_start_pos + 1 : win_end - 1]
@@ -235,34 +230,30 @@ def test_elliott_two_years(
         wave1_peak_pos = int(high_slice.values.argmax()) + wave1_start_pos + 1
         wave1_high = float(high_s.iloc[wave1_peak_pos])
 
-        # 頂点から今日まで最低3営業日以上の調整期間（第2波）があること
         if (win_end - 1) - wave1_peak_pos < 3:
             continue
 
-        # 【条件①：第1波の上昇幅】底値から+15%〜+40%の上昇波が発生していること
+        # 【厳選①：強い第1波】底値から +20%〜+45% の力強い上昇波に限定
         wave1_gain_pct = ((wave1_high - wave1_low) / wave1_low) * 100
-        if not (15.0 <= wave1_gain_pct <= 40.0):
+        if not (20.0 <= wave1_gain_pct <= 45.0):
             continue
 
-        # 【条件②：第2波の押し目深さ（フィボナッチ 38.2%〜61.8% 付近）】
-        # 頂点から直近3日間の最安値までの押し幅が、第1波上昇幅の35%〜65%以内
+        # 【厳選②：浅めの健全な第2波押し目】押し幅を 35%〜50%（半値押しまで）に限定
         pullback_low = float(low_s.iloc[wave1_peak_pos + 1 : win_end].min())
         wave1_range = wave1_high - wave1_low
         retracement = (wave1_high - pullback_low) / wave1_range
-        if not (0.35 <= retracement <= 0.65):
+        if not (0.35 <= retracement <= 0.50):
             continue
 
         # 【条件③：調整中の売り枯れ（出来高減少）】
-        # 第2波調整期間の平均出来高が、第1波上昇ピーク付近の最大出来高の60%以下に減少していること
         wave1_peak_vol = float(vol_s.iloc[max(wave1_start_pos, wave1_peak_pos - 2) : wave1_peak_pos + 2].max())
         wave2_avg_vol = float(vol_s.iloc[wave1_peak_pos + 1 : win_end - 1].mean())
         if wave1_peak_vol <= 0 or wave2_avg_vol > wave1_peak_vol * 0.60:
             continue
 
-        # 全条件クリア → 成績を記録
         evaluate_elliott_trade(df, idx, stats)
 
-        if offset <= 30:  # 直近1ヶ月半の具体例を保存
+        if offset <= 30:
             close_5d = float(df["Close"].iloc[idx + 5])
             recent_hits.append({
                 "date": df.index[idx].strftime("%Y-%m-%d"),
@@ -291,7 +282,7 @@ def main() -> None:
     for i in range(0, len(codes), chunk_size):
         chunk = codes[i : i + chunk_size]
         t0 = time.time()
-        print(f"2. エリオット第3波初動 過去2年間検証中 ({i+1}〜{min(i+chunk_size, len(codes))}件)...", end=" ", flush=True)
+        print(f"2. 厳選エリオット第3波 過去2年間検証中 ({i+1}〜{min(i+chunk_size, len(codes))}件)...", end=" ", flush=True)
         data = yf.download(
             chunk,
             period=CONFIG["HISTORY_PERIOD"],
@@ -307,13 +298,13 @@ def main() -> None:
         for code in chunk:
             try:
                 df = data[code].dropna() if is_multi else data.dropna()
-                test_elliott_two_years(code, tickers[code], df, curr_m.get(code), stats, recent_hits)
+                test_strict_elliott_two_years(code, tickers[code], df, curr_m.get(code), stats, recent_hits)
             except Exception:
                 continue
         print(f"完了 ({time.time() - t0:.1f}秒)", flush=True)
 
     n = len(stats["ret_5d"])
-    print(f"\n■ エリオット波動「第3波初動（第2波半値押し）」過去2年間（480営業日）検証結果（処理 {time.time() - start:.1f}秒）\n", flush=True)
+    print(f"\n■ 厳選エリオット波動（1波+20%超・押し35〜50%）過去2年間（480営業日）検証結果（処理 {time.time() - start:.1f}秒）\n", flush=True)
     print(f"総シグナル数: {n}件 / 1日平均 {n/total_days:.2f}件\n", flush=True)
 
     if n > 0:
@@ -346,4 +337,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
