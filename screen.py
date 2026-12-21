@@ -25,7 +25,9 @@ CONFIG = {
     "MIN_VOL_SELLCLIMAX": 500_000,
     "MAX_DAYS_TO_COVER": 3.0,
     "MAX_KAIRI_5MA": 5.0,          # 5日線乖離 +5%以上は高値掴み防止で除外（セリクラ除く）
-    "MIN_RR": 1.5,                 # リスクリワード 1.5倍以上のみ抽出
+    "MAX_DAILY_GAIN": 3.5,         # 当日すでに前日比+3.5%以上急騰した銘柄は除外（セリクラ除く）
+    "MIN_RR_LIMIT": 1.5,           # 指値エントリー時の最低リスクリワード
+    "MIN_RR_DIRECT": 1.3,          # 成行エントリー時の最低リスクリワード
     "EARNINGS_WARN_DAYS": 7,       # 決算発表が7日以内なら警告マーク付与
     "PANIC_ALERT_COUNT": 8,        # 8銘柄以上同時発生で「総悲観アラート」発動
     "CHUNK_SIZE": 500,
@@ -228,11 +230,16 @@ def calc_indicators(
     atr14 = float(tr.rolling(14).mean().iloc[-1])
     recent_low_3d = float(df["Low"].iloc[-3:].min())
 
-    # テクニカル損切りライン：直近3日安値割れ(-0.3%) と 終値-1.5ATR を比較し、-1.5%〜-6.0%の範囲で設定
+    limit_buy = close_p * 0.985
     sl_support = recent_low_3d * 0.997
-    sl_atr = close_p - (atr14 * 1.5)
-    tech_sl = min(max(sl_support, sl_atr), close_p * 0.985)
-    tech_sl = max(tech_sl, close_p * 0.94)
+
+    # 成行(終値)基準の損切り：最低-1.8%幅を確保し、最大-6.0%まで
+    sl_direct = min(max(sl_support, close_p - atr14 * 1.5), close_p * 0.982)
+    sl_direct = max(sl_direct, close_p * 0.94)
+
+    # 指値(-1.5%)基準の損切り：指値から最低-1.8%幅(かつ1.0ATR)を確保し、最大-5.5%まで
+    sl_limit = min(max(sl_support, limit_buy - atr14 * 1.2), limit_buy * 0.982)
+    sl_limit = max(sl_limit, limit_buy * 0.945)
 
     ma5_now = float(ma5.iloc[-1])
     ma5_prev = float(ma5.iloc[-2])
@@ -246,13 +253,15 @@ def calc_indicators(
         "high": high_p,
         "close": close_p,
         "prev_close": prev_close,
+        "daily_gain_pct": ((close_p - prev_close) / prev_close) * 100 if prev_close > 0 else 0.0,
         "low": low_p,
         "unit_cost_man": (close_p * 100) / 10000.0,
-        "limit_buy": close_p * 0.985,
-        "tp_from_limit": close_p * 0.985 * 1.03,
+        "limit_buy": limit_buy,
+        "tp_from_limit": limit_buy * 1.03,
         "tp_direct": close_p * 1.03,
         "tp_dsc": close_p * 1.07,
-        "tech_sl": tech_sl,
+        "sl_direct": sl_direct,
+        "sl_limit": sl_limit,
         "vol_20d": vol_20d,
         "vol_today_ratio": float(vol.iloc[-1]) / vol_20d if vol_20d > 0 else 0.0,
         "vol_spike_3d": float(vol.iloc[-3:].max()) / vol_20d if vol_20d > 0 else 0.0,
@@ -281,31 +290,29 @@ def calc_indicators(
         "rsi_now": float(rsi.iloc[-1]) if pd.notna(rsi.iloc[-1]) else 50.0,
         "rsi_prev": float(rsi.iloc[-2]) if pd.notna(rsi.iloc[-2]) else 50.0,
     }
-def format_trade_guide(ind: dict[str, Any], mode: str = "direct") -> tuple[str, float]:
-    """利確・テクニカル損切り・リスクリワード(RR比)を生成し、(表示文字列, RR値)を返す"""
+def format_trade_guide(ind: dict[str, Any], mode: str = "direct") -> tuple[str, float, float]:
+    """エントリー基準の利確・損切り・RR比を計算し、(表示文字列, RR値, 使用損切り価格)を返す"""
     cl = ind["close"]
-    sl = ind["tech_sl"]
-    sl_pct = ((sl - cl) / cl) * 100
 
     if mode == "limit":
         entry = ind["limit_buy"]
         tp = ind["tp_from_limit"]
-        risk = max(entry - sl, entry * 0.005)
-        reward = tp - entry
-        rr = reward / risk
-        return f" → 指値(-1.5%):{entry:,.0f} / 利確:{tp:,.0f} / 損切:{sl:,.0f}({sl_pct:.1f}%,RR:{rr:.1f})", rr
+        sl = ind["sl_limit"]
+        sl_pct = ((sl - entry) / entry) * 100
+        rr = (tp - entry) / (entry - sl)
+        return f" → 指値(-1.5%):{entry:,.0f} / 利確:{tp:,.0f} / 損切:{sl:,.0f}({sl_pct:.1f}%,RR:{rr:.1f})", rr, sl
     elif mode == "dsc":
         tp = ind["tp_dsc"]
-        risk = max(cl - sl, cl * 0.005)
-        reward = tp - cl
-        rr = reward / risk
-        return f" → 成行 / +7%利確:{tp:,.0f} / 損切:{sl:,.0f}({sl_pct:.1f}%,RR:{rr:.1f})", rr
+        sl = ind["sl_direct"]
+        sl_pct = ((sl - cl) / cl) * 100
+        rr = (tp - cl) / (cl - sl)
+        return f" → 成行 / +7%利確:{tp:,.0f} / 損切:{sl:,.0f}({sl_pct:.1f}%,RR:{rr:.1f})", rr, sl
     else:
         tp = ind["tp_direct"]
-        risk = max(cl - sl, cl * 0.005)
-        reward = tp - cl
-        rr = reward / risk
-        return f" → 成行 / +3%利確:{tp:,.0f} / 損切:{sl:,.0f}({sl_pct:.1f}%,RR:{rr:.1f})", rr
+        sl = ind["sl_direct"]
+        sl_pct = ((sl - cl) / cl) * 100
+        rr = (tp - cl) / (cl - sl)
+        return f" → 成行 / +3%利確:{tp:,.0f} / 損切:{sl:,.0f}({sl_pct:.1f}%,RR:{rr:.1f})", rr, sl
 
 def check_sell_climax(
     df: pd.DataFrame, ind: dict[str, Any], label: str, results: dict[str, list[dict[str, Any]]]
@@ -326,13 +333,15 @@ def check_sell_climax(
     slope = ind["ma25_slope"]
 
     if slope <= -0.5 and kairi <= -15.0:
-        guide, rr = format_trade_guide(ind, "dsc")
-        if rr >= 1.2:  # ディープセリクラは特大リバウンド狙いのため1.2以上で許容
+        guide, rr, sl = format_trade_guide(ind, "dsc")
+        if rr >= 1.2:
+            ind["used_sl"] = sl
             text = f"・{label}：{cl:,.0f}円({ind['unit_cost_man']:.1f}万) (乖離{kairi:.1f}% / 傾き{slope:.2f}%{m_info}){guide}"
             results["dsc"].append({"sort": kairi, "code": ind["code"], "text": text, "ind": ind})
     elif kairi <= -10.0:
-        guide, rr = format_trade_guide(ind, "direct")
-        if rr >= CONFIG["MIN_RR"]:
+        guide, rr, sl = format_trade_guide(ind, "direct")
+        if rr >= CONFIG["MIN_RR_DIRECT"]:
+            ind["used_sl"] = sl
             text = f"・{label}：{cl:,.0f}円({ind['unit_cost_man']:.1f}万) (乖離{kairi:.1f}%{m_info}){guide}"
             results["sc"].append({"sort": kairi, "code": ind["code"], "text": text, "ind": ind})
 
@@ -385,10 +394,11 @@ def check_elliott_wave3(
     if wave1_peak_vol <= 0 or wave2_avg_vol > wave1_peak_vol * 0.60:
         return
 
-    guide, rr = format_trade_guide(ind, "limit")
-    if rr < CONFIG["MIN_RR"]:
+    guide, rr, sl = format_trade_guide(ind, "limit")
+    if rr < CONFIG["MIN_RR_LIMIT"]:
         return
 
+    ind["used_sl"] = sl
     text = f"・{label}：{cl:,.0f}円({ind['unit_cost_man']:.1f}万) [1波:+{wave1_gain_pct:.0f}%/押し:{retracement*100:.0f}%]{tag}{guide}"
     results["elliott"].append({"sort": dtc_sort, "code": ind["code"], "text": text, "ind": ind})
 
@@ -396,7 +406,8 @@ def check_other_strategies(
     df: pd.DataFrame, ind: dict[str, Any], label: str, tag: str, dtc_sort: float, results: dict[str, list[dict[str, Any]]]
 ) -> None:
     cl = ind["close"]
-    min_rr = CONFIG["MIN_RR"]
+    min_rr_limit = CONFIG["MIN_RR_LIMIT"]
+    min_rr_direct = CONFIG["MIN_RR_DIRECT"]
 
     # MA25厳密タッチ
     ma25 = ind["ma25_now"]
@@ -410,13 +421,15 @@ def check_other_strategies(
         is_touched_3d = (ind["recent_low_3d"] <= ma25 * 1.005) and (ind["recent_low_3d"] >= ma25 * 0.97)
         is_touch_now = (ind["low"] <= ma25 * 1.005) and (cl >= ma25 * 0.985) and ind["is_rebound_bar"]
         if is_touched_3d and cl > ind["ma5_now"]:
-            guide, rr = format_trade_guide(ind, "direct")
-            if rr >= min_rr:
+            guide, rr, sl = format_trade_guide(ind, "direct")
+            if rr >= min_rr_direct:
+                ind["used_sl"] = sl
                 text = f"・[反発済]{label}：{cl:,.0f}円({ind['unit_cost_man']:.1f}万) (MA25:{ma25:,.0f}){tag}{guide}"
                 results["ma25"].append({"sort": dtc_sort, "code": ind["code"], "text": text, "ind": ind})
         elif is_touch_now:
-            guide, rr = format_trade_guide(ind, "limit")
-            if rr >= min_rr:
+            guide, rr, sl = format_trade_guide(ind, "limit")
+            if rr >= min_rr_limit:
+                ind["used_sl"] = sl
                 text = f"・[タッチ中]{label}：{cl:,.0f}円({ind['unit_cost_man']:.1f}万) (MA25:{ma25:,.0f}){tag}{guide}"
                 results["ma25"].append({"sort": dtc_sort + 10.0, "code": ind["code"], "text": text, "ind": ind})
 
@@ -427,8 +440,9 @@ def check_other_strategies(
         and cl > ind["open"]
         and (ind["high"] - cl) <= (cl - ind["open"])
     ):
-        guide, rr = format_trade_guide(ind, "direct")
-        if rr >= min_rr:
+        guide, rr, sl = format_trade_guide(ind, "direct")
+        if rr >= min_rr_direct:
+            ind["used_sl"] = sl
             text = f"・{label}：{cl:,.0f}円({ind['unit_cost_man']:.1f}万){tag}{guide}"
             results["nh"].append({"sort": dtc_sort, "code": ind["code"], "text": text, "ind": ind})
 
@@ -441,8 +455,9 @@ def check_other_strategies(
         and cl > ind["open"]
         and ind["is_rebound_bar"]
     ):
-        guide, rr = format_trade_guide(ind, "direct")
-        if rr >= min_rr:
+        guide, rr, sl = format_trade_guide(ind, "direct")
+        if rr >= min_rr_direct:
+            ind["used_sl"] = sl
             text = f"・{label}：{cl:,.0f}円({ind['unit_cost_man']:.1f}万) (RSI:{ind['rsi_prev']:.1f}→{ind['rsi_now']:.1f}){tag}{guide}"
             results["rsi"].append({"sort": dtc_sort, "code": ind["code"], "text": text, "ind": ind})
 
@@ -454,8 +469,9 @@ def check_other_strategies(
         and ind["ma25_now"] >= ind["ma25_prev"] * 0.998
         and cl > ind["ma20_now"]
     ):
-        guide, rr = format_trade_guide(ind, "limit")
-        if rr >= min_rr:
+        guide, rr, sl = format_trade_guide(ind, "limit")
+        if rr >= min_rr_limit:
+            ind["used_sl"] = sl
             text = f"・{label}：{cl:,.0f}円({ind['unit_cost_man']:.1f}万){tag}{guide}"
             results["bb"].append({"sort": dtc_sort, "code": ind["code"], "text": text, "ind": ind})
 
@@ -469,8 +485,9 @@ def check_other_strategies(
         df_w = df.resample("W-FRI").agg(agg_rules).dropna()
         df_m = df.resample("ME").agg(agg_rules).dropna()
         if is_perfect_order(df_w) and is_perfect_order(df_m):
-            guide, rr = format_trade_guide(ind, "direct")
-            if rr >= min_rr:
+            guide, rr, sl = format_trade_guide(ind, "direct")
+            if rr >= min_rr_direct:
+                ind["used_sl"] = sl
                 text = f"・{label}：{cl:,.0f}円({ind['unit_cost_man']:.1f}万){tag}{guide}"
                 results["po"].append({"sort": dtc_sort, "code": ind["code"], "text": text, "ind": ind})
 def analyze_stock(
@@ -497,11 +514,11 @@ def analyze_stock(
     tag = f" [消化{dtc:.1f}日]" if dtc is not None else ""
     dtc_sort = dtc if dtc is not None else 999.0
 
-    # セリクラ系は5MA乖離上限フィルターの対象外
+    # セリクラ系は急騰除外・5MA乖離上限の対象外
     check_sell_climax(df, ind, label, results)
 
-    # 高値掴み防止：5日線から+5%以上乖離している銘柄は順張り・押し目系から除外
-    if ind["kairi_5"] >= CONFIG["MAX_KAIRI_5MA"]:
+    # 高値掴み防止：5日線乖離+5%以上 または 当日すでに前日比+3.5%以上急騰した銘柄を除外
+    if ind["kairi_5"] >= CONFIG["MAX_KAIRI_5MA"] or ind["daily_gain_pct"] >= CONFIG["MAX_DAILY_GAIN"]:
         return
 
     if dtc is not None and dtc > CONFIG["MAX_DAYS_TO_COVER"]:
@@ -580,7 +597,7 @@ def enrich_and_save_csv(results: dict[str, list[dict[str, Any]]]) -> dict[str, s
                     round(ind["close"], 1),
                     round(ind["limit_buy"], 1),
                     round(ind["tp_direct"], 1),
-                    round(ind["tech_sl"], 1),
+                    round(ind.get("used_sl", ind["sl_direct"]), 1),
                     round(ind["days_to_cover"], 2) if ind["days_to_cover"] is not None else "",
                     warn.strip(),
                 ])
@@ -698,7 +715,7 @@ def main() -> None:
     sections = [
         f"■ 東証プライム全銘柄 朝イチ自動スクリーニング（対象:{len(codes)}銘柄 / 処理:{elapsed:.1f}秒）\n"
         f"【地合い】{nk_status}\n"
-        f"※1単元{budget_man}万以下 / 売買代金{turnover_oku}億以上 / 買残消化{dtc_max}日以内 / 5MA乖離+{CONFIG['MAX_KAIRI_5MA']:.0f}%未満 / RR{CONFIG['MIN_RR']:.1f}以上"
+        f"※1単元{budget_man}万以下 / 売買代金{turnover_oku}億以上 / 買残消化{dtc_max}日以内 / 当日急騰+{CONFIG['MAX_DAILY_GAIN']:.1f}%未満 / RR{CONFIG['MIN_RR_LIMIT']:.1f}(成行{CONFIG['MIN_RR_DIRECT']:.1f})以上"
         f"{panic_banner}",
         format_section(dsc_title, results["dsc"], dsc_limit),
         format_section("【2位・勝率64.0%】エリオット第3波初動（半値〜61.8%押し×点火初日）", results["elliott"], 15),
