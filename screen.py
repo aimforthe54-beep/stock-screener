@@ -682,6 +682,26 @@ def extract_ticker_df(data: pd.DataFrame, code: str) -> pd.DataFrame | None:
         return df[req_cols].dropna()
     except Exception:
         return None
+def is_market_holiday(target_date: datetime.date) -> bool:
+    # 土日判定
+    if target_date.weekday() >= 5:
+        return True
+    # 東証の年末年始休場（12月31日〜1月3日）
+    if (target_date.month == 12 and target_date.day == 31) or (
+        target_date.month == 1 and target_date.day <= 3
+    ):
+        return True
+    # 日本の国民の祝日・振替休日
+    return jpholiday.is_holiday(target_date)
+
+def main() -> None:
+    today = jst_today()
+    if is_market_holiday(today):
+        print(f"{today.isoformat()} は東証休場日（土日・祝日・年末年始）のためスキップします。")
+        return
+
+    start_time = time.time()
+    # （以下は既存の main() の処理そのまま）
 
 
 def main() -> None:
