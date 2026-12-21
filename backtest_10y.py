@@ -24,9 +24,11 @@ BT_CONFIG = {
     "MIN_VOL_SELLCLIMAX": 500_000,
     "MAX_KAIRI_5MA": 5.0,
     "MAX_DAILY_GAIN": 3.5,
+    "MAX_DROP_30D_HIGH": -10.0,    # RSI押し目用：過去30日高値から-10%超崩れた銘柄は除外
     "MIN_RR_LIMIT": 1.35,
     "MIN_RR_DIRECT": 1.30,
-    "PRE_PANIC_CRASH_COUNT": 15,   # 急落予備軍15銘柄以上で「ディープ予兆（新規買い停止・現金温存）」
+    "PANIC_ALERT_COUNT": 8,        # ディープセリクラは同日8件以上発生（総悲観）のみ採用
+    "PRE_PANIC_CRASH_COUNT": 15,
     "MAX_HOLD_DAYS": 10,
     "TAX_RATE": 0.20315,
     "CHUNK_SIZE": 500,
@@ -43,18 +45,16 @@ STRATEGY_PRIORITY = {
     "ma25": 5,
     "nh": 6,
     "bb": 7,
-    "po": 8,
 }
 
 STRATEGY_LABELS = {
-    "dsc": "1位:ディープセリクラ",
-    "rsi": "2位:鉄壁RSI押し目(ATR指値)",
+    "dsc": "1位:ディープセリクラ(総悲観限定)",
+    "rsi": "2位:RSI押し目(30日高値-10%以内)",
     "elliott": "3位:エリオット第3波",
     "sc": "4位:セリクラ",
     "ma25": "5位:MA25押し目",
     "nh": "6位:52週新高値",
     "bb": "7位:BBスクイーズMACD",
-    "po": "8位:フルPO初日",
 }
 
 def get_prime_tickers() -> dict[str, str]:
@@ -144,7 +144,11 @@ def simulate_trade_outcome(
         "ret_pct": ret_pct,
     }
 def extract_all_signals(
-    code: str, name: str, df: pd.DataFrame, pre_panic_by_date: dict[Any, int]
+    code: str,
+    name: str,
+    df: pd.DataFrame,
+    pre_panic_by_date: dict[Any, int],
+    dsc_count_by_date: dict[Any, int],
 ) -> list[dict[str, Any]]:
     if len(df) < 100:
         return []
@@ -172,6 +176,7 @@ def extract_all_signals(
     vol_spike_3d = vol.rolling(3).max() / vol_20d.replace(0, float("nan"))
     turnover_20d = (close * vol).rolling(20).mean()
     high_52w = high.shift(1).rolling(250, min_periods=80).max()
+    high_30d = high.rolling(30).max()
     bb_width_q30 = bb_width.rolling(60).quantile(0.30)
 
     delta = close.diff()
@@ -210,15 +215,13 @@ def extract_all_signals(
         m75 = float(ma75.iloc[i])
         m75_prev = float(ma75.iloc[i - 1])
 
-        is_po = (c_now > m5 > m25 > m75) and (m5 > m5_prev) and (m25 > m25_prev) and (m75 > m75_prev)
         is_rpo = (c_now < m5 < m25 < m75) and (m5 < m5_prev) and (m25 < m25_prev) and (m75 < m75_prev)
         kairi_25 = ((c_now - m25) / m25) * 100
         ma25_slope = ((m25 - m25_prev) / m25_prev) * 100
         is_rebound = (c_now > o_now) or ((c_now - l_now) > (h_now - c_now))
+        d_key = dates[i]
 
-        # 市場全体の「急落予備軍（逆PO × 25MA乖離-7%超）」を日別にカウント
         if is_rpo and kairi_25 <= -7.0 and v_20 >= BT_CONFIG["MIN_VOL_SELLCLIMAX"]:
-            d_key = dates[i]
             pre_panic_by_date[d_key] = pre_panic_by_date.get(d_key, 0) + 1
 
         atr = float(atr14.iloc[i])
@@ -237,7 +240,7 @@ def extract_all_signals(
 
         candidates: list[tuple[str, str, float, float, float, float]] = []
 
-        # 1. ディープセリクラ & 4. セリクラ
+        # 1. ディープセリクラ（後で同日8件以上発生の総悲観日のみに絞り込む） & 4. セリクラ
         if (
             v_20 >= BT_CONFIG["MIN_VOL_SELLCLIMAX"]
             and is_rpo
@@ -246,6 +249,7 @@ def extract_all_signals(
             and is_rebound
         ):
             if ma25_slope <= -0.5 and kairi_25 <= -15.0 and rr_dsc >= 1.2:
+                dsc_count_by_date[d_key] = dsc_count_by_date.get(d_key, 0) + 1
                 candidates.append(("dsc", "direct", limit_buy, sl_direct, tp_dsc, rr_dsc))
             elif kairi_25 <= -10.0 and rr_direct >= BT_CONFIG["MIN_RR_DIRECT"]:
                 candidates.append(("sc", "direct", limit_buy, sl_direct, tp_direct, rr_direct))
@@ -260,10 +264,12 @@ def extract_all_signals(
             macd_prev = float(macd.iloc[i - 1])
             macd_sig_now = float(macd_sig.iloc[i])
 
-            # 2. RSI押し目 (75MA＆25MAの両方が右肩上がり × RSI42以下反転 × ATR指値)
+            # 2. RSI押し目（75MA上向き × RSI42以下反転 × 過去30日高値からの下落が-10%以内）
+            h30 = float(high_30d.iloc[i])
+            drop_from_30d = ((c_now - h30) / h30) * 100 if h30 > 0 else -99.0
             if (
-                m75 > m75_prev and m25 > m25_prev and m25 > m75
-                and r_prev <= 42.0 and r_now > r_prev
+                m75 > m75_prev and m25 > m75 and r_prev <= 42.0 and r_now > r_prev
+                and drop_from_30d >= BT_CONFIG["MAX_DROP_30D_HIGH"]
                 and c_now > o_now and is_rebound and rr_limit >= BT_CONFIG["MIN_RR_LIMIT"]
             ):
                 candidates.append(("rsi", "limit", limit_buy, sl_limit, tp_limit, rr_limit))
@@ -314,15 +320,6 @@ def extract_all_signals(
             ):
                 candidates.append(("bb", "limit", limit_buy, sl_limit, tp_limit, rr_limit))
 
-            # 8. 日足PO初日
-            c_m5_p = float(ma5.iloc[i - 1])
-            c_m25_p = float(ma25.iloc[i - 1])
-            c_m75_p = float(ma75.iloc[i - 1])
-            was_po = (c_prev > c_m5_p > c_m25_p > c_m75_p) and (c_m5_p > float(ma5.iloc[i - 2]))
-            if is_po and not was_po and c_now <= float(bb_upper.iloc[i]) * 1.01 and rr_direct >= BT_CONFIG["MIN_RR_DIRECT"]:
-                candidates.append(("po", "direct", limit_buy, sl_direct, tp_direct, rr_direct))
-
-        # 同日に複数戦略がヒットした場合は最優先戦略を採用
         if candidates:
             candidates.sort(key=lambda x: STRATEGY_PRIORITY[x[0]])
             st_key, mode, lb, sl_p, tp_p, rr_val = candidates[0]
@@ -330,7 +327,7 @@ def extract_all_signals(
             if outcome is not None:
                 signals.append({
                     "strategy": st_key,
-                    "signal_date": dates[i],
+                    "signal_date": d_key,
                     "code": short_code,
                     "name": name,
                     "rr": rr_val,
@@ -339,15 +336,23 @@ def extract_all_signals(
 
     return signals
 def run_multi_strategy_simulation(
-    all_signals: list[dict[str, Any]], pre_panic_by_date: dict[Any, int], use_cash_guard: bool = True
+    all_signals: list[dict[str, Any]],
+    pre_panic_by_date: dict[Any, int],
+    dsc_count_by_date: dict[Any, int],
+    use_cash_guard: bool = False,
 ) -> dict[str, Any]:
-    """種銭300万円・最大3銘柄同時保有・100株単元複利（予兆時の現金温存ルール対応）"""
+    """種銭300万円・最大3銘柄同時保有・100株単元複利（ディープセリクラは総悲観8件以上のみ採用）"""
     if not all_signals:
         return {}
 
     filtered_sigs = []
     skipped_by_guard = 0
     for s in all_signals:
+        # ディープセリクラは同日8件以上発生（総悲観アラート日）のみ採用し、個別悪材料の1〜7件日は除外
+        if s["strategy"] == "dsc":
+            if dsc_count_by_date.get(s["signal_date"], 0) < BT_CONFIG["PANIC_ALERT_COUNT"]:
+                continue
+
         if use_cash_guard and s["strategy"] != "dsc":
             if pre_panic_by_date.get(s["signal_date"], 0) >= BT_CONFIG["PRE_PANIC_CRASH_COUNT"]:
                 skipped_by_guard += 1
@@ -473,6 +478,7 @@ def main() -> None:
     codes = list(tickers.keys())
     all_signals: list[dict[str, Any]] = []
     pre_panic_by_date: dict[Any, int] = {}
+    dsc_count_by_date: dict[Any, int] = {}
 
     chunk_size = BT_CONFIG["CHUNK_SIZE"]
     for i in range(0, len(codes), chunk_size):
@@ -491,23 +497,23 @@ def main() -> None:
         for code in chunk:
             try:
                 df = data[code].dropna() if is_multi else data.dropna()
-                sigs = extract_all_signals(code, tickers[code], df, pre_panic_by_date)
+                sigs = extract_all_signals(code, tickers[code], df, pre_panic_by_date, dsc_count_by_date)
                 all_signals.extend(sigs)
             except Exception:
                 continue
 
-    res_guard = run_multi_strategy_simulation(all_signals, pre_panic_by_date, use_cash_guard=True)
-    res_noguard = run_multi_strategy_simulation(all_signals, pre_panic_by_date, use_cash_guard=False)
+    res_full = run_multi_strategy_simulation(all_signals, pre_panic_by_date, dsc_count_by_date, use_cash_guard=False)
+    res_guard = run_multi_strategy_simulation(all_signals, pre_panic_by_date, dsc_count_by_date, use_cash_guard=True)
     elapsed = time.time() - start_time
 
-    print("=" * 65)
-    print(f"■ 【全8戦略合算 10年バックテスト結果（75MA&25MA右肩上がり条件）】（処理: {elapsed:.1f}秒）")
+    print("=" * 68)
+    print(f"■ 【精鋭7戦略 10年バックテスト結果（30日高値-10%以内＆総悲観限定）】（{elapsed:.1f}秒）")
     print(f"※初期資金:300万円 / 最大3銘柄同時保有・100株単元複利 / Discord通知なし")
-    print("=" * 65)
+    print("=" * 68)
 
     for label, res in [
-        ("【パターンA：ディープ予兆時は現金温存（推奨ルール）】", res_guard),
-        ("【パターンB：予兆ガードなし（常にフル稼働）】", res_noguard),
+        ("【メイン：フル稼働（30日高値-10%以内 ＋ 総悲観8件限定）】", res_full),
+        ("【比較：ディープ予兆時は新規買い見送り（現金温存）】", res_guard),
     ]:
         if not res:
             continue
@@ -518,19 +524,19 @@ def main() -> None:
         print(f"・10年後資産（税引前）：{res['final_gross']/10000:,.1f}万円")
         print(f"・10年後資産（税引後）：{res['final_net']/10000:,.1f}万円（年率CAGR：{res['cagr_net']:+.1f}%）")
 
-    if res_guard:
-        print("\n" + "-" * 65)
-        print("【パターンA（予兆ガードあり）戦略別パフォーマンス内訳】")
-        for k, st in res_guard["by_strategy"].items():
-            print(f"・{STRATEGY_LABELS[k]:<24}：約定 {st['count']:>4}回 / 勝率 {st['win_rate']:>5.1f}% / 累計損益 {st['pnl']/10000:>+8.1f}万円")
+    if res_full:
+        print("\n" + "-" * 68)
+        print("【メイン（フル稼働）戦略別パフォーマンス内訳】")
+        for k, st in res_full["by_strategy"].items():
+            print(f"・{STRATEGY_LABELS[k]:<28}：約定 {st['count']:>4}回 / 勝率 {st['win_rate']:>5.1f}% / 累計損益 {st['pnl']/10000:>+8.1f}万円")
 
-        print("\n" + "-" * 65)
-        print("【パターンA（予兆ガードあり）年別資産推移（税引前）】")
-        for yr in sorted(res_guard["yearly_equity"].keys()):
-            eq = res_guard["yearly_equity"][yr]
-            pnl = res_guard["yearly_profit_gross"].get(yr, 0.0)
+        print("\n" + "-" * 68)
+        print("【メイン（フル稼働）年別資産推移（税引前）】")
+        for yr in sorted(res_full["yearly_equity"].keys()):
+            eq = res_full["yearly_equity"][yr]
+            pnl = res_full["yearly_profit_gross"].get(yr, 0.0)
             print(f"・{yr}年：年末資産 {eq/10000:>8,.1f}万円 (年間損益 {pnl/10000:>+7,.1f}万円)")
-    print("=" * 65)
+    print("=" * 68)
 
 if __name__ == "__main__":
     main()
