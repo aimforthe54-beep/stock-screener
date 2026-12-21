@@ -30,6 +30,8 @@ CONFIG = {
     "MIN_RR_DIRECT": 1.3,          # 成行エントリー時の最低リスクリワード
     "EARNINGS_WARN_DAYS": 7,       # 決算発表が7日以内なら警告マーク付与
     "PANIC_ALERT_COUNT": 8,        # 8銘柄以上同時発生で「総悲観アラート」発動
+    "PRE_PANIC_CRASH_COUNT": 15,   # 急落予備軍15銘柄以上で「ディープ予兆」発動
+    "PRE_PANIC_RPO_RATIO": 35.0,   # 逆PO比率35%超＋日経-3%以下で「ディープ予兆」発動
     "CHUNK_SIZE": 500,
     "HISTORY_PERIOD": "7y",
     "DISCORD_MAX_LEN": 1900,
@@ -40,19 +42,19 @@ WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL")
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 JPX_BASE = "https://" + "w" * 3 + ".jpx.co.jp"
 
-def get_nikkei_status() -> str:
+def get_nikkei_status() -> tuple[str, float]:
     try:
         nk = yf.download("^N225", period="3mo", progress=False)
         if nk is None or nk.empty or len(nk) < 25:
-            return "地合いデータ取得不可"
+            return "地合いデータ取得不可", 0.0
         close = nk["Close"].squeeze()
         nk_now = float(close.iloc[-1])
         nk_ma25 = float(close.rolling(25).mean().iloc[-1])
         kairi = ((nk_now - nk_ma25) / nk_ma25) * 100
         regime = "上昇トレンド" if nk_now > nk_ma25 else "調整・弱気相場"
-        return f"日経平均:{nk_now:,.0f}円 (25MA比:{kairi:+.2f}% / {regime})"
+        return f"日経平均:{nk_now:,.0f}円 (25MA比:{kairi:+.2f}% / {regime})", kairi
     except Exception:
-        return "地合いデータ取得不可"
+        return "地合いデータ取得不可", 0.0
 
 def get_prime_tickers() -> dict[str, tuple[str, str]]:
     """東証プライム銘柄の {コード.T: (銘柄名, 33業種区分)} を取得"""
@@ -415,7 +417,7 @@ def check_other_strategies(
     min_rr_limit = CONFIG["MIN_RR_LIMIT"]
     min_rr_direct = CONFIG["MIN_RR_DIRECT"]
 
-    # RSI押し目（実戦主力：ATR連動指値メインに変更）
+    # RSI押し目（実戦主力：ATR連動指値メイン）
     if (
         ind["ma75_now"] > ind["ma75_prev"]
         and ind["ma25_now"] > ind["ma75_now"]
@@ -503,10 +505,19 @@ def analyze_stock(
     curr_m: dict[str, float],
     prev_m: dict[str, float],
     results: dict[str, list[dict[str, Any]]],
+    market_stats: dict[str, int],
 ) -> None:
     ind = calc_indicators(df, curr_m.get(code), prev_m.get(code))
     if ind is None:
         return
+
+    # 市場全体の地合い・ディープセリクラ予兆集計
+    market_stats["valid_count"] += 1
+    if is_perfect_order(df, reverse=True):
+        market_stats["rpo_count"] += 1
+        # 逆POかつ25MA乖離-7%超の急落中銘柄（底打ち前含む）を予備軍としてカウント
+        if ind["kairi_25"] <= -7.0 and ind["vol_20d"] >= CONFIG["MIN_VOL_SELLCLIMAX"]:
+            market_stats["pre_panic_count"] += 1
 
     name, sector = name_sector
     short_code = code.replace(".T", "")
@@ -653,7 +664,7 @@ def send_discord(sections: list[str]) -> None:
 
 def main() -> None:
     start_time = time.time()
-    nk_status = get_nikkei_status()
+    nk_status, nk_kairi = get_nikkei_status()
     tickers = get_prime_tickers()
     if not tickers:
         print("銘柄リストが空のため終了します")
@@ -664,6 +675,7 @@ def main() -> None:
     results: dict[str, list[dict[str, Any]]] = {
         k: [] for k in ("dsc", "rsi", "elliott", "sc", "ma25", "nh", "bb", "po")
     }
+    market_stats = {"valid_count": 0, "rpo_count": 0, "pre_panic_count": 0}
 
     chunk_size = CONFIG["CHUNK_SIZE"]
     for i in range(0, len(codes), chunk_size):
@@ -688,7 +700,7 @@ def main() -> None:
                 else:
                     df = data.dropna()
 
-                analyze_stock(code, tickers[code], df, curr_m, prev_m, results)
+                analyze_stock(code, tickers[code], df, curr_m, prev_m, results, market_stats)
             except Exception:
                 continue
 
@@ -699,22 +711,37 @@ def main() -> None:
     turnover_oku = CONFIG["MIN_TURNOVER_20D"] // 100_000_000
     dtc_max = CONFIG["MAX_DAYS_TO_COVER"]
 
+    valid_cnt = max(market_stats["valid_count"], 1)
+    rpo_ratio = (market_stats["rpo_count"] / valid_cnt) * 100
+    pre_panic_cnt = market_stats["pre_panic_count"]
+
     dsc_count = len(results["dsc"])
     is_panic_alert = dsc_count >= CONFIG["PANIC_ALERT_COUNT"]
+    is_pre_panic = (not is_panic_alert) and (
+        pre_panic_cnt >= CONFIG["PRE_PANIC_CRASH_COUNT"]
+        or (rpo_ratio >= CONFIG["PRE_PANIC_RPO_RATIO"] and nk_kairi <= -3.0)
+    )
 
     if is_panic_alert:
-        panic_banner = (
+        alert_banner = (
             f"\n🚨🚨【総悲観アラート発動！ディープセリクラ {dsc_count}銘柄同時発生】🚨🚨\n"
-            f"▶ 過去2年データで勝率ほぼ100%・5日後平均+7〜12%の特大チャンス日！待機資金の集中投入を検討！"
+            f"▶ 過去データで勝率ほぼ100%・5日後平均+7〜12%の特大チャンス日！待機資金の集中投入を検討！"
         )
         dsc_title = "🚨【総悲観・特大チャンス】ディープセリクラ（乖離-15%超×底打ち）"
         dsc_limit = 25
+    elif is_pre_panic:
+        alert_banner = (
+            f"\n⚠️⚠️【ディープセリクラ予兆（暴落前夜サイン）検知！】⚠️⚠️\n"
+            f"▶ 急落予備軍:{pre_panic_cnt}銘柄 / 逆PO比率:{rpo_ratio:.1f}%（数日以内に総悲観チャンス到来の可能性！新規の押し目買いは控え、現金余力を温存して待機！）"
+        )
+        dsc_title = "【1位・個別注意】ディープセリクラ（予兆段階のため底打ち確認を優先）"
+        dsc_limit = 15
     elif dsc_count > 0:
-        panic_banner = ""
+        alert_banner = f"\n【市場温度】逆PO比率:{rpo_ratio:.1f}% / 急落予備軍:{pre_panic_cnt}銘柄"
         dsc_title = "【1位・個別注意】ディープセリクラ（8件未満のため個別悪材料に注意）"
         dsc_limit = 15
     else:
-        panic_banner = ""
+        alert_banner = f"\n【市場温度】逆PO比率:{rpo_ratio:.1f}% / 急落予備軍:{pre_panic_cnt}銘柄"
         dsc_title = "【1位・勝率74.5%】ディープセリクラ（乖離-15%超×底打ち）"
         dsc_limit = 15
 
@@ -722,7 +749,7 @@ def main() -> None:
         f"■ 東証プライム全銘柄 朝イチ自動スクリーニング（対象:{len(codes)}銘柄 / 処理:{elapsed:.1f}秒）\n"
         f"【地合い】{nk_status}\n"
         f"※1単元{budget_man}万以下 / 売買代金{turnover_oku}億以上 / 買残消化{dtc_max}日以内 / 当日急騰+{CONFIG['MAX_DAILY_GAIN']:.1f}%未満 / RR{CONFIG['MIN_RR_LIMIT']:.2f}(成行{CONFIG['MIN_RR_DIRECT']:.1f})以上"
-        f"{panic_banner}",
+        f"{alert_banner}",
         format_section(dsc_title, results["dsc"], dsc_limit),
         format_section("【2位・実戦主力】75MA上向き×RSI42以下反転（ATR連動指値）", results["rsi"], 20),
         format_section("【3位・勝率64.0%】エリオット第3波初動（半値〜61.8%押し×点火初日）", results["elliott"], 15),
