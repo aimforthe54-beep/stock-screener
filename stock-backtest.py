@@ -157,6 +157,7 @@ def backtest_stock(
     ma5 = close_s.rolling(5).mean()
     ma20 = close_s.rolling(20).mean()
     ma25 = close_s.rolling(25).mean()
+    ma75 = close_s.rolling(75).mean()
     std20 = close_s.rolling(20).std()
 
     bb_upper = ma20 + std20 * 2
@@ -201,14 +202,13 @@ def backtest_stock(
         m20_n = float(ma20.iloc[idx])
         m25_n = float(ma25.iloc[idx])
         m25_p = float(ma25.iloc[idx - 1])
-        m25_3d = float(ma25.iloc[idx - 3])
-        m25_4d = float(ma25.iloc[idx - 4])
+        m75_n = float(ma75.iloc[idx])
+        m75_p = float(ma75.iloc[idx - 1])
 
-        if any(pd.isna(v) for v in (m5_n, m20_n, m25_n, m25_p, m25_3d, m25_4d)):
+        if any(pd.isna(v) for v in (m5_n, m20_n, m25_n, m25_p, m75_n, m75_p)):
             continue
 
         slope_now = ((m25_n - m25_p) / m25_p) * 100
-        slope_3d = ((m25_3d - m25_4d) / m25_4d) * 100
         kairi_25 = ((cl - m25_n) / m25_n) * 100
         is_rebound = (cl > op) or ((cl - lo) > (hi - cl))
         vol_today_ratio = float(vol_s.iloc[idx]) / v20
@@ -242,6 +242,7 @@ def backtest_stock(
             })
 
         df_sub = df.iloc[: idx + 1]
+        df_sub_prev = df.iloc[: idx]
 
         # 1. セリクラ・ディープセリクラ
         if (
@@ -265,18 +266,28 @@ def backtest_stock(
             if (margin_ratio < 1.0 and (sell_up or buy_dn)) or (margin_ratio <= 4.0 and sell_up and buy_dn):
                 add_rec("sqz")
 
-        # 3. フルPO
-        if cl <= bb_u * 1.01 and is_perfect_order(df_sub):
+        # 3. フルPO（【改善】今日初めて日足POになった初日限定＝高値掴み防止）
+        if (
+            cl <= bb_u * 1.01
+            and is_perfect_order(df_sub)
+            and not is_perfect_order(df_sub_prev)
+        ):
             agg_rules = {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}
             df_w = df_sub.resample("W-FRI").agg(agg_rules).dropna()
             df_m = df_sub.resample("ME").agg(agg_rules).dropna()
             if is_perfect_order(df_w) and is_perfect_order(df_m):
                 add_rec("po")
 
-        # 4. 押し目MA25
-        if m5_n > m25_n and m25_n > m25_p and macd_n > macd_p:
+        # 4. 押し目MA25（【改善】陰線タッチ除外＆陽線反発・5日線奪還に厳選）
+        if (
+            m5_n > m25_n
+            and m25_n > m25_p
+            and m25_n > m75_n
+            and macd_n > macd_p
+            and cl > op  # 陽線引け必須
+        ):
             is_touched_3d = (recent_low_3d <= m25_n * 1.02) and (recent_low_3d >= m25_n * 0.97)
-            is_touch_now = (lo <= m25_n * 1.015) and (cl >= m25_n * 0.985)
+            is_touch_now = (lo <= m25_n * 1.015) and (cl >= m25_n * 0.985) and is_rebound
             if (is_touched_3d and cl > m5_n) or is_touch_now:
                 add_rec("ma25")
 
@@ -301,11 +312,11 @@ def backtest_stock(
         ):
             add_rec("nh")
 
-        # 7. RSI底打ち（本番コードの条件：RSI35以下＋25MA傾き改善）
+        # 7. RSI押し目（【改善】75MA上向き上昇トレンド中の深い押し目＝RSI42以下反転）
         if (
-            (slope_now > slope_3d)
-            and (slope_now >= -0.3)
-            and r_prev <= 35.0
+            m75_n > m75_p
+            and m25_n > m75_n
+            and r_prev <= 42.0
             and r_now > r_prev
             and cl > op
             and is_rebound
@@ -324,11 +335,11 @@ def main() -> None:
         k: [] for k in ("po", "ma25", "bb", "nh", "rsi", "sc", "dsc", "sqz")
     }
     titles = {
-        "po": "【順張り】フルPO",
-        "ma25": "【押し目】MA25タッチ＆反発",
+        "po": "【順張り】フルPO（初日限定）",
+        "ma25": "【押し目】MA25（厳選反発限定）",
         "bb": "【初動】BBスクイーズ＋MACD",
         "nh": "【新高値】52週高値ブレイク",
-        "rsi": "【RSI底打ち】RSI35以下＋傾き改善",
+        "rsi": "【RSI押し目】75MA上向き×RSI42以下反転",
         "sc": "【セリクラ】逆PO×乖離-10%超",
         "dsc": "【ディープセリクラ】乖離-15%超",
         "sqz": "【踏み上げ】需給急良化",
@@ -366,7 +377,7 @@ def main() -> None:
                 continue
         print(f"完了 ({time.time() - t0:.1f}秒)", flush=True)
 
-    print(f"\n■ 全8戦略 過去1ヶ月〜1週間前 バックテスト結果（処理 {time.time() - start:.1f}秒）\n", flush=True)
+    print(f"\n■ 改善版 全8戦略 過去1ヶ月〜1週間前 バックテスト結果（処理 {time.time() - start:.1f}秒）\n", flush=True)
 
     for key, title in titles.items():
         recs = records[key]
@@ -381,7 +392,6 @@ def main() -> None:
             f"| 5日後平均: {avg_5d:+.2f}% | 現在まで平均: {avg_now:+.2f}%",
             flush=True,
         )
-        # 具体的なヒット銘柄（最新5件）も表示
         for r in sorted(recs, key=lambda x: x["date"], reverse=True)[:5]:
             print(
                 f"   └ {r['date']} {r['name']}({r['code']}) {r['close']:,.0f}円 → 5日後:{r['ret_5d']:+.2f}% / 現在:{r['ret_now']:+.2f}%",
