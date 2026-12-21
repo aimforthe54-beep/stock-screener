@@ -2,9 +2,12 @@ name: Daily Stock Screener
 
 on:
   schedule:
-    # 月〜金の朝4:30（日本時間）に自動実行（UTC 22:45 日〜木）
-    - cron: "30 19 * * 0-4"
+    # 月〜金の17:00（日本時間）に自動実行（UTC 08:00 月〜金）
+    - cron: "0 8 * * 1-5"
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   run-screener:
@@ -25,3 +28,13 @@ jobs:
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
         run: python screen.py
+
+      - name: Save screening log CSV
+        run: |
+          if [ -f screening_log.csv ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@https://github.com"
+            git add screening_log.csv
+            git diff --staged --quiet || git commit -m "Update screening_log.csv"
+            git push
+          fi
