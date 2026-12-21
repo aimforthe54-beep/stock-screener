@@ -21,8 +21,8 @@ CONFIG = {
     "MAX_DAYS_TO_COVER": 3.0,
     "CHUNK_SIZE": 500,
     "HISTORY_PERIOD": "1y",
-    "LOOKBACK_START": 40,  # 40営業日前（約2ヶ月前）
-    "LOOKBACK_END": 5,     # 5営業日前（約1週間前）
+    "LOOKBACK_START": 45,  # 45営業日前（約2ヶ月前）
+    "LOOKBACK_END": 10,    # 10営業日後まで追跡するため10営業日前まで
 }
 
 HEADERS = {"User-Agent": "Mozilla/5.0"}
@@ -76,25 +76,17 @@ def parse_margin_excel(file_url: str) -> dict[str, tuple[float, float | None]]:
 
     code_col = next(c for c in df.columns if "コード" in c)
     buy_col = next(c for c in df.columns if ("買残" in c or "買い残" in c) and "前週" not in c)
-    sell_col = next(
-        (c for c in df.columns if ("売残" in c or "売り残" in c) and "前週" not in c), None
-    )
 
     out = {}
     for _, r in df.iterrows():
         code = str(r[code_col]).strip()[:4]
         if len(code) == 4 and code.isdigit():
             bv = pd.to_numeric(str(r[buy_col]).replace(",", ""), errors="coerce")
-            sv = (
-                pd.to_numeric(str(r[sell_col]).replace(",", ""), errors="coerce")
-                if sell_col
-                else None
-            )
             if pd.notna(bv):
-                out[f"{code}.T"] = (float(bv), float(sv) if pd.notna(sv) else None)
+                out[f"{code}.T"] = (float(bv), None)
     return out
 
-def get_margin_data() -> tuple[dict, dict]:
+def get_margin_data() -> dict:
     try:
         url = f"{JPX_BASE}/markets/statistics-equities/margin/04.html"
         res = requests.get(url, headers=HEADERS, timeout=20)
@@ -105,19 +97,75 @@ def get_margin_data() -> tuple[dict, dict]:
             a["href"] if a["href"].startswith("http") else JPX_BASE + a["href"]
             for a in soup.find_all("a", href=True)
             if a["href"].endswith((".xls", ".xlsx"))
-        ][:2]
+        ][:1]
 
-        curr = parse_margin_excel(links[0]) if len(links) >= 1 else {}
-        prev = parse_margin_excel(links[1]) if len(links) >= 2 else {}
-        return curr, prev
+        return parse_margin_excel(links[0]) if links else {}
     except Exception:
-        return {}, {}
-def test_high_winrate_models(
+        return {}
+
+def get_nikkei_bull_dates() -> set[str]:
+    """日経平均が25日移動平均線より上にあった日付（上昇地合い日）を取得"""
+    try:
+        nk = yf.download("^N225", period="1y", progress=False)
+        if nk is None or nk.empty:
+            return set()
+        close = nk["Close"].squeeze()
+        ma25 = close.rolling(25).mean()
+        bull_df = close[close > ma25]
+        return {d.strftime("%Y-%m-%d") for d in bull_df.index}
+    except Exception:
+        return set()
+def evaluate_trade(
+    df: pd.DataFrame, idx: int, sig_date: str, nk_bull_dates: set[str], stats: dict[str, list]
+) -> None:
+    cl = float(df["Close"].iloc[idx])
+    future = df.iloc[idx + 1 : idx + 11]  # 翌営業日〜10営業日後
+    if len(future) < 10:
+        return
+
+    # ルール1：【基準】5営業日後の終値で勝敗
+    close_5d = float(df["Close"].iloc[idx + 5])
+    stats["base_5d"].append(close_5d > cl)
+
+    # ルール2：【+3%利確】10営業日以内に高値で一度でも+3.0%に到達（その前に-5.0%損切りに触れたら負け）
+    tp_price = cl * 1.03
+    sl_price = cl * 0.95
+    won_tp = False
+    for _, row in future.iterrows():
+        if float(row["Low"]) <= sl_price:
+            won_tp = False
+            break
+        if float(row["High"]) >= tp_price:
+            won_tp = True
+            break
+    stats["tp3_sl5"].append(won_tp)
+
+    # ルール4：【地合い＋+3%利確】日経平均が25日線より上の日だけエントリー
+    if sig_date in nk_bull_dates:
+        stats["nk_bull_tp3"].append(won_tp)
+
+    # ルール3：【翌日-1.5%指値＋+3%利確】翌日安値が-1.5%以下なら約定し、そこから10日以内に+3%到達で勝ち
+    limit_buy = cl * 0.985
+    if float(future["Low"].iloc[0]) <= limit_buy:
+        tp_lim = limit_buy * 1.03
+        sl_lim = limit_buy * 0.95
+        won_lim = False
+        for d_i in range(1, len(future)):
+            row = future.iloc[d_i]
+            if float(row["Low"]) <= sl_lim:
+                won_lim = False
+                break
+            if float(row["High"]) >= tp_lim:
+                won_lim = True
+                break
+        stats["limit_tp3"].append(won_lim)
+
+def test_practical_rules(
     code: str,
-    name: str,
     df: pd.DataFrame,
-    curr_margin: tuple[float | None, float | None],
-    records: dict[str, list[dict]],
+    curr_buy: float | None,
+    nk_bull_dates: set[str],
+    all_stats: dict[str, dict[str, list]],
 ) -> None:
     if len(df) < 90:
         return
@@ -146,11 +194,6 @@ def test_high_winrate_models(
     loss = (-delta.clip(upper=0)).rolling(14).mean()
     rs = gain / loss.replace(0, float("nan"))
     rsi = 100 - (100 / (1 + rs))
-
-    curr_buy, curr_sell = curr_margin
-    margin_ratio = (curr_buy / curr_sell) if (curr_buy is not None and curr_sell and curr_sell > 0) else None
-    latest_close = float(close_s.iloc[-1])
-    short_code = code.replace(".T", "")
 
     for offset in range(CONFIG["LOOKBACK_START"], CONFIG["LOOKBACK_END"] - 1, -1):
         idx = -1 - offset
@@ -187,89 +230,67 @@ def test_high_winrate_models(
         if any(pd.isna(v) for v in (m20_n, m25_n, m25_p, m75_n, m75_p, r_now, r_prev, bb_w, bb_q30)):
             continue
 
-        vol_ratio = float(vol_s.iloc[idx]) / v20
-        prev_high = float(high_s.iloc[idx - 1])
-        prev_cl = float(close_s.iloc[idx - 1])
-        prev_op = float(open_s.iloc[idx - 1])
-        prev2_cl = float(close_s.iloc[idx - 2])
-        prev2_op = float(open_s.iloc[idx - 2])
-
-        is_2d_red_then_green = (prev2_cl < prev2_op) and (prev_cl < prev_op) and (cl > op) and (cl > prev_high)
-        is_uptrend_75 = (m75_n > m75_p) and (m25_n > m75_n)
-
+        is_rebound = (cl > op) or ((cl - lo) > (hi - cl))
         sig_date = df.index[idx].strftime("%Y-%m-%d")
-        close_5d = float(close_s.iloc[idx + 5])
-        ret_5d = ((close_5d - cl) / cl) * 100
-        ret_now = ((latest_close - cl) / cl) * 100
 
-        def add_rec(key: str) -> None:
-            records[key].append({
-                "date": sig_date,
-                "code": short_code,
-                "name": name,
-                "close": cl,
-                "ret_5d": ret_5d,
-                "ret_now": ret_now,
-            })
-
-        # モデルA：75MA上向き × RSI38以下反転 × 出来高1.5倍以上（大口の買い戻し）
-        if is_uptrend_75 and r_prev <= 38.0 and r_now > r_prev and cl > op and vol_ratio >= 1.5:
-            add_rec("model_a")
-
-        # モデルB：BBスクイーズ × MACD反転 × 出来高1.5倍以上 × 前日高値超え
+        # 1. BBスクイーズ＋MACD（出来高条件なし・一番好成績だったロジック）
         if (
             bb_w <= bb_q30
             and macd_n > macd_s
             and macd_n > macd_p
-            and m25_n >= m25_p
+            and m25_n >= m25_p * 0.998
             and cl > m20_n
-            and vol_ratio >= 1.5
-            and cl > prev_high
+        ):
+            evaluate_trade(df, idx, sig_date, nk_bull_dates, all_stats["bb"])
+
+        # 2. 75MA上向き×RSI42以下反転（出来高条件なし）
+        if (
+            m75_n > m75_p
+            and m25_n > m75_n
+            and r_prev <= 42.0
+            and r_now > r_prev
             and cl > op
+            and is_rebound
         ):
-            add_rec("model_b")
+            evaluate_trade(df, idx, sig_date, nk_bull_dates, all_stats["rsi"])
 
-        # モデルC：75MA上向き × 25MA付近（±2.5%）× 2日連続陰線後の前日高値超え陽線
+        # 3. MA25押し目（厳密タッチ・RSI50以下）
         if (
-            is_uptrend_75
-            and (low_s.iloc[idx - 1] <= m25_n * 1.025)
-            and (cl >= m25_n * 0.975)
-            and is_2d_red_then_green
+            m25_n > m25_p
+            and m25_n > m75_n
+            and r_now <= 50.0
+            and macd_n > macd_p
+            and cl > op
+            and (lo <= m25_n * 1.005)
+            and (cl >= m25_n * 0.985)
+            and is_rebound
         ):
-            add_rec("model_c")
-
-        # モデルD：モデルC ＋ 需給超軽量（消化1.5日以内 または 信用倍率2.0倍以下）
-        is_light_margin = (dtc is not None and dtc <= 1.5) or (margin_ratio is not None and margin_ratio <= 2.0)
-        if (
-            is_uptrend_75
-            and (low_s.iloc[idx - 1] <= m25_n * 1.025)
-            and (cl >= m25_n * 0.975)
-            and is_2d_red_then_green
-            and is_light_margin
-        ):
-            add_rec("model_d")
+            evaluate_trade(df, idx, sig_date, nk_bull_dates, all_stats["ma25"])
 
 def main() -> None:
     start = time.time()
-    print("1. 銘柄一覧・信用残を取得中...", flush=True)
+    print("1. 銘柄一覧・信用残・日経平均地合いを取得中...", flush=True)
     tickers = get_prime_tickers()
-    curr_m, _ = get_margin_data()
+    curr_m = get_margin_data()
+    nk_bull_dates = get_nikkei_bull_dates()
     codes = list(tickers.keys())
-    print(f"   対象: {len(codes)}銘柄 ({time.time() - start:.1f}秒)", flush=True)
+    print(f"   対象: {len(codes)}銘柄 / 上昇地合い日数: {len(nk_bull_dates)}日 ({time.time() - start:.1f}秒)", flush=True)
 
-    records: dict[str, list[dict]] = {k: [] for k in ("model_a", "model_b", "model_c", "model_d")}
+    def make_bucket() -> dict[str, list]:
+        return {"base_5d": [], "tp3_sl5": [], "limit_tp3": [], "nk_bull_tp3": []}
+
+    all_stats = {"bb": make_bucket(), "rsi": make_bucket(), "ma25": make_bucket()}
     titles = {
-        "model_a": "【モデルA】75MA上向き×RSI38以下×出来高1.5倍",
-        "model_b": "【モデルB】BBスクイーズ×MACD×出来高1.5倍×高値超え",
-        "model_c": "【モデルC】75MA上向き×25MA付近×2日陰線後の包み陽線",
-        "model_d": "【モデルD】モデルC＋超軽量需給（消化1.5日以内or倍率2倍以下）",
+        "bb": "【戦略1】BBスクイーズ＋MACD",
+        "rsi": "【戦略2】75MA上向き×RSI42以下押し目",
+        "ma25": "【戦略3】MA25厳密タッチ押し目",
     }
 
     chunk_size = CONFIG["CHUNK_SIZE"]
     for i in range(0, len(codes), chunk_size):
         chunk = codes[i : i + chunk_size]
         t0 = time.time()
-        print(f"2. 過去2ヶ月検証中 ({i+1}〜{min(i+chunk_size, len(codes))}件)...", end=" ", flush=True)
+        print(f"2. 過去2ヶ月シミュレーション中 ({i+1}〜{min(i+chunk_size, len(codes))}件)...", end=" ", flush=True)
         data = yf.download(
             chunk,
             period=CONFIG["HISTORY_PERIOD"],
@@ -285,31 +306,31 @@ def main() -> None:
         for code in chunk:
             try:
                 df = data[code].dropna() if is_multi else data.dropna()
-                test_high_winrate_models(code, tickers[code], df, curr_m.get(code, (None, None)), records)
+                curr_buy = curr_m.get(code, (None, None))[0]
+                test_practical_rules(code, df, curr_buy, nk_bull_dates, all_stats)
             except Exception:
                 continue
         print(f"完了 ({time.time() - t0:.1f}秒)", flush=True)
 
-    print(f"\n■ 勝率70%探索 過去2ヶ月バックテスト結果（処理 {time.time() - start:.1f}秒）\n", flush=True)
+    print(f"\n■ 実戦ルール別 勝率シミュレーション結果（処理 {time.time() - start:.1f}秒）\n", flush=True)
+
+    rule_labels = [
+        ("base_5d", "① 基準（5日後終値で決済）"),
+        ("tp3_sl5", "② 利確（10日以内に+3%到達 / -5%損切）"),
+        ("limit_tp3", "③ 指値（翌日-1.5%指値約定 → +3%利確）"),
+        ("nk_bull_tp3", "④ 地合（日経25MA上のみ → +3%利確）"),
+    ]
 
     for key, title in titles.items():
-        recs = records[key]
-        if not recs:
-            print(f"{title}：該当 0 件", flush=True)
-            continue
-        wins = sum(1 for r in recs if r["ret_5d"] > 0)
-        avg_5d = sum(r["ret_5d"] for r in recs) / len(recs)
-        avg_now = sum(r["ret_now"] for r in recs) / len(recs)
-        print(
-            f"{title}：{len(recs)}件 | 5日後勝率: {wins}/{len(recs)} ({wins/len(recs)*100:.1f}%) "
-            f"| 5日後平均: {avg_5d:+.2f}% | 現在まで平均: {avg_now:+.2f}%",
-            flush=True,
-        )
-        for r in sorted(recs, key=lambda x: x["date"], reverse=True)[:5]:
-            print(
-                f"   └ {r['date']} {r['name']}({r['code']}) {r['close']:,.0f}円 → 5日後:{r['ret_5d']:+.2f}% / 現在:{r['ret_now']:+.2f}%",
-                flush=True,
-            )
+        print(f"=== {title} ===", flush=True)
+        for r_key, r_name in rule_labels:
+            arr = all_stats[key][r_key]
+            if not arr:
+                print(f"  {r_name}：該当 0 件", flush=True)
+                continue
+            wins = sum(1 for x in arr if x)
+            print(f"  {r_name}：勝率 {wins}/{len(arr)} ({wins/len(arr)*100:.1f}%)", flush=True)
+        print("", flush=True)
 
 if __name__ == "__main__":
     main()
