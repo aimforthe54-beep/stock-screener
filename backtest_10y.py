@@ -25,8 +25,6 @@ BT_CONFIG = {
     "MAX_KAIRI_5MA": 5.0,
     "MAX_DAILY_GAIN": 3.5,
     "MIN_RR_LIMIT": 1.35,
-    "MIN_RR_DIRECT": 1.30,
-    "MAX_GAP_UP_PCT": 1.5,
     "PRE_PANIC_CRASH_COUNT": 15,
     "MAX_HOLD_DAYS": 10,
     "TAX_RATE": 0.20315,
@@ -169,48 +167,49 @@ def extract_new_ma25_signals(
         macd_prev = float(macd.iloc[i - 1])
         is_rebound = (c_now > o_now) or ((c_now - l_now) > (h_now - c_now))
 
-        # 1. 数日前(2〜7営業日前)にMA5とMA25がGCし、現在もMA5 > MA25
-        had_recent_gc = (m5 > m25) and any(
+        # GC判定（1〜12日前まで幅広く判定し、後でパターン別に振り分け）
+        gc_2_7 = (m5 > m25) and any(
             float(ma5.iloc[i - d]) <= float(ma25.iloc[i - d]) for d in range(2, 8)
         )
-        # 2. MACDがプラス圏かつ上向き
+        gc_1_12 = (m5 > m25) and any(
+            float(ma5.iloc[i - d]) <= float(ma25.iloc[i - d]) for d in range(1, 13)
+        )
+
         is_macd_positive = (macd_now > 0) and (macd_now >= macd_prev)
-        # 3. 下ヒゲがMA25を割り込み、終値はMA25上で陽線反発
-        is_ma25_wick_bounce = (l_now < m25) and (c_now >= m25) and (c_now > o_now) and is_rebound
-        # 4. MA25の傾きが右肩下がりすぎない（5日変化率が-0.1%以上）
         is_ma25_not_falling_hard = float(ma25_slope_5d.iloc[i]) >= -0.1
 
-        if had_recent_gc and is_macd_positive and is_ma25_wick_bounce and is_ma25_not_falling_hard and m25 > m75:
+        # パターンA: 下ヒゲがMA25を完全に割り込み終値でMA25上回復
+        wick_strict = (l_now < m25) and (c_now >= m25) and (c_now > o_now) and is_rebound
+        # パターンB: 安値がMA25付近(+0.3%以内)まで接近し終値でMA25上回復
+        wick_near = (l_now <= m25 * 1.003) and (c_now >= m25) and (c_now > o_now) and is_rebound
+
+        if gc_1_12 and is_macd_positive and wick_near and is_ma25_not_falling_hard and m25 > m75:
             atr = float(atr14.iloc[i])
             limit_buy = min(max(c_now - atr * 0.35, c_now * 0.985), c_now * 0.994)
             sl_support = float(recent_low_3d.iloc[i]) * 0.997
             sl_limit = max(min(max(sl_support, limit_buy - atr * 1.2), limit_buy * 0.982), limit_buy * 0.945)
-            sl_direct = max(min(max(sl_support, c_now - atr * 1.5), c_now * 0.982), c_now * 0.94)
-
             rr_limit = (limit_buy * 1.03 - limit_buy) / (limit_buy - sl_limit)
-            rr_direct = (c_now * 1.03 - c_now) / (c_now - sl_direct)
 
-            signals.append({
-                "ticker": code,
-                "code": short_code,
-                "name": name,
-                "signal_date": d_key,
-                "sig_idx": i,
-                "c_now": c_now,
-                "limit_buy": limit_buy,
-                "sl_limit": sl_limit,
-                "sl_direct": sl_direct,
-                "rr_limit": rr_limit,
-                "rr_direct": rr_direct,
-            })
+            if rr_limit >= BT_CONFIG["MIN_RR_LIMIT"]:
+                signals.append({
+                    "ticker": code,
+                    "code": short_code,
+                    "name": name,
+                    "signal_date": d_key,
+                    "sig_idx": i,
+                    "c_now": c_now,
+                    "limit_buy": limit_buy,
+                    "sl_limit": sl_limit,
+                    "rr_limit": rr_limit,
+                    "is_gc_2_7": gc_2_7,
+                    "is_wick_strict": wick_strict,
+                })
 
     return signals
 def simulate_ma25_hourly(
     df_daily: pd.DataFrame,
     df_hourly: pd.DataFrame | None,
     sig_idx: int,
-    mode: str,
-    c_now: float,
     limit_buy: float,
     sl: float,
 ) -> dict[str, Any] | None:
@@ -242,18 +241,10 @@ def simulate_ma25_hourly(
         b_open = float(bar["Open"])
         b_low = float(bar["Low"])
 
-        if mode == "limit":
-            if ts == day1_bars.index[0] and b_open <= sl:
-                return None
-            if b_low <= limit_buy:
-                actual_entry = min(b_open, limit_buy)
-                entry_time = ts
-                break
-        else:
-            max_allowed_open = c_now * (1.0 + BT_CONFIG["MAX_GAP_UP_PCT"] / 100.0)
-            if b_open <= sl or b_open > max_allowed_open:
-                return None
-            actual_entry = b_open
+        if ts == day1_bars.index[0] and b_open <= sl:
+            return None
+        if b_low <= limit_buy:
+            actual_entry = min(b_open, limit_buy)
             entry_time = ts
             break
 
@@ -311,7 +302,7 @@ def simulate_portfolio(
     if not filtered:
         return {}
 
-    sorted_sigs = sorted(filtered, key=lambda x: (x["entry_date"], -x["rr"]))
+    sorted_sigs = sorted(filtered, key=lambda x: (x["entry_date"], -x["rr_limit"]))
     all_dates = sorted(list({s["entry_date"] for s in sorted_sigs} | {s["exit_date"] for s in sorted_sigs}))
 
     sigs_by_entry: dict[Any, list[dict[str, Any]]] = {}
@@ -422,39 +413,36 @@ def main() -> None:
                 continue
 
     sig_tickers = sorted(list({s["ticker"] for s in ma25_signals}))
-    print(f"新MA25押し目シグナル総数: {len(ma25_signals)}件（対象: {len(sig_tickers)}銘柄）-> 1時間足取得中...")
+    print(f"新MA25押し目候補総数: {len(ma25_signals)}件（対象: {len(sig_tickers)}銘柄）-> 1時間足取得中...")
     hourly_map = fetch_hourly_data(sig_tickers)
 
+    # 全候補の1時間足約定結果を一度だけ計算して高速比較
+    all_outcomes: list[dict[str, Any]] = []
+    for s in ma25_signals:
+        out = simulate_ma25_hourly(
+            daily_map[s["ticker"]],
+            hourly_map.get(s["ticker"]),
+            s["sig_idx"],
+            s["limit_buy"],
+            s["sl_limit"],
+        )
+        if out is not None:
+            all_outcomes.append({**s, **out})
+
     variants = [
-        ("① 新MA25押し目（ATR指値）", "limit", BT_CONFIG["MIN_RR_LIMIT"]),
-        ("② 新MA25押し目（寄り付き成行・+1.5%上限）", "direct", BT_CONFIG["MIN_RR_DIRECT"]),
+        ("① 従来基準（GC 2〜7日前 ＋ MA25下ヒゲ完全割れ）", lambda x: x["is_gc_2_7"] and x["is_wick_strict"]),
+        ("② GC拡大版（GC 1〜12日前 ＋ MA25下ヒゲ完全割れ）", lambda x: x["is_wick_strict"]),
+        ("③ GC拡大＋タッチ緩和（GC 1〜12日前 ＋ MA25 +0.3%接近）", lambda x: True),
     ]
 
     print("=" * 72)
-    print("■ 【新MA25押し目（GC＋MACDプラス＋下ヒゲ反発＋傾きガード）1時間足単体テスト】")
-    print("※直近730日 / 初期資金:300万円 / 最大3銘柄同時保有・100株単元複利")
+    print("■ 【新MA25押し目 条件拡大パターン別 1時間足（1h）比較（直近730日）】")
+    print("※初期資金:300万円 / 最大3銘柄同時保有・100株単元複利 / ATR指値")
     print("=" * 72)
 
-    for label, mode, min_rr in variants:
-        outcomes: list[dict[str, Any]] = []
-        for s in ma25_signals:
-            rr_val = s["rr_limit"] if mode == "limit" else s["rr_direct"]
-            if rr_val < min_rr:
-                continue
-            sl_val = s["sl_limit"] if mode == "limit" else s["sl_direct"]
-            out = simulate_ma25_hourly(
-                daily_map[s["ticker"]],
-                hourly_map.get(s["ticker"]),
-                s["sig_idx"],
-                mode,
-                s["c_now"],
-                s["limit_buy"],
-                sl_val,
-            )
-            if out is not None:
-                outcomes.append({**s, **out, "rr": rr_val})
-
-        res = simulate_portfolio(outcomes, pre_panic_by_date)
+    for label, cond_fn in variants:
+        sub_outcomes = [o for o in all_outcomes if cond_fn(o)]
+        res = simulate_portfolio(sub_outcomes, pre_panic_by_date)
         if not res:
             print(f"\n{label}\n・約定なし")
             continue
