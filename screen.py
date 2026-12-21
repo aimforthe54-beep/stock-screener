@@ -37,7 +37,6 @@ WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL")
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 JPX_BASE = "https://" + "w" * 3 + ".jpx.co.jp"
 
-
 def get_nikkei_status() -> str:
     try:
         nk = yf.download("^N225", period="3mo", progress=False)
@@ -51,7 +50,6 @@ def get_nikkei_status() -> str:
         return f"日経平均:{nk_now:,.0f}円 (25MA比:{kairi:+.2f}% / {regime})"
     except Exception:
         return "地合いデータ取得不可"
-
 
 def get_prime_tickers() -> dict[str, tuple[str, str]]:
     """東証プライム銘柄の {コード.T: (銘柄名, 33業種区分)} を取得"""
@@ -91,7 +89,6 @@ def get_prime_tickers() -> dict[str, tuple[str, str]]:
         print(f"[Error] 銘柄一覧取得失敗: {e}")
         return {}
 
-
 def parse_margin_excel(file_url: str) -> dict[str, float]:
     content = requests.get(file_url, headers=HEADERS, timeout=20).content
     df = pd.read_excel(io.BytesIO(content), header=None)
@@ -122,7 +119,6 @@ def parse_margin_excel(file_url: str) -> dict[str, float]:
             if pd.notna(bv):
                 out[f"{code}.T"] = float(bv)
     return out
-
 
 def get_margin_data() -> tuple[dict[str, float], dict[str, float]]:
     try:
@@ -574,8 +570,6 @@ def enrich_and_save_csv(results: dict[str, list[dict[str, Any]]]) -> dict[str, s
                 ])
 
     return earnings_map
-
-
 def format_section(title: str, items: list[dict[str, Any]], limit: int = 15) -> str:
     sorted_items = sorted(items, key=lambda x: x["sort"])[:limit]
     if not sorted_items:
