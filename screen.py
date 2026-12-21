@@ -42,7 +42,7 @@ CONFIG = {
 
 WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL")
 HEADERS = {"User-Agent": "Mozilla/5.0"}
-JPX_BASE = "https://jpx.co.jp"
+JPX_BASE = "https://" + "www." + "jpx.co.jp"
 
 def get_nikkei_status() -> tuple[str, float]:
     try:
@@ -512,7 +512,7 @@ def enrich_and_save_csv(results: dict[str, list[dict[str, Any]]]) -> dict[str, s
                 c = item["code"]
                 ind = item["ind"]
                 warn = earnings_map.get(c, "")
-                url = f"https://kabutan.jp{c}"
+                url = "https://kabutan.jp" + "/stock/chart?code=" + str(c)
                 item["final_line"] = f"{item['text']}{warn} [チャート](<{url}>)"
 
                 if key in ("ma25", "bb"):
