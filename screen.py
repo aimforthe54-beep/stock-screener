@@ -26,7 +26,7 @@ CONFIG = {
     "MAX_DAYS_TO_COVER": 3.0,
     "MAX_KAIRI_5MA": 5.0,          # 5日線乖離 +5%以上は高値掴み防止で除外（セリクラ除く）
     "MAX_DAILY_GAIN": 3.5,         # 当日すでに前日比+3.5%以上急騰した銘柄は除外（セリクラ除く）
-    "MIN_RR_LIMIT": 1.5,           # 指値エントリー時の最低リスクリワード
+    "MIN_RR_LIMIT": 1.35,          # ATR連動指値エントリー時の最低リスクリワード
     "MIN_RR_DIRECT": 1.3,          # 成行エントリー時の最低リスクリワード
     "EARNINGS_WARN_DAYS": 7,       # 決算発表が7日以内なら警告マーク付与
     "PANIC_ALERT_COUNT": 8,        # 8銘柄以上同時発生で「総悲観アラート」発動
@@ -218,7 +218,7 @@ def calc_indicators(
     rs = gain / loss.replace(0, float("nan"))
     rsi = 100 - (100 / (1 + rs))
 
-    # テクニカル損切り用：ATR(14) & 直近3日安値
+    # テクニカル損切り＆ATR連動指値用：ATR(14) & 直近3日安値
     tr = pd.concat(
         [
             df["High"] - df["Low"],
@@ -230,14 +230,18 @@ def calc_indicators(
     atr14 = float(tr.rolling(14).mean().iloc[-1])
     recent_low_3d = float(df["Low"].iloc[-3:].min())
 
-    limit_buy = close_p * 0.985
+    # ATR連動の自動指値：1日値幅の35%押しを基本とし、-0.6%〜-1.5%の範囲に自動調整
+    raw_limit = close_p - (atr14 * 0.35)
+    limit_buy = min(max(raw_limit, close_p * 0.985), close_p * 0.994)
+    limit_disc_pct = ((limit_buy - close_p) / close_p) * 100
+
     sl_support = recent_low_3d * 0.997
 
     # 成行(終値)基準の損切り：最低-1.8%幅を確保し、最大-6.0%まで
     sl_direct = min(max(sl_support, close_p - atr14 * 1.5), close_p * 0.982)
     sl_direct = max(sl_direct, close_p * 0.94)
 
-    # 指値(-1.5%)基準の損切り：指値から最低-1.8%幅(かつ1.0ATR)を確保し、最大-5.5%まで
+    # 指値基準の損切り：指値から最低-1.8%幅を確保し、最大-5.5%まで
     sl_limit = min(max(sl_support, limit_buy - atr14 * 1.2), limit_buy * 0.982)
     sl_limit = max(sl_limit, limit_buy * 0.945)
 
@@ -257,6 +261,7 @@ def calc_indicators(
         "low": low_p,
         "unit_cost_man": (close_p * 100) / 10000.0,
         "limit_buy": limit_buy,
+        "limit_disc_pct": limit_disc_pct,
         "tp_from_limit": limit_buy * 1.03,
         "tp_direct": close_p * 1.03,
         "tp_dsc": close_p * 1.07,
@@ -296,11 +301,12 @@ def format_trade_guide(ind: dict[str, Any], mode: str = "direct") -> tuple[str, 
 
     if mode == "limit":
         entry = ind["limit_buy"]
+        disc = ind["limit_disc_pct"]
         tp = ind["tp_from_limit"]
         sl = ind["sl_limit"]
         sl_pct = ((sl - entry) / entry) * 100
         rr = (tp - entry) / (entry - sl)
-        return f" → 指値(-1.5%):{entry:,.0f} / 利確:{tp:,.0f} / 損切:{sl:,.0f}({sl_pct:.1f}%,RR:{rr:.1f})", rr, sl
+        return f" → 指値({disc:.1f}%):{entry:,.0f} / 利確:{tp:,.0f} / 損切:{sl:,.0f}({sl_pct:.1f}%,RR:{rr:.1f})", rr, sl
     elif mode == "dsc":
         tp = ind["tp_dsc"]
         sl = ind["sl_direct"]
@@ -715,7 +721,7 @@ def main() -> None:
     sections = [
         f"■ 東証プライム全銘柄 朝イチ自動スクリーニング（対象:{len(codes)}銘柄 / 処理:{elapsed:.1f}秒）\n"
         f"【地合い】{nk_status}\n"
-        f"※1単元{budget_man}万以下 / 売買代金{turnover_oku}億以上 / 買残消化{dtc_max}日以内 / 当日急騰+{CONFIG['MAX_DAILY_GAIN']:.1f}%未満 / RR{CONFIG['MIN_RR_LIMIT']:.1f}(成行{CONFIG['MIN_RR_DIRECT']:.1f})以上"
+        f"※1単元{budget_man}万以下 / 売買代金{turnover_oku}億以上 / 買残消化{dtc_max}日以内 / 当日急騰+{CONFIG['MAX_DAILY_GAIN']:.1f}%未満 / RR{CONFIG['MIN_RR_LIMIT']:.2f}(成行{CONFIG['MIN_RR_DIRECT']:.1f})以上"
         f"{panic_banner}",
         format_section(dsc_title, results["dsc"], dsc_limit),
         format_section("【2位・勝率64.0%】エリオット第3波初動（半値〜61.8%押し×点火初日）", results["elliott"], 15),
