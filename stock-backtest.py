@@ -266,7 +266,7 @@ def backtest_stock(
             if (margin_ratio < 1.0 and (sell_up or buy_dn)) or (margin_ratio <= 4.0 and sell_up and buy_dn):
                 add_rec("sqz")
 
-        # 3. フルPO（【改善】今日初めて日足POになった初日限定＝高値掴み防止）
+        # 3. フルPO（初日限定）
         if (
             cl <= bb_u * 1.01
             and is_perfect_order(df_sub)
@@ -278,16 +278,16 @@ def backtest_stock(
             if is_perfect_order(df_w) and is_perfect_order(df_m):
                 add_rec("po")
 
-        # 4. 押し目MA25（【改善】陰線タッチ除外＆陽線反発・5日線奪還に厳選）
+        # 4. 押し目MA25（【新検証】5日線条件削除＋RSI50以下＋厳密タッチ）
         if (
-            m5_n > m25_n
-            and m25_n > m25_p
+            m25_n > m25_p
             and m25_n > m75_n
+            and r_now <= 50.0
             and macd_n > macd_p
-            and cl > op  # 陽線引け必須
+            and cl > op
         ):
-            is_touched_3d = (recent_low_3d <= m25_n * 1.02) and (recent_low_3d >= m25_n * 0.97)
-            is_touch_now = (lo <= m25_n * 1.015) and (cl >= m25_n * 0.985) and is_rebound
+            is_touched_3d = (recent_low_3d <= m25_n * 1.005) and (recent_low_3d >= m25_n * 0.97)
+            is_touch_now = (lo <= m25_n * 1.005) and (cl >= m25_n * 0.985) and is_rebound
             if (is_touched_3d and cl > m5_n) or is_touch_now:
                 add_rec("ma25")
 
@@ -312,7 +312,7 @@ def backtest_stock(
         ):
             add_rec("nh")
 
-        # 7. RSI押し目（【改善】75MA上向き上昇トレンド中の深い押し目＝RSI42以下反転）
+        # 7. RSI押し目（75MA上向き×RSI42以下反転）
         if (
             m75_n > m75_p
             and m25_n > m75_n
@@ -336,7 +336,7 @@ def main() -> None:
     }
     titles = {
         "po": "【順張り】フルPO（初日限定）",
-        "ma25": "【押し目】MA25（厳選反発限定）",
+        "ma25": "【押し目】MA25（5日線削除・RSI50以下・厳密タッチ）",
         "bb": "【初動】BBスクイーズ＋MACD",
         "nh": "【新高値】52週高値ブレイク",
         "rsi": "【RSI押し目】75MA上向き×RSI42以下反転",
@@ -377,7 +377,7 @@ def main() -> None:
                 continue
         print(f"完了 ({time.time() - t0:.1f}秒)", flush=True)
 
-    print(f"\n■ 改善版 全8戦略 過去1ヶ月〜1週間前 バックテスト結果（処理 {time.time() - start:.1f}秒）\n", flush=True)
+    print(f"\n■ 真の押し目検証版 過去1ヶ月〜1週間前 バックテスト結果（処理 {time.time() - start:.1f}秒）\n", flush=True)
 
     for key, title in titles.items():
         recs = records[key]
