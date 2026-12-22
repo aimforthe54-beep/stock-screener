@@ -52,10 +52,8 @@ WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 JPX_BASE = "https://" + "www." + "jpx.co.jp"
 
-
 def jst_today() -> datetime.date:
     return datetime.datetime.now(JST).date()
-
 
 def is_market_holiday(target_date: datetime.date) -> bool:
     if target_date.weekday() >= 5:
@@ -66,6 +64,11 @@ def is_market_holiday(target_date: datetime.date) -> bool:
         return True
     return jpholiday.is_holiday(target_date)
 
+def get_next_trading_day(base_date: datetime.date) -> datetime.date:
+    d = base_date + datetime.timedelta(days=1)
+    while is_market_holiday(d):
+        d += datetime.timedelta(days=1)
+    return d
 
 def fetch_today_market_events(target_date: datetime.date) -> list[str]:
     keywords = ("FOMC", "日銀", "金融政策決定会合", "米雇用統計", "消費者物価指数", "CPI")
@@ -86,7 +89,6 @@ def fetch_today_market_events(target_date: datetime.date) -> list[str]:
 
     return list(dict.fromkeys(detected))
 
-
 def is_major_sq_week(target_date: datetime.date) -> bool:
     if target_date.month not in (3, 6, 9, 12):
         return False
@@ -94,7 +96,6 @@ def is_major_sq_week(target_date: datetime.date) -> bool:
     days_to_fri = (4 - first_day.weekday()) % 7
     second_fri = 1 + days_to_fri + 7
     return (second_fri - 2) <= target_date.day <= second_fri
-
 
 def get_auto_market_regime(
     target_date: datetime.date,
@@ -159,7 +160,6 @@ def get_nikkei_status() -> tuple[str, float]:
     except Exception:
         return "地合いデータ取得不可", 0.0
 
-
 def get_prime_tickers() -> dict[str, tuple[str, str]]:
     try:
         url = f"{JPX_BASE}/markets/statistics-equities/misc/01.html"
@@ -199,7 +199,6 @@ def get_prime_tickers() -> dict[str, tuple[str, str]]:
         print(f"[Error] 銘柄一覧取得失敗: {e}")
         return {}
 
-
 def parse_margin_excel(file_url: str) -> dict[str, float]:
     res = requests.get(file_url, headers=HEADERS, timeout=25)
     res.raise_for_status()
@@ -234,7 +233,6 @@ def parse_margin_excel(file_url: str) -> dict[str, float]:
                 out[f"{code}.T"] = float(bv)
     return out
 
-
 def get_margin_data() -> tuple[dict[str, float], dict[str, float]]:
     try:
         url = f"{JPX_BASE}/markets/statistics-equities/margin/04.html"
@@ -255,7 +253,6 @@ def get_margin_data() -> tuple[dict[str, float], dict[str, float]]:
     except Exception as e:
         print(f"[Error] 信用残取得失敗: {e}")
         return {}, {}
-
 
 def is_perfect_order(df: pd.DataFrame, reverse: bool = False) -> bool:
     if len(df) < 76:
@@ -444,7 +441,6 @@ def format_trade_guide(ind: dict[str, Any], mode: str = "direct") -> tuple[str, 
         rr = (tp - cl) / denom
         return f" → 成行(上限{ind['max_gap_open']:,.0f}) / +3%利確:{tp:,.0f} / 損切:{sl:,.0f}({sl_pct:.1f}%,RR:{rr:.1f})", rr, sl
 
-
 def check_deep_sell_climax(
     df: pd.DataFrame,
     ind: dict[str, Any],
@@ -485,7 +481,6 @@ def check_deep_sell_climax(
     text = f"・{label}：{cl:,.0f}円({ind['unit_cost_man']:.1f}万/代{ind['turnover_oku']:.0f}億) (乖離{kairi:.1f}% / 傾き{slope:.2f}%{m_info}){tag}{guide}"
     results["dsc"].append({"sort": kairi, "code": ind["code"], "text": text, "ind": ind_copy, "sub_tags": []})
     return True
-
 
 def check_core_pullback_strategies(
     ind: dict[str, Any], label: str, tag: str, vol_sort: float, results: dict[str, list[dict[str, Any]]]
@@ -561,7 +556,6 @@ def check_core_pullback_strategies(
             top_item["sub_tags"] = [short_names[k] for k, _ in matched[1:]]
         results[top_key].append(top_item)
 
-
 def analyze_stock(
     code: str,
     name_sector: tuple[str, str],
@@ -627,7 +621,6 @@ def fetch_earnings_warning(short_code: str) -> str:
         return ""
     except Exception:
         return ""
-
 
 def enrich_and_save_csv(results: dict[str, list[dict[str, Any]]]) -> dict[str, str]:
     unique_codes = {
@@ -695,7 +688,6 @@ def enrich_and_save_csv(results: dict[str, list[dict[str, Any]]]) -> dict[str, s
 
     return earnings_map
 
-
 def format_section(title: str, items: list[dict[str, Any]], limit: int = 15) -> str:
     sorted_items = sorted(items, key=lambda x: x["sort"])[:limit]
     if not sorted_items:
@@ -703,7 +695,6 @@ def format_section(title: str, items: list[dict[str, Any]], limit: int = 15) -> 
     lines = [x["final_line"] for x in sorted_items]
     extra = f"\n…ほか {len(items) - limit}件（CSV参照）" if len(items) > limit else ""
     return f"{title}（{len(items)}件）\n" + "\n".join(lines) + extra
-
 
 def post_discord_with_retry(content: str) -> None:
     if not content.strip():
@@ -721,7 +712,6 @@ def post_discord_with_retry(content: str) -> None:
             if attempt == 2:
                 print(f"[Error] Discord送信失敗: {e}")
             time.sleep(1.5)
-
 
 def send_discord(sections: list[str]) -> None:
     if not WEBHOOK_URL:
@@ -757,7 +747,6 @@ def send_discord(sections: list[str]) -> None:
     if buffer:
         post_discord_with_retry(buffer)
 
-
 def extract_ticker_df(data: pd.DataFrame, code: str) -> pd.DataFrame | None:
     try:
         if isinstance(data.columns, pd.MultiIndex):
@@ -776,7 +765,6 @@ def extract_ticker_df(data: pd.DataFrame, code: str) -> pd.DataFrame | None:
         return df[req_cols].dropna()
     except Exception:
         return None
-
 
 def main() -> None:
     today = jst_today()
@@ -827,9 +815,12 @@ def main() -> None:
             if df is not None and not df.empty:
                 analyze_stock(code, tickers[code], df, curr_m, prev_m, results, market_stats)
 
+    now_jst = datetime.datetime.now(JST)
+    trade_date = get_next_trading_day(today) if now_jst.hour >= 15 else today
+
     vol_ratios = market_stats.get("vol_ratios", [])
     median_vol_ratio = float(pd.Series(vol_ratios).median()) if vol_ratios else None
-    regime_rule = get_auto_market_regime(today, median_vol_ratio)
+    regime_rule = get_auto_market_regime(trade_date, median_vol_ratio)
 
     bb_suppressed_count = 0
     if regime_rule["restrict_bb"] and results.get("bb"):
@@ -870,7 +861,7 @@ def main() -> None:
 
     elapsed = time.time() - start_time
     header = (
-        f"📊 **日本株スイングスクリーニング（{today.isoformat()}）**\n"
+        f"📊 **日本株スイングスクリーニング（{trade_date.isoformat()} 発注用 / 基準:{today.strftime('%m/%d')}引け）**\n"
         f"{nk_status}\n"
         f"{regime_banner}{panic_alert}\n"
         f"対象:{market_stats['valid_count']}銘柄 / 処理:{elapsed:.1f}秒"
@@ -891,7 +882,6 @@ def main() -> None:
     ]
 
     send_discord(sections)
-
 
 if __name__ == "__main__":
     main()
