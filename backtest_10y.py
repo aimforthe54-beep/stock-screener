@@ -108,6 +108,11 @@ def fetch_hourly_data(codes: list[str]) -> dict[str, pd.DataFrame]:
                             df_h.index = df_h.index.tz_localize("UTC").tz_convert("Asia/Tokyo")
                         else:
                             df_h.index = df_h.index.tz_convert("Asia/Tokyo")
+                        # 1時間足MACDを事前計算
+                        c_h = df_h["Close"]
+                        macd_h = c_h.ewm(span=12, adjust=False).mean() - c_h.ewm(span=26, adjust=False).mean()
+                        df_h = df_h.copy()
+                        df_h["MACD"] = macd_h
                         hourly_map[code] = df_h
                 except Exception:
                     continue
@@ -124,7 +129,7 @@ def simulate_trade_outcome_hourly(
     c_now: float,
     limit_buy: float,
     sl: float,
-    max_hold_days: int = 10,
+    use_macd_div_exit: bool = False,
 ) -> dict[str, Any] | None:
     if df_hourly is None or df_hourly.empty:
         return None
@@ -134,7 +139,7 @@ def simulate_trade_outcome_hourly(
         return None
 
     sig_date = df_daily.index[sig_idx].date()
-    end_idx = min(sig_idx + max_hold_days, n - 1)
+    end_idx = min(sig_idx + BT_CONFIG["MAX_HOLD_DAYS"], n - 1)
     end_date = df_daily.index[end_idx].date()
 
     mask = (df_hourly.index.date > sig_date) & (df_hourly.index.date <= end_date)
@@ -183,10 +188,15 @@ def simulate_trade_outcome_hourly(
     exit_price = None
     exit_date = None
 
+    peak_high_so_far = actual_entry
+    macd_at_peak = float(after_entry.iloc[0]["MACD"]) if "MACD" in after_entry.columns else 0.0
+
     for ts, bar in after_entry.iterrows():
         b_open = float(bar["Open"])
         b_high = float(bar["High"])
         b_low = float(bar["Low"])
+        b_close = float(bar["Close"])
+        b_macd = float(bar["MACD"]) if "MACD" in bar else 0.0
 
         if ts > entry_time:
             if b_open <= actual_sl:
@@ -202,6 +212,16 @@ def simulate_trade_outcome_hourly(
         if b_high >= actual_tp:
             exit_price, exit_date = actual_tp, pd.Timestamp(ts.date())
             break
+
+        # 1時間足MACD弱気ダイバージェンス早期利確判定（含み益+1.5%以上時）
+        if use_macd_div_exit and ts > entry_time:
+            unrealized_pct = ((b_close - actual_entry) / actual_entry) * 100
+            if b_high > peak_high_so_far:
+                if unrealized_pct >= 1.5 and b_macd < macd_at_peak:
+                    exit_price, exit_date = b_close, pd.Timestamp(ts.date())
+                    break
+                peak_high_so_far = b_high
+                macd_at_peak = b_macd
 
     if exit_price is None:
         last_bar = after_entry.iloc[-1]
@@ -221,7 +241,7 @@ def extract_raw_candidates(
     df: pd.DataFrame,
     pre_panic_by_date: dict[Any, int],
     dsc_count_by_date: dict[Any, int],
-    use_structural_imp: bool = False,
+    filter_entry_macd_div: bool = False,
 ) -> list[dict[str, Any]]:
     if len(df) < 100:
         return []
@@ -297,10 +317,10 @@ def extract_raw_candidates(
         is_rebound = (c_now > o_now) or ((c_now - l_now) > (h_now - c_now))
         bar_range = h_now - l_now
         close_pos = ((c_now - l_now) / bar_range) if bar_range > 0 else 0.5
-        is_strong_bull = (c_now > o_now) and (close_pos >= 0.60 if use_structural_imp else True)
+        is_strong_bull_ma25 = (c_now > o_now) and (close_pos >= 0.60)
         d_key = dates[i]
 
-        if not use_structural_imp:
+        if not filter_entry_macd_div:
             if is_rpo and kairi_25 <= -7.0 and v_20 >= BT_CONFIG["MIN_VOL_SELLCLIMAX"]:
                 pre_panic_by_date[d_key] = pre_panic_by_date.get(d_key, 0) + 1
 
@@ -330,7 +350,7 @@ def extract_raw_candidates(
             and ma25_slope <= -0.5
             and kairi_25 <= -15.0
         ):
-            if not use_structural_imp:
+            if not filter_entry_macd_div:
                 dsc_count_by_date[d_key] = dsc_count_by_date.get(d_key, 0) + 1
             candidates.append(("dsc", "direct", c_now, sl_dsc, rr_dsc))
 
@@ -341,7 +361,13 @@ def extract_raw_candidates(
             r_prev = float(rsi.iloc[i - 1])
             macd_now = float(macd.iloc[i])
             macd_prev = float(macd.iloc[i - 1])
+            macd_5d_ago = float(macd.iloc[i - 5])
+            c_5d_ago = float(close.iloc[i - 5])
             macd_sig_now = float(macd_sig.iloc[i])
+
+            # 弱気ダイバージェンス（5日前より株価が高いのにMACDが低い）判定
+            has_bearish_div = (c_now > c_5d_ago) and (macd_now < macd_5d_ago)
+            div_ok = (not has_bearish_div) if filter_entry_macd_div else True
 
             had_recent_gc = (m5 > m25) and any(
                 float(ma5.iloc[i - d]) <= float(ma25.iloc[i - d]) for d in range(1, 13)
@@ -352,38 +378,34 @@ def extract_raw_candidates(
                 and macd_now >= macd_prev
                 and l_now < m25
                 and c_now >= m25
-                and is_strong_bull
+                and is_strong_bull_ma25
                 and is_rebound
                 and float(ma25_slope_5d.iloc[i]) >= -0.1
                 and m25 > m75
                 and rr_limit >= BT_CONFIG["MIN_RR_LIMIT"]
+                and div_ok
             ):
                 candidates.append(("ma25", "limit", limit_buy, sl_limit, rr_limit))
 
             h30 = float(high_30d.iloc[i])
             drop_from_30d = ((c_now - h30) / h30) * 100 if h30 > 0 else -99.0
-            rsi_kairi_ok = (-3.0 <= kairi_25 <= 4.0) if use_structural_imp else True
             if (
                 m75 > m75_prev and m25 > m75 and r_prev <= 42.0 and r_now > r_prev
                 and drop_from_30d >= BT_CONFIG["MAX_DROP_30D_HIGH"]
-                and is_strong_bull and is_rebound and rr_direct >= BT_CONFIG["MIN_RR_DIRECT"]
-                and rsi_kairi_ok
+                and c_now > o_now and is_rebound and rr_direct >= BT_CONFIG["MIN_RR_DIRECT"]
             ):
                 candidates.append(("rsi", "direct", c_now, sl_direct, rr_direct))
 
-            bb_mode = "direct" if use_structural_imp else "limit"
-            bb_sl = sl_direct if use_structural_imp else sl_limit
-            bb_rr = rr_direct if use_structural_imp else rr_limit
-            bb_min_rr = BT_CONFIG["MIN_RR_DIRECT"] if use_structural_imp else BT_CONFIG["MIN_RR_LIMIT"]
             if (
                 float(bb_width.iloc[i]) <= float(bb_width_q30.iloc[i])
                 and macd_now > macd_sig_now and macd_now > macd_prev
                 and 45.0 <= r_now <= 65.0
                 and m25 >= m25_prev * 0.998 and c_now > m20
-                and vol_ratio >= 1.2 and is_strong_bull
-                and bb_rr >= bb_min_rr
+                and vol_ratio >= 1.2 and c_now > o_now
+                and rr_limit >= BT_CONFIG["MIN_RR_LIMIT"]
+                and div_ok
             ):
-                candidates.append(("bb", bb_mode, limit_buy, bb_sl, bb_rr))
+                candidates.append(("bb", "limit", limit_buy, sl_limit, rr_limit))
 
         if candidates:
             candidates.sort(key=lambda x: STRATEGY_PRIORITY[x[0]])
@@ -561,8 +583,8 @@ def main() -> None:
 
     codes = list(tickers.keys())
     daily_map: dict[str, pd.DataFrame] = {}
-    raw_prev_best: list[dict[str, Any]] = []
-    raw_struct: list[dict[str, Any]] = []
+    raw_base_plus: list[dict[str, Any]] = []
+    raw_div_filter: list[dict[str, Any]] = []
     pre_panic_by_date: dict[Any, int] = {}
     dsc_count_by_date: dict[Any, int] = {}
 
@@ -585,21 +607,21 @@ def main() -> None:
                 df = data[code].dropna() if is_multi else data.dropna()
                 if len(df) >= 100:
                     daily_map[code] = df
-                    raw_prev_best.extend(extract_raw_candidates(code, tickers[code], df, pre_panic_by_date, dsc_count_by_date, False))
-                    raw_struct.extend(extract_raw_candidates(code, tickers[code], df, pre_panic_by_date, dsc_count_by_date, True))
+                    raw_base_plus.extend(extract_raw_candidates(code, tickers[code], df, pre_panic_by_date, dsc_count_by_date, False))
+                    raw_div_filter.extend(extract_raw_candidates(code, tickers[code], df, pre_panic_by_date, dsc_count_by_date, True))
             except Exception:
                 continue
 
-    all_sig_tickers = sorted(list({c["ticker"] for c in (raw_prev_best + raw_struct)}))
+    all_sig_tickers = sorted(list({c["ticker"] for c in (raw_base_plus + raw_div_filter)}))
     print(f"比較検証開始（対象: {len(all_sig_tickers)}銘柄）-> 1時間足取得中...")
     hourly_map = fetch_hourly_data(all_sig_tickers)
 
-    outcome_cache: dict[tuple[str, int, str, str, int], dict[str, Any] | None] = {}
+    outcome_cache: dict[tuple[str, int, str, bool], dict[str, Any] | None] = {}
 
-    def eval_candidates(cands: list[dict[str, Any]], hold_days: int) -> list[dict[str, Any]]:
+    def eval_candidates(cands: list[dict[str, Any]], use_macd_exit: bool) -> list[dict[str, Any]]:
         out_list = []
         for c in cands:
-            key = (c["ticker"], c["sig_idx"], c["strategy"], c["mode"], hold_days)
+            key = (c["ticker"], c["sig_idx"], c["strategy"], use_macd_exit)
             if key not in outcome_cache:
                 outcome_cache[key] = simulate_trade_outcome_hourly(
                     daily_map[c["ticker"]],
@@ -610,26 +632,26 @@ def main() -> None:
                     c["c_now"],
                     c["limit_buy"],
                     c["sl"],
-                    hold_days,
+                    use_macd_exit,
                 )
             res_o = outcome_cache[key]
             if res_o is not None:
                 out_list.append({**c, **res_o})
         return out_list
 
-    outcomes_prev = eval_candidates(raw_prev_best, 10)
-    outcomes_imp_a = eval_candidates(raw_struct, 10)
-    outcomes_imp_b = eval_candidates(raw_struct, 6)
+    outcomes_base_plus = eval_candidates(raw_base_plus, False)
+    outcomes_div_entry = eval_candidates(raw_div_filter, False)
+    outcomes_div_exit = eval_candidates(raw_base_plus, True)
 
-    res_prev = run_multi_strategy_simulation(outcomes_prev, pre_panic_by_date, dsc_count_by_date)
-    res_imp_a = run_multi_strategy_simulation(outcomes_imp_a, pre_panic_by_date, dsc_count_by_date)
-    res_imp_b = run_multi_strategy_simulation(outcomes_imp_b, pre_panic_by_date, dsc_count_by_date)
+    res_1 = run_multi_strategy_simulation(outcomes_base_plus, pre_panic_by_date, dsc_count_by_date)
+    res_2 = run_multi_strategy_simulation(outcomes_div_entry, pre_panic_by_date, dsc_count_by_date)
+    res_3 = run_multi_strategy_simulation(outcomes_div_exit, pre_panic_by_date, dsc_count_by_date)
 
-    print_summary("① 前回ベスト（BB出来高1.2倍陽線 ＋ 出来高順ソート）", res_prev)
+    print_summary("① 最強ベース改（前回ベスト ＋ MA25強い陽線のみ追加）", res_1)
     print()
-    print_summary("② 改善ロジックA（BB成行化 ＋ 強い陽線 ＋ RSI25MA乖離制限）", res_imp_a)
+    print_summary("② 弱気MACDダイバージェンス「エントリー回避」版", res_2)
     print()
-    print_summary("③ 改善ロジックB（改善ロジックA ＋ 保有上限6日短縮）", res_imp_b)
+    print_summary("③ 弱気MACDダイバージェンス「1時間足・早期利確」版", res_3)
     print("=" * 72)
     print(f"完了時間: {time.time() - start_time:.1f}秒")
 
