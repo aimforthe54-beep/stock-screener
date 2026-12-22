@@ -48,10 +48,9 @@ STRATEGY_PRIORITY = {
 STRATEGY_LABELS = {
     "dsc": "1位:ディープセリクラ(成行)",
     "ma25": "2位:新MA25押し目(指値)",
-    "rsi": "3位:RSI押し目(成行)",
-    "bb": "4位:BBスクイーズ(RSI45-65)",
+    "rsi": "3位:RSI押し目",
+    "bb": "4位:BBスクイーズ(指値)",
 }
-
 
 def get_prime_tickers() -> dict[str, str]:
     try:
@@ -82,7 +81,6 @@ def get_prime_tickers() -> dict[str, str]:
         print(f"[Error] 銘柄取得失敗: {e}")
         return {}
 
-
 def fetch_hourly_data(codes: list[str]) -> dict[str, pd.DataFrame]:
     hourly_map: dict[str, pd.DataFrame] = {}
     chunk_size = 200
@@ -108,11 +106,6 @@ def fetch_hourly_data(codes: list[str]) -> dict[str, pd.DataFrame]:
                             df_h.index = df_h.index.tz_localize("UTC").tz_convert("Asia/Tokyo")
                         else:
                             df_h.index = df_h.index.tz_convert("Asia/Tokyo")
-                        # 1時間足MACDを事前計算
-                        c_h = df_h["Close"]
-                        macd_h = c_h.ewm(span=12, adjust=False).mean() - c_h.ewm(span=26, adjust=False).mean()
-                        df_h = df_h.copy()
-                        df_h["MACD"] = macd_h
                         hourly_map[code] = df_h
                 except Exception:
                     continue
@@ -129,7 +122,6 @@ def simulate_trade_outcome_hourly(
     c_now: float,
     limit_buy: float,
     sl: float,
-    use_macd_div_exit: bool = False,
 ) -> dict[str, Any] | None:
     if df_hourly is None or df_hourly.empty:
         return None
@@ -188,15 +180,10 @@ def simulate_trade_outcome_hourly(
     exit_price = None
     exit_date = None
 
-    peak_high_so_far = actual_entry
-    macd_at_peak = float(after_entry.iloc[0]["MACD"]) if "MACD" in after_entry.columns else 0.0
-
     for ts, bar in after_entry.iterrows():
         b_open = float(bar["Open"])
         b_high = float(bar["High"])
         b_low = float(bar["Low"])
-        b_close = float(bar["Close"])
-        b_macd = float(bar["MACD"]) if "MACD" in bar else 0.0
 
         if ts > entry_time:
             if b_open <= actual_sl:
@@ -212,16 +199,6 @@ def simulate_trade_outcome_hourly(
         if b_high >= actual_tp:
             exit_price, exit_date = actual_tp, pd.Timestamp(ts.date())
             break
-
-        # 1時間足MACD弱気ダイバージェンス早期利確判定（含み益+1.5%以上時）
-        if use_macd_div_exit and ts > entry_time:
-            unrealized_pct = ((b_close - actual_entry) / actual_entry) * 100
-            if b_high > peak_high_so_far:
-                if unrealized_pct >= 1.5 and b_macd < macd_at_peak:
-                    exit_price, exit_date = b_close, pd.Timestamp(ts.date())
-                    break
-                peak_high_so_far = b_high
-                macd_at_peak = b_macd
 
     if exit_price is None:
         last_bar = after_entry.iloc[-1]
@@ -241,7 +218,8 @@ def extract_raw_candidates(
     df: pd.DataFrame,
     pre_panic_by_date: dict[Any, int],
     dsc_count_by_date: dict[Any, int],
-    filter_entry_macd_div: bool = False,
+    rsi_entry_type: str = "direct",
+    record_stats: bool = False,
 ) -> list[dict[str, Any]]:
     if len(df) < 100:
         return []
@@ -320,7 +298,7 @@ def extract_raw_candidates(
         is_strong_bull_ma25 = (c_now > o_now) and (close_pos >= 0.60)
         d_key = dates[i]
 
-        if not filter_entry_macd_div:
+        if record_stats:
             if is_rpo and kairi_25 <= -7.0 and v_20 >= BT_CONFIG["MIN_VOL_SELLCLIMAX"]:
                 pre_panic_by_date[d_key] = pre_panic_by_date.get(d_key, 0) + 1
 
@@ -350,7 +328,7 @@ def extract_raw_candidates(
             and ma25_slope <= -0.5
             and kairi_25 <= -15.0
         ):
-            if not filter_entry_macd_div:
+            if record_stats:
                 dsc_count_by_date[d_key] = dsc_count_by_date.get(d_key, 0) + 1
             candidates.append(("dsc", "direct", c_now, sl_dsc, rr_dsc))
 
@@ -361,13 +339,7 @@ def extract_raw_candidates(
             r_prev = float(rsi.iloc[i - 1])
             macd_now = float(macd.iloc[i])
             macd_prev = float(macd.iloc[i - 1])
-            macd_5d_ago = float(macd.iloc[i - 5])
-            c_5d_ago = float(close.iloc[i - 5])
             macd_sig_now = float(macd_sig.iloc[i])
-
-            # 弱気ダイバージェンス（5日前より株価が高いのにMACDが低い）判定
-            has_bearish_div = (c_now > c_5d_ago) and (macd_now < macd_5d_ago)
-            div_ok = (not has_bearish_div) if filter_entry_macd_div else True
 
             had_recent_gc = (m5 > m25) and any(
                 float(ma5.iloc[i - d]) <= float(ma25.iloc[i - d]) for d in range(1, 13)
@@ -383,18 +355,43 @@ def extract_raw_candidates(
                 and float(ma25_slope_5d.iloc[i]) >= -0.1
                 and m25 > m75
                 and rr_limit >= BT_CONFIG["MIN_RR_LIMIT"]
-                and div_ok
             ):
                 candidates.append(("ma25", "limit", limit_buy, sl_limit, rr_limit))
 
             h30 = float(high_30d.iloc[i])
             drop_from_30d = ((c_now - h30) / h30) * 100 if h30 > 0 else -99.0
+
+            if rsi_entry_type == "direct":
+                rsi_mode = "direct"
+                rsi_lb = c_now
+                rsi_sl = sl_direct
+                rsi_rr = rr_direct
+                rsi_min_rr = BT_CONFIG["MIN_RR_DIRECT"]
+            elif rsi_entry_type == "limit_0":
+                rsi_mode = "limit"
+                rsi_lb = c_now
+                rsi_sl = sl_direct
+                rsi_rr = rr_direct
+                rsi_min_rr = BT_CONFIG["MIN_RR_DIRECT"]
+            elif rsi_entry_type == "limit_05":
+                rsi_mode = "limit"
+                rsi_lb = c_now * 0.995
+                rsi_sl = max(min(max(sl_support, rsi_lb - atr * 1.2), rsi_lb * 0.982), rsi_lb * 0.945)
+                rsi_rr = (rsi_lb * 1.03 - rsi_lb) / (rsi_lb - rsi_sl)
+                rsi_min_rr = BT_CONFIG["MIN_RR_LIMIT"]
+            else:
+                rsi_mode = "limit"
+                rsi_lb = limit_buy
+                rsi_sl = sl_limit
+                rsi_rr = rr_limit
+                rsi_min_rr = BT_CONFIG["MIN_RR_LIMIT"]
+
             if (
                 m75 > m75_prev and m25 > m75 and r_prev <= 42.0 and r_now > r_prev
                 and drop_from_30d >= BT_CONFIG["MAX_DROP_30D_HIGH"]
-                and c_now > o_now and is_rebound and rr_direct >= BT_CONFIG["MIN_RR_DIRECT"]
+                and c_now > o_now and is_rebound and rsi_rr >= rsi_min_rr
             ):
-                candidates.append(("rsi", "direct", c_now, sl_direct, rr_direct))
+                candidates.append(("rsi", rsi_mode, rsi_lb, rsi_sl, rsi_rr))
 
             if (
                 float(bb_width.iloc[i]) <= float(bb_width_q30.iloc[i])
@@ -403,7 +400,6 @@ def extract_raw_candidates(
                 and m25 >= m25_prev * 0.998 and c_now > m20
                 and vol_ratio >= 1.2 and c_now > o_now
                 and rr_limit >= BT_CONFIG["MIN_RR_LIMIT"]
-                and div_ok
             ):
                 candidates.append(("bb", "limit", limit_buy, sl_limit, rr_limit))
 
@@ -526,6 +522,10 @@ def run_multi_strategy_simulation(
     avg_win = sum(t["ret_pct"] for t in wins) / len(wins) if wins else 0.0
     avg_loss = sum(t["ret_pct"] for t in losses) / len(losses) if losses else 0.0
 
+    gross_profit_sum = sum(t["gross_pnl"] for t in wins)
+    gross_loss_sum = abs(sum(t["gross_pnl"] for t in losses))
+    pf = (gross_profit_sum / gross_loss_sum) if gross_loss_sum > 0 else 99.9
+
     by_strategy: dict[str, dict[str, Any]] = {}
     for k in STRATEGY_PRIORITY.keys():
         st_trades = [t for t in executed_trades if t["strategy"] == k]
@@ -542,6 +542,7 @@ def run_multi_strategy_simulation(
         "win_rate": win_rate,
         "avg_win": avg_win,
         "avg_loss": avg_loss,
+        "pf": pf,
         "final_gross": final_gross,
         "final_net": final_net,
         "max_dd_pct": max_dd_pct,
@@ -549,7 +550,6 @@ def run_multi_strategy_simulation(
         "yearly_profit_gross": yearly_profit_gross,
         "by_strategy": by_strategy,
     }
-
 
 def print_summary(title: str, res: dict[str, Any]) -> None:
     print("=" * 72)
@@ -559,7 +559,7 @@ def print_summary(title: str, res: dict[str, Any]) -> None:
         print("・約定なし")
         return
     print(f"・実約定数：{res['executed_count']:,}回（予兆回避スキップ：{res['skipped_by_guard']:,}回）")
-    print(f"・全体勝率：{res['win_rate']:.1f}%（平均勝ち:{res['avg_win']:+.2f}% / 平均負け:{res['avg_loss']:+.2f}%）")
+    print(f"・全体勝率：{res['win_rate']:.1f}%（平均勝ち:{res['avg_win']:+.2f}% / 平均負け:{res['avg_loss']:+.2f}% / PF:{res['pf']:.2f}）")
     print(f"・最大ドローダウン：{res['max_dd_pct']:.1f}%")
     print(f"・最終資産（税引前）：{res['final_gross']/10000:,.1f}万円")
     print(f"・最終資産（税引後）：{res['final_net']/10000:,.1f}万円")
@@ -573,7 +573,6 @@ def print_summary(title: str, res: dict[str, Any]) -> None:
         pnl = res["yearly_profit_gross"].get(yr, 0.0)
         print(f"  - {yr}年：年末資産 {eq/10000:>7,.1f}万円 (年間損益 {pnl/10000:>+6,.1f}万円)")
 
-
 def main() -> None:
     start_time = time.time()
     tickers = get_prime_tickers()
@@ -583,8 +582,10 @@ def main() -> None:
 
     codes = list(tickers.keys())
     daily_map: dict[str, pd.DataFrame] = {}
-    raw_base_plus: list[dict[str, Any]] = []
-    raw_div_filter: list[dict[str, Any]] = []
+    raw_direct: list[dict[str, Any]] = []
+    raw_lim0: list[dict[str, Any]] = []
+    raw_lim05: list[dict[str, Any]] = []
+    raw_lim_atr: list[dict[str, Any]] = []
     pre_panic_by_date: dict[Any, int] = {}
     dsc_count_by_date: dict[Any, int] = {}
 
@@ -607,21 +608,23 @@ def main() -> None:
                 df = data[code].dropna() if is_multi else data.dropna()
                 if len(df) >= 100:
                     daily_map[code] = df
-                    raw_base_plus.extend(extract_raw_candidates(code, tickers[code], df, pre_panic_by_date, dsc_count_by_date, False))
-                    raw_div_filter.extend(extract_raw_candidates(code, tickers[code], df, pre_panic_by_date, dsc_count_by_date, True))
+                    raw_direct.extend(extract_raw_candidates(code, tickers[code], df, pre_panic_by_date, dsc_count_by_date, "direct", True))
+                    raw_lim0.extend(extract_raw_candidates(code, tickers[code], df, pre_panic_by_date, dsc_count_by_date, "limit_0", False))
+                    raw_lim05.extend(extract_raw_candidates(code, tickers[code], df, pre_panic_by_date, dsc_count_by_date, "limit_05", False))
+                    raw_lim_atr.extend(extract_raw_candidates(code, tickers[code], df, pre_panic_by_date, dsc_count_by_date, "limit_atr", False))
             except Exception:
                 continue
 
-    all_sig_tickers = sorted(list({c["ticker"] for c in (raw_base_plus + raw_div_filter)}))
+    all_sig_tickers = sorted(list({c["ticker"] for c in (raw_direct + raw_lim0 + raw_lim05 + raw_lim_atr)}))
     print(f"比較検証開始（対象: {len(all_sig_tickers)}銘柄）-> 1時間足取得中...")
     hourly_map = fetch_hourly_data(all_sig_tickers)
 
-    outcome_cache: dict[tuple[str, int, str, bool], dict[str, Any] | None] = {}
+    outcome_cache: dict[tuple[str, int, str, str, float], dict[str, Any] | None] = {}
 
-    def eval_candidates(cands: list[dict[str, Any]], use_macd_exit: bool) -> list[dict[str, Any]]:
+    def eval_candidates(cands: list[dict[str, Any]]) -> list[dict[str, Any]]:
         out_list = []
         for c in cands:
-            key = (c["ticker"], c["sig_idx"], c["strategy"], use_macd_exit)
+            key = (c["ticker"], c["sig_idx"], c["strategy"], c["mode"], round(c["limit_buy"], 2))
             if key not in outcome_cache:
                 outcome_cache[key] = simulate_trade_outcome_hourly(
                     daily_map[c["ticker"]],
@@ -632,29 +635,26 @@ def main() -> None:
                     c["c_now"],
                     c["limit_buy"],
                     c["sl"],
-                    use_macd_exit,
                 )
             res_o = outcome_cache[key]
             if res_o is not None:
                 out_list.append({**c, **res_o})
         return out_list
 
-    outcomes_base_plus = eval_candidates(raw_base_plus, False)
-    outcomes_div_entry = eval_candidates(raw_div_filter, False)
-    outcomes_div_exit = eval_candidates(raw_base_plus, True)
+    res_1 = run_multi_strategy_simulation(eval_candidates(raw_direct), pre_panic_by_date, dsc_count_by_date)
+    res_2 = run_multi_strategy_simulation(eval_candidates(raw_lim0), pre_panic_by_date, dsc_count_by_date)
+    res_3 = run_multi_strategy_simulation(eval_candidates(raw_lim05), pre_panic_by_date, dsc_count_by_date)
+    res_4 = run_multi_strategy_simulation(eval_candidates(raw_lim_atr), pre_panic_by_date, dsc_count_by_date)
 
-    res_1 = run_multi_strategy_simulation(outcomes_base_plus, pre_panic_by_date, dsc_count_by_date)
-    res_2 = run_multi_strategy_simulation(outcomes_div_entry, pre_panic_by_date, dsc_count_by_date)
-    res_3 = run_multi_strategy_simulation(outcomes_div_exit, pre_panic_by_date, dsc_count_by_date)
-
-    print_summary("① 最強ベース改（前回ベスト ＋ MA25強い陽線のみ追加）", res_1)
+    print_summary("① 現行（RSI押し目＝翌朝寄り成行・上限+1.5%）", res_1)
     print()
-    print_summary("② 弱気MACDダイバージェンス「エントリー回避」版", res_2)
+    print_summary("② RSI指値（前日終値ちょうど 0.0%）", res_2)
     print()
-    print_summary("③ 弱気MACDダイバージェンス「1時間足・早期利確」版", res_3)
+    print_summary("③ RSI指値（前日終値 -0.5%）", res_3)
+    print()
+    print_summary("④ RSI指値（ATR連動指値：MA25・BBと同じ）", res_4)
     print("=" * 72)
     print(f"完了時間: {time.time() - start_time:.1f}秒")
-
 
 if __name__ == "__main__":
     main()
