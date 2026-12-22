@@ -25,9 +25,9 @@ from bs4 import BeautifulSoup
 BT_CONFIG = {
     "INITIAL_CAPITAL": 3_000_000,
     "MAX_POSITIONS": 3,
-    "DAILY_PERIOD": "1y",
-    "INTRADAY_PERIOD": "60d",
-    "INTRADAY_INTERVAL": "5m",
+    "DAILY_PERIOD": "3y",
+    "INTRADAY_PERIOD": "730d",
+    "INTRADAY_INTERVAL": "1h",
     "MAX_BUDGET": 1_000_000,
     "MIN_TURNOVER_20D": 500_000_000,
     "MIN_VOL_SELLCLIMAX": 500_000,
@@ -131,9 +131,9 @@ def get_prime_tickers() -> dict[str, str]:
         print(f"[Error] 銘柄取得失敗: {e}")
         return {}
 
-def fetch_5m_data(codes: list[str]) -> dict[str, pd.DataFrame]:
+def fetch_1h_data(codes: list[str]) -> dict[str, pd.DataFrame]:
     intraday_map: dict[str, pd.DataFrame] = {}
-    chunk_size = 100
+    chunk_size = 200
     for i in range(0, len(codes), chunk_size):
         chunk = codes[i : i + chunk_size]
         try:
@@ -161,11 +161,11 @@ def fetch_5m_data(codes: list[str]) -> dict[str, pd.DataFrame]:
                     continue
         except Exception:
             continue
-        time.sleep(1.0)
+        time.sleep(0.5)
     return intraday_map
-def simulate_trade_outcome_5m(
+def simulate_trade_outcome_1h(
     df_daily: pd.DataFrame,
-    df_5m: pd.DataFrame | None,
+    df_1h: pd.DataFrame | None,
     sig_idx: int,
     strategy: str,
     mode: str,
@@ -173,7 +173,7 @@ def simulate_trade_outcome_5m(
     limit_buy: float,
     sl: float,
 ) -> dict[str, Any] | None:
-    if df_5m is None or df_5m.empty:
+    if df_1h is None or df_1h.empty:
         return None
 
     n = len(df_daily)
@@ -184,8 +184,8 @@ def simulate_trade_outcome_5m(
     end_idx = min(sig_idx + BT_CONFIG["MAX_HOLD_DAYS"], n - 1)
     end_date = df_daily.index[end_idx].date()
 
-    mask = (df_5m.index.date > sig_date) & (df_5m.index.date <= end_date)
-    sub_m = df_5m.loc[mask]
+    mask = (df_1h.index.date > sig_date) & (df_1h.index.date <= end_date)
+    sub_m = df_1h.loc[mask]
     if sub_m.empty:
         return None
 
@@ -449,7 +449,7 @@ def extract_raw_candidates(
             })
 
     return raw_signals
-def run_simulation_5m(
+def run_simulation_1h(
     all_signals: list[dict[str, Any]],
     pre_panic_by_date: dict[Any, int],
     dsc_count_by_date: dict[Any, int],
@@ -608,8 +608,8 @@ def run_simulation_5m(
 def save_and_send_chart(
     res_base: dict[str, Any],
     res_regime: dict[str, Any],
-    filename: str = "backtest_5m_equity.png",
-    title_prefix: str = "5M (60d)",
+    filename: str = "backtest_1h_equity.png",
+    title_prefix: str = "1H (730d)",
 ) -> None:
     if not res_base.get("history") or not res_regime.get("history"):
         return
@@ -618,15 +618,15 @@ def save_and_send_chart(
     df_r = pd.DataFrame(res_regime["history"]).set_index("date")
 
     fig, (ax1, ax2, ax3) = plt.subplots(
-        3, 1, figsize=(13, 10), sharex=True, gridspec_kw={"height_ratios": [3, 1.3, 2.2]}
+        3, 1, figsize=(14, 10), sharex=True, gridspec_kw={"height_ratios": [3, 1.3, 2.2]}
     )
 
     colors = {"dsc": "#d62728", "ma25": "#1f77b4", "rsi": "#2ca02c", "bb": "#ff7f0e"}
     labels = {"dsc": "1:DSC", "ma25": "2:MA25", "rsi": "3:RSI", "bb": "4:BB"}
 
     # 1. 上段：日次資産推移（万円）＋新規買いマーカー
-    ax1.plot(df_b.index, df_b["equity_man"], label="Base (No Limit)", color="#888888", linestyle="--", linewidth=1.5)
-    ax1.plot(df_r.index, df_r["equity_man"], label="Regime Filter ON", color="#111111", linewidth=2.0)
+    ax1.plot(df_b.index, df_b["equity_man"], label="Base (No Limit)", color="#888888", linestyle="--", linewidth=1.4)
+    ax1.plot(df_r.index, df_r["equity_man"], label="Regime Filter ON", color="#111111", linewidth=1.9)
     ax1.axhline(BT_CONFIG["INITIAL_CAPITAL"] / 10000.0, color="black", linestyle=":", linewidth=1.0, alpha=0.5)
 
     for st_key in ("dsc", "ma25", "rsi", "bb"):
@@ -634,7 +634,7 @@ def save_and_send_chart(
         if buy_dates:
             buy_vals = [df_r.loc[dt, "equity_man"] for dt in buy_dates]
             ax1.scatter(
-                buy_dates, buy_vals, color=colors[st_key], marker="^", s=75, zorder=5,
+                buy_dates, buy_vals, color=colors[st_key], marker="^", s=45, zorder=5,
                 label=f"Buy {labels[st_key]}"
             )
 
@@ -645,7 +645,7 @@ def save_and_send_chart(
 
     # 2. 中段：日次ドローダウン（%）
     ax2.fill_between(df_b.index, df_b["dd_pct"], 0, color="#888888", alpha=0.2, label="Base DD (%)")
-    ax2.plot(df_r.index, df_r["dd_pct"], color="#d62728", linewidth=1.3, label="Regime DD (%)")
+    ax2.plot(df_r.index, df_r["dd_pct"], color="#d62728", linewidth=1.2, label="Regime DD (%)")
     ax2.set_ylabel("DD (%)", fontsize=10)
     ax2.grid(True, linestyle="--", alpha=0.4)
     ax2.legend(loc="lower left", fontsize=8.5)
@@ -657,8 +657,8 @@ def save_and_send_chart(
         vals = df_r[f"pnl_{st_key}"].values
         pos_vals = np.where(vals > 0, vals, 0.0)
         neg_vals = np.where(vals < 0, vals, 0.0)
-        ax3.bar(df_r.index, pos_vals, bottom=pos_bottom, color=colors[st_key], width=0.7, alpha=0.85, label=f"PnL {labels[st_key]}")
-        ax3.bar(df_r.index, neg_vals, bottom=neg_bottom, color=colors[st_key], width=0.7, alpha=0.85)
+        ax3.bar(df_r.index, pos_vals, bottom=pos_bottom, color=colors[st_key], width=1.2, alpha=0.85, label=f"PnL {labels[st_key]}")
+        ax3.bar(df_r.index, neg_vals, bottom=neg_bottom, color=colors[st_key], width=1.2, alpha=0.85)
         pos_bottom += pos_vals
         neg_bottom += neg_vals
 
@@ -668,7 +668,7 @@ def save_and_send_chart(
     ax3.grid(True, linestyle="--", alpha=0.4)
     ax3.legend(loc="upper left", ncol=4, fontsize=8.5)
 
-    ax3.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m-%d"))
+    ax3.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m"))
     fig.autofmt_xdate()
     plt.tight_layout()
     plt.savefig(filename, dpi=150)
@@ -706,7 +706,7 @@ def print_summary(title: str, res: dict[str, Any]) -> None:
     print(f"・最大ドローダウン：{res['max_dd_pct']:.1f}%")
     print(f"・最終資産（税引前）：{res['final_gross']/10000:,.1f}万円（損益: {(res['final_gross']-3000000)/10000:+.1f}万円）")
     print(f"・最終資産（税引後）：{res['final_net']/10000:,.1f}万円")
-    print("\n【戦略別パフォーマンス内訳（5分足ベース）】")
+    print("\n【戦略別パフォーマンス内訳（1時間足ベース）】")
     for k, st in res["by_strategy"].items():
         print(f"  - {STRATEGY_LABELS[k]:<26}：約定 {st['count']:>4}回 / 勝率 {st['win_rate']:>5.1f}% / 損益 {st['pnl']/10000:>+7.1f}万円")
     print("=" * 72)
@@ -726,7 +726,7 @@ def main() -> None:
     dsc_count_by_date: dict[Any, int] = {}
     vol_ratios_by_date: dict[Any, list[float]] = {}
 
-    cutoff_date = (datetime.datetime.now() - datetime.timedelta(days=58)).date()
+    cutoff_date = (datetime.datetime.now() - datetime.timedelta(days=725)).date()
 
     chunk_size = BT_CONFIG["CHUNK_SIZE"]
     for i in range(0, len(codes), chunk_size):
@@ -755,12 +755,12 @@ def main() -> None:
 
     median_vr_map = {dt: float(np.median(vals)) for dt, vals in vol_ratios_by_date.items() if vals}
     sig_tickers = sorted(list({c["ticker"] for c in raw_cands}))
-    print(f"直近60日「5分足」比較検証（候補: {len(raw_cands)}件 / 対象: {len(sig_tickers)}銘柄）-> 5分足取得中...")
-    intraday_map = fetch_5m_data(sig_tickers)
+    print(f"直近730日「1時間足」比較検証（候補: {len(raw_cands)}件 / 対象: {len(sig_tickers)}銘柄）-> 1時間足取得中...")
+    intraday_map = fetch_1h_data(sig_tickers)
 
     outcomes = []
     for c in raw_cands:
-        res_o = simulate_trade_outcome_5m(
+        res_o = simulate_trade_outcome_1h(
             daily_map[c["ticker"]],
             intraday_map.get(c["ticker"]),
             c["sig_idx"],
@@ -773,12 +773,12 @@ def main() -> None:
         if res_o is not None:
             outcomes.append({**c, **res_o})
 
-    res_base = run_simulation_5m(outcomes, pre_panic_by_date, dsc_count_by_date, median_vr_map, use_regime_filter=False)
-    res_regime = run_simulation_5m(outcomes, pre_panic_by_date, dsc_count_by_date, median_vr_map, use_regime_filter=True)
+    res_base = run_simulation_1h(outcomes, pre_panic_by_date, dsc_count_by_date, median_vr_map, use_regime_filter=False)
+    res_regime = run_simulation_1h(outcomes, pre_panic_by_date, dsc_count_by_date, median_vr_map, use_regime_filter=True)
 
     print_summary("① 最強ベース改（制限なし・最大3枠）", res_base)
     print_summary("② 最強ベース改 ＋ 取引制限モード（薄商い・SQ・出来高細り時：枠縮小＋BB停止）", res_regime)
-    save_and_send_chart(res_base, res_regime, filename="backtest_5m_equity.png", title_prefix="5M (60d)")
+    save_and_send_chart(res_base, res_regime, filename="backtest_1h_equity.png", title_prefix="1H (730d)")
     print(f"完了時間: {time.time() - start_time:.1f}秒")
 
 if __name__ == "__main__":
