@@ -20,9 +20,9 @@ from bs4 import BeautifulSoup
 BT_CONFIG = {
     "INITIAL_CAPITAL": 3_000_000,
     "MAX_POSITIONS": 3,
-    "DAILY_PERIOD": "3y",
-    "INTRADAY_PERIOD": "730d",
-    "INTRADAY_INTERVAL": "1h",
+    "DAILY_PERIOD": "1y",
+    "INTRADAY_PERIOD": "60d",
+    "INTRADAY_INTERVAL": "5m",
     "MAX_BUDGET": 1_000_000,
     "MIN_TURNOVER_20D": 500_000_000,
     "MIN_VOL_SELLCLIMAX": 500_000,
@@ -125,9 +125,9 @@ def get_prime_tickers() -> dict[str, str]:
         print(f"[Error] 銘柄取得失敗: {e}")
         return {}
 
-def fetch_intraday_data(codes: list[str]) -> dict[str, pd.DataFrame]:
+def fetch_5m_data(codes: list[str]) -> dict[str, pd.DataFrame]:
     intraday_map: dict[str, pd.DataFrame] = {}
-    chunk_size = 200
+    chunk_size = 100
     for i in range(0, len(codes), chunk_size):
         chunk = codes[i : i + chunk_size]
         try:
@@ -155,11 +155,11 @@ def fetch_intraday_data(codes: list[str]) -> dict[str, pd.DataFrame]:
                     continue
         except Exception:
             continue
-        time.sleep(0.5)
+        time.sleep(1.0)
     return intraday_map
-def simulate_trade_outcome_1h(
+def simulate_trade_outcome_5m(
     df_daily: pd.DataFrame,
-    df_1h: pd.DataFrame | None,
+    df_5m: pd.DataFrame | None,
     sig_idx: int,
     strategy: str,
     mode: str,
@@ -167,7 +167,7 @@ def simulate_trade_outcome_1h(
     limit_buy: float,
     sl: float,
 ) -> dict[str, Any] | None:
-    if df_1h is None or df_1h.empty:
+    if df_5m is None or df_5m.empty:
         return None
 
     n = len(df_daily)
@@ -178,8 +178,8 @@ def simulate_trade_outcome_1h(
     end_idx = min(sig_idx + BT_CONFIG["MAX_HOLD_DAYS"], n - 1)
     end_date = df_daily.index[end_idx].date()
 
-    mask = (df_1h.index.date > sig_date) & (df_1h.index.date <= end_date)
-    sub_m = df_1h.loc[mask]
+    mask = (df_5m.index.date > sig_date) & (df_5m.index.date <= end_date)
+    sub_m = df_5m.loc[mask]
     if sub_m.empty:
         return None
 
@@ -443,7 +443,7 @@ def extract_raw_candidates(
             })
 
     return raw_signals
-def run_simulation_1h(
+def run_simulation_5m(
     all_signals: list[dict[str, Any]],
     pre_panic_by_date: dict[Any, int],
     dsc_count_by_date: dict[Any, int],
@@ -509,7 +509,6 @@ def run_simulation_1h(
                 remaining.append(pos)
         active_positions = remaining
 
-        cur_d = current_date.date()
         if use_regime_filter and current_date in sigs_by_entry:
             sig_d = sigs_by_entry[current_date][0]["signal_date"].date()
             max_pos = get_backtest_regime(sig_d, median_vr_map.get(sig_d))["max_slots"]
@@ -595,7 +594,7 @@ def print_summary(title: str, res: dict[str, Any]) -> None:
     print(f"・最大ドローダウン：{res['max_dd_pct']:.1f}%")
     print(f"・最終資産（税引前）：{res['final_gross']/10000:,.1f}万円（損益: {(res['final_gross']-3000000)/10000:+.1f}万円）")
     print(f"・最終資産（税引後）：{res['final_net']/10000:,.1f}万円")
-    print("\n【戦略別パフォーマンス内訳（1時間足ベース）】")
+    print("\n【戦略別パフォーマンス内訳（5分足ベース）】")
     for k, st in res["by_strategy"].items():
         print(f"  - {STRATEGY_LABELS[k]:<26}：約定 {st['count']:>4}回 / 勝率 {st['win_rate']:>5.1f}% / 損益 {st['pnl']/10000:>+7.1f}万円")
     print("=" * 72)
@@ -615,7 +614,7 @@ def main() -> None:
     dsc_count_by_date: dict[Any, int] = {}
     vol_ratios_by_date: dict[Any, list[float]] = {}
 
-    cutoff_date = (datetime.datetime.now() - datetime.timedelta(days=725)).date()
+    cutoff_date = (datetime.datetime.now() - datetime.timedelta(days=58)).date()
 
     chunk_size = BT_CONFIG["CHUNK_SIZE"]
     for i in range(0, len(codes), chunk_size):
@@ -644,12 +643,12 @@ def main() -> None:
 
     median_vr_map = {dt: float(np.median(vals)) for dt, vals in vol_ratios_by_date.items() if vals}
     sig_tickers = sorted(list({c["ticker"] for c in raw_cands}))
-    print(f"直近730日「1時間足」比較検証（候補: {len(raw_cands)}件 / 対象: {len(sig_tickers)}銘柄）-> 1時間足取得中...")
-    intraday_map = fetch_intraday_data(sig_tickers)
+    print(f"直近60日「5分足」比較検証（候補: {len(raw_cands)}件 / 対象: {len(sig_tickers)}銘柄）-> 5分足取得中...")
+    intraday_map = fetch_5m_data(sig_tickers)
 
     outcomes = []
     for c in raw_cands:
-        res_o = simulate_trade_outcome_1h(
+        res_o = simulate_trade_outcome_5m(
             daily_map[c["ticker"]],
             intraday_map.get(c["ticker"]),
             c["sig_idx"],
@@ -662,8 +661,8 @@ def main() -> None:
         if res_o is not None:
             outcomes.append({**c, **res_o})
 
-    res_base = run_simulation_1h(outcomes, pre_panic_by_date, dsc_count_by_date, median_vr_map, use_regime_filter=False)
-    res_regime = run_simulation_1h(outcomes, pre_panic_by_date, dsc_count_by_date, median_vr_map, use_regime_filter=True)
+    res_base = run_simulation_5m(outcomes, pre_panic_by_date, dsc_count_by_date, median_vr_map, use_regime_filter=False)
+    res_regime = run_simulation_5m(outcomes, pre_panic_by_date, dsc_count_by_date, median_vr_map, use_regime_filter=True)
 
     print_summary("① 最強ベース改（制限なし・最大3枠）", res_base)
     print_summary("② 最強ベース改 ＋ 取引制限モード（薄商い・SQ・出来高細り時：枠縮小＋BB停止）", res_regime)
