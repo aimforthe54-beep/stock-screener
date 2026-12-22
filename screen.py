@@ -45,6 +45,7 @@ CONFIG = {
     "DISCORD_MAX_LEN": 1900,
     "LOG_CSV_PATH": "screening_log.csv",
     "ALLOW_DUPLICATE_SIGNALS": False,
+    "THIN_MARKET_BB_MIN_TURNOVER": None,  # 制限時はBB通知を完全停止（1_500_000_000にすると15億以上のみ通知）
 }
 
 WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
@@ -66,6 +67,79 @@ def is_market_holiday(target_date: datetime.date) -> bool:
     return jpholiday.is_holiday(target_date)
 
 
+def fetch_today_market_events(target_date: datetime.date) -> list[str]:
+    keywords = ("FOMC", "日銀", "金融政策決定会合", "米雇用統計", "消費者物価指数", "CPI")
+    detected: list[str] = []
+    check_dates = [target_date, target_date + datetime.timedelta(days=1)]
+
+    for dt in check_dates:
+        try:
+            url = f"https://yahoo.co.jp{dt.strftime('%Y%m%d')}"
+            res = requests.get(url, headers=HEADERS, timeout=12)
+            if res.status_code == 200:
+                text = BeautifulSoup(res.text, "html.parser").get_text(" ", strip=True)
+                for kw in keywords:
+                    if kw in text:
+                        detected.append(kw)
+        except Exception:
+            pass
+
+    return list(dict.fromkeys(detected))
+
+
+def is_major_sq_week(target_date: datetime.date) -> bool:
+    if target_date.month not in (3, 6, 9, 12):
+        return False
+    first_day = target_date.replace(day=1)
+    days_to_fri = (4 - first_day.weekday()) % 7
+    second_fri = 1 + days_to_fri + 7
+    return (second_fri - 2) <= target_date.day <= second_fri
+
+
+def get_auto_market_regime(
+    target_date: datetime.date,
+    median_vol_ratio: float | None = None,
+) -> dict[str, Any]:
+    m, d = target_date.month, target_date.day
+    reasons: list[str] = []
+    max_slots = 3
+    restrict_bb = False
+
+    if (m == 12 and 23 <= d <= 25) or (m == 1 and 4 <= d <= 5):
+        reasons.append("年末年始の薄商い・リバランス期")
+        max_slots = min(max_slots, 2)
+        restrict_bb = True
+    elif m == 12 and 26 <= d <= 30:
+        reasons.append("年末最終週〜大納会（超薄商い・年越し警戒）")
+        max_slots = min(max_slots, 1)
+        restrict_bb = True
+    elif (m == 4 and d >= 28) or (m == 5 and d <= 6) or (m == 8 and 11 <= d <= 16):
+        reasons.append("大型連休・お盆の薄商い期間")
+        max_slots = min(max_slots, 2)
+        restrict_bb = True
+
+    if is_major_sq_week(target_date):
+        reasons.append("メジャーSQ週（乱高下警戒）")
+        max_slots = min(max_slots, 2)
+        restrict_bb = True
+
+    events = fetch_today_market_events(target_date)
+    if events:
+        reasons.append(f"重要イベント検知({','.join(events)})")
+        max_slots = min(max_slots, 2)
+        restrict_bb = True
+
+    if median_vol_ratio is not None and median_vol_ratio <= 0.75:
+        reasons.append(f"市場全体の出来高減少(中央値{median_vol_ratio:.2f}倍)")
+        max_slots = min(max_slots, 2)
+        restrict_bb = True
+
+    return {
+        "is_restricted": len(reasons) > 0,
+        "reason": " / ".join(reasons) if reasons else "通常相場",
+        "max_slots": max_slots,
+        "restrict_bb": restrict_bb,
+    }
 def get_nikkei_status() -> tuple[str, float]:
     try:
         nk = yf.download("^N225", period="3mo", progress=False)
@@ -181,6 +255,8 @@ def get_margin_data() -> tuple[dict[str, float], dict[str, float]]:
     except Exception as e:
         print(f"[Error] 信用残取得失敗: {e}")
         return {}, {}
+
+
 def is_perfect_order(df: pd.DataFrame, reverse: bool = False) -> bool:
     if len(df) < 76:
         return False
@@ -203,8 +279,6 @@ def is_perfect_order(df: pd.DataFrame, reverse: bool = False) -> bool:
         and (ma25.iloc[-1] < ma25.iloc[-2])
         and (ma75.iloc[-1] < ma75.iloc[-2])
     )
-
-
 def calc_indicators(
     df: pd.DataFrame,
     curr_buy: float | None,
@@ -343,8 +417,6 @@ def calc_indicators(
         "rsi_now": float(rsi.iloc[-1]) if pd.notna(rsi.iloc[-1]) else 50.0,
         "rsi_prev": float(rsi.iloc[-2]) if pd.notna(rsi.iloc[-2]) else 50.0,
     }
-
-
 def format_trade_guide(ind: dict[str, Any], mode: str = "direct") -> tuple[str, float, float]:
     cl = ind["close"]
 
@@ -371,13 +443,15 @@ def format_trade_guide(ind: dict[str, Any], mode: str = "direct") -> tuple[str, 
         sl_pct = ((sl - cl) / cl) * 100
         rr = (tp - cl) / denom
         return f" → 成行(上限{ind['max_gap_open']:,.0f}) / +3%利確:{tp:,.0f} / 損切:{sl:,.0f}({sl_pct:.1f}%,RR:{rr:.1f})", rr, sl
+
+
 def check_deep_sell_climax(
     df: pd.DataFrame,
     ind: dict[str, Any],
     label: str,
     tag: str,
     results: dict[str, list[dict[str, Any]]],
-    market_stats: dict[str, int],
+    market_stats: dict[str, Any],
 ) -> bool:
     if not (
         ind["vol_20d"] >= CONFIG["MIN_VOL_SELLCLIMAX"]
@@ -495,13 +569,15 @@ def analyze_stock(
     curr_m: dict[str, float],
     prev_m: dict[str, float],
     results: dict[str, list[dict[str, Any]]],
-    market_stats: dict[str, int],
+    market_stats: dict[str, Any],
 ) -> None:
     ind = calc_indicators(df, curr_m.get(code), prev_m.get(code))
     if ind is None:
         return
 
     market_stats["valid_count"] += 1
+    market_stats.setdefault("vol_ratios", []).append(ind["vol_today_ratio"])
+
     if is_perfect_order(df, reverse=True):
         market_stats["rpo_count"] += 1
         if ind["kairi_25"] <= -7.0 and ind["vol_20d"] >= CONFIG["MIN_VOL_SELLCLIMAX"]:
@@ -680,8 +756,6 @@ def send_discord(sections: list[str]) -> None:
 
     if buffer:
         post_discord_with_retry(buffer)
-
-
 def extract_ticker_df(data: pd.DataFrame, code: str) -> pd.DataFrame | None:
     try:
         if isinstance(data.columns, pd.MultiIndex):
@@ -720,7 +794,13 @@ def main() -> None:
     results: dict[str, list[dict[str, Any]]] = {
         k: [] for k in ("dsc", "ma25", "rsi", "bb")
     }
-    market_stats = {"valid_count": 0, "rpo_count": 0, "pre_panic_count": 0, "raw_dsc_count": 0}
+    market_stats: dict[str, Any] = {
+        "valid_count": 0,
+        "rpo_count": 0,
+        "pre_panic_count": 0,
+        "raw_dsc_count": 0,
+        "vol_ratios": [],
+    }
 
     chunk_size = CONFIG["CHUNK_SIZE"]
     for i in range(0, len(codes), chunk_size):
@@ -742,40 +822,70 @@ def main() -> None:
 
         for code in chunk:
             df = extract_ticker_df(data, code)
-            if df is None or df.empty:
-                continue
-            try:
+            if df is not None and not df.empty:
                 analyze_stock(code, tickers[code], df, curr_m, prev_m, results, market_stats)
-            except Exception:
-                continue
 
-    raw_dsc = market_stats["raw_dsc_count"]
-    if raw_dsc < CONFIG["PANIC_ALERT_COUNT"]:
-        results["dsc"] = []
+    vol_ratios = market_stats.get("vol_ratios", [])
+    median_vol_ratio = float(pd.Series(vol_ratios).median()) if vol_ratios else None
+    regime_rule = get_auto_market_regime(today, median_vol_ratio)
+
+    bb_suppressed_count = 0
+    if regime_rule["restrict_bb"] and results.get("bb"):
+        orig_bb = results["bb"]
+        min_to = CONFIG.get("THIN_MARKET_BB_MIN_TURNOVER")
+        if min_to is None:
+            results["bb"] = []
+        else:
+            results["bb"] = [
+                item for item in orig_bb
+                if item["ind"]["turnover_oku"] * 100_000_000 >= min_to
+            ]
+        bb_suppressed_count = len(orig_bb) - len(results["bb"])
 
     enrich_and_save_csv(results)
+
+    if regime_rule["is_restricted"]:
+        bb_note = (
+            f"BBスクイーズ通知停止（{bb_suppressed_count}件除外）"
+            if CONFIG.get("THIN_MARKET_BB_MIN_TURNOVER") is None
+            else f"BBは売買代金{CONFIG['THIN_MARKET_BB_MIN_TURNOVER']/100_000_000:.0f}億以上のみ（{bb_suppressed_count}件除外）"
+        )
+        regime_banner = (
+            f"🚨 **【取引制限モード稼働中】**\n"
+            f"・理由：{regime_rule['reason']}\n"
+            f"・推奨最大保有枠：**{regime_rule['max_slots']}枠まで**（通常3枠）\n"
+            f"・フィルタ制限：{bb_note}"
+        )
+    else:
+        vol_med_str = f" / 出来高中央値:{median_vol_ratio:.2f}倍" if median_vol_ratio is not None else ""
+        regime_banner = f"✅ **【通常運転モード】** 推奨最大保有枠：**3枠**{vol_med_str}"
+
+    panic_alert = ""
+    if len(results["dsc"]) >= CONFIG["PANIC_ALERT_COUNT"]:
+        panic_alert = "\n🔥 **【全面セリクラ警報】** 市場全体が投げ売り状態です。反発期待値特大！"
+    elif market_stats["pre_panic_count"] >= CONFIG["PRE_PANIC_CRASH_COUNT"]:
+        panic_alert = f"\n⚠️ **【暴落予兆警戒】** 逆パーフェクトオーダーかつ乖離-7%以下が{market_stats['pre_panic_count']}銘柄発生中"
+
     elapsed = time.time() - start_time
+    header = (
+        f"📊 **日本株スイングスクリーニング（{today.isoformat()}）**\n"
+        f"{nk_status}\n"
+        f"{regime_banner}{panic_alert}\n"
+        f"対象:{market_stats['valid_count']}銘柄 / 処理:{elapsed:.1f}秒"
+    )
 
-    valid = max(market_stats["valid_count"], 1)
-    rpo_ratio = (market_stats["rpo_count"] / valid) * 100
-    pre_panic = market_stats["pre_panic_count"]
-
-    header_lines = [
-        f"📊 **日本株プライム朝イチスクリーニング ({today.strftime('%Y/%m/%d')})**",
-        f"・{nk_status}",
-        f"・対象:{market_stats['valid_count']}銘柄 / 逆PO比率:{rpo_ratio:.1f}% / セリクラ予兆:{pre_panic}件 / セリクラ点灯:{raw_dsc}件（処理:{elapsed:.1f}秒）",
-    ]
-    if raw_dsc >= CONFIG["PANIC_ALERT_COUNT"]:
-        header_lines.append(f"🚨 **【総悲観アラート点灯】** セリクラ条件が{raw_dsc}件発生！大底反発の好機です。")
-    if pre_panic >= CONFIG["PRE_PANIC_CRASH_COUNT"]:
-        header_lines.append(f"🛡️ **【暴落予兆ガード作動】** 急落予備軍が{pre_panic}件のため、順張り・押し目戦略の新規買いは見送り推奨です。")
+    bb_title = (
+        "■ ④ BBスクイーズ(指値) [制限中・停止]"
+        if (regime_rule["restrict_bb"] and CONFIG.get("THIN_MARKET_BB_MIN_TURNOVER") is None)
+        else "■ ④ BBスクイーズ(指値)"
+    )
 
     sections = [
-        "\n".join(header_lines),
-        format_section("🔥 **1位: ディープセリクラ（成行・総悲観時のみ）**", results["dsc"]),
-        format_section("📈 **2位: 新MA25押し目（指値・強い陽線厳選）**", results["ma25"]),
-        format_section("⚡ **3位: RSI押し目（成行・主力稼ぎ頭）**", results["rsi"]),
-        format_section("💥 **4位: BBスクイーズ（指値・出来高1.2倍陽線）**", results["bb"]),
+        header,
+        format_section("■ ① ディープセリクラ(成行)", results["dsc"]),
+        format_section("■ ② 新MA25押し目(指値)", results["ma25"]),
+        format_section("■ ③ RSI押し目(成行)", results["rsi"]),
+        format_section(bb_title, results["bb"]),
     ]
 
     send_discord(sections)
