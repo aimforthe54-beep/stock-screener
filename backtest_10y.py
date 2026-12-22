@@ -30,7 +30,7 @@ CONFIG = {
 }
 
 HEADERS = {"User-Agent": "Mozilla/5.0"}
-JPX_BASE = "https://jpx.co.jp"
+JPX_BASE = "https://" + "www." + "jpx.co.jp"
 
 
 def is_major_sq_week(target_date: datetime.date) -> bool:
