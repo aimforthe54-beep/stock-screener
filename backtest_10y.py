@@ -102,6 +102,27 @@ def get_backtest_regime(
         "restrict_bb": restrict_bb,
     }
 
+def fetch_topix_bull_map() -> dict[datetime.date, bool]:
+    """TOPIX連動ETF(1306.T)の終値が25日移動平均線より上(True)か下(False)かの日次マップを取得"""
+    try:
+        tpx = yf.download("1306.T", period=BT_CONFIG["DAILY_PERIOD"], progress=False)
+        if tpx is None or tpx.empty:
+            return {}
+        close_col = tpx["Close"]
+        if isinstance(close_col, pd.DataFrame):
+            close_col = close_col.iloc[:, 0]
+        close = close_col.dropna()
+        ma25 = close.rolling(25).mean()
+        bull_map: dict[datetime.date, bool] = {}
+        for idx, val in close.items():
+            m25_val = ma25.loc[idx]
+            if pd.notna(m25_val):
+                bull_map[idx.date()] = bool(float(val) > float(m25_val))
+        return bull_map
+    except Exception as e:
+        print(f"[Warn] TOPIX(1306.T)取得失敗: {e}")
+        return {}
+
 def get_prime_tickers() -> dict[str, str]:
     try:
         url = f"{JPX_BASE}/markets/statistics-equities/misc/01.html"
@@ -454,7 +475,8 @@ def run_simulation_1h(
     pre_panic_by_date: dict[Any, int],
     dsc_count_by_date: dict[Any, int],
     median_vr_map: dict[datetime.date, float],
-    use_regime_filter: bool = False,
+    topix_bull_map: dict[datetime.date, bool],
+    use_topix_rsi_filter: bool = False,
 ) -> dict[str, Any]:
     if not all_signals:
         return {}
@@ -462,6 +484,7 @@ def run_simulation_1h(
     filtered_sigs = []
     skipped_by_guard = 0
     skipped_by_regime_bb = 0
+    skipped_by_topix_rsi = 0
 
     for s in all_signals:
         if s["strategy"] == "dsc":
@@ -472,11 +495,19 @@ def run_simulation_1h(
                 skipped_by_guard += 1
                 continue
 
-        if use_regime_filter and s["strategy"] == "bb":
-            sig_d = s["signal_date"].date()
+        sig_d = s["signal_date"].date()
+
+        # 取引制限モード（薄商い・SQ・出来高細り時のBB停止）
+        if s["strategy"] == "bb":
             regime = get_backtest_regime(sig_d, median_vr_map.get(sig_d))
             if regime["restrict_bb"]:
                 skipped_by_regime_bb += 1
+                continue
+
+        # 改善案A：TOPIX(1306.T)が25MAより下の日はRSI押し目（成行）を見送り
+        if use_topix_rsi_filter and s["strategy"] == "rsi":
+            if not topix_bull_map.get(sig_d, True):
+                skipped_by_topix_rsi += 1
                 continue
 
         filtered_sigs.append(s)
@@ -520,7 +551,7 @@ def run_simulation_1h(
                 remaining.append(pos)
         active_positions = remaining
 
-        if use_regime_filter and current_date in sigs_by_entry:
+        if current_date in sigs_by_entry:
             sig_d = sigs_by_entry[current_date][0]["signal_date"].date()
             max_pos = get_backtest_regime(sig_d, median_vr_map.get(sig_d))["max_slots"]
         else:
@@ -595,6 +626,7 @@ def run_simulation_1h(
         "executed_count": len(executed_trades),
         "skipped_by_guard": skipped_by_guard,
         "skipped_by_regime_bb": skipped_by_regime_bb,
+        "skipped_by_topix_rsi": skipped_by_topix_rsi,
         "win_rate": win_rate,
         "avg_win": avg_win,
         "avg_loss": avg_loss,
@@ -607,15 +639,15 @@ def run_simulation_1h(
     }
 def save_and_send_chart(
     res_base: dict[str, Any],
-    res_regime: dict[str, Any],
-    filename: str = "backtest_1h_equity.png",
-    title_prefix: str = "1H (730d)",
+    res_tpx: dict[str, Any],
+    filename: str = "backtest_1h_topix_filter.png",
+    title_prefix: str = "1H (730d) TOPIX25MA RSI Filter",
 ) -> None:
-    if not res_base.get("history") or not res_regime.get("history"):
+    if not res_base.get("history") or not res_tpx.get("history"):
         return
 
     df_b = pd.DataFrame(res_base["history"]).set_index("date")
-    df_r = pd.DataFrame(res_regime["history"]).set_index("date")
+    df_r = pd.DataFrame(res_tpx["history"]).set_index("date")
 
     fig, (ax1, ax2, ax3) = plt.subplots(
         3, 1, figsize=(14, 10), sharex=True, gridspec_kw={"height_ratios": [3, 1.3, 2.2]}
@@ -625,8 +657,8 @@ def save_and_send_chart(
     labels = {"dsc": "1:DSC", "ma25": "2:MA25", "rsi": "3:RSI", "bb": "4:BB"}
 
     # 1. 上段：日次資産推移（万円）＋新規買いマーカー
-    ax1.plot(df_b.index, df_b["equity_man"], label="Base (No Limit)", color="#888888", linestyle="--", linewidth=1.4)
-    ax1.plot(df_r.index, df_r["equity_man"], label="Regime Filter ON", color="#111111", linewidth=1.9)
+    ax1.plot(df_b.index, df_b["equity_man"], label="Base (Regime ON)", color="#888888", linestyle="--", linewidth=1.4)
+    ax1.plot(df_r.index, df_r["equity_man"], label="Plan A (TOPIX<25MA RSI OFF)", color="#111111", linewidth=1.9)
     ax1.axhline(BT_CONFIG["INITIAL_CAPITAL"] / 10000.0, color="black", linestyle=":", linewidth=1.0, alpha=0.5)
 
     for st_key in ("dsc", "ma25", "rsi", "bb"):
@@ -645,7 +677,7 @@ def save_and_send_chart(
 
     # 2. 中段：日次ドローダウン（%）
     ax2.fill_between(df_b.index, df_b["dd_pct"], 0, color="#888888", alpha=0.2, label="Base DD (%)")
-    ax2.plot(df_r.index, df_r["dd_pct"], color="#d62728", linewidth=1.2, label="Regime DD (%)")
+    ax2.plot(df_r.index, df_r["dd_pct"], color="#d62728", linewidth=1.2, label="Plan A DD (%)")
     ax2.set_ylabel("DD (%)", fontsize=10)
     ax2.grid(True, linestyle="--", alpha=0.4)
     ax2.legend(loc="lower left", fontsize=8.5)
@@ -678,9 +710,9 @@ def save_and_send_chart(
     if WEBHOOK_URL:
         try:
             summary_msg = (
-                f"📈 **{title_prefix} バックテスト検証グラフ**\n"
-                f"・制限なし：PF {res_base['pf']:.2f} / 勝率 {res_base['win_rate']:.1f}% / 最終 {res_base['final_gross']/10000:,.1f}万円\n"
-                f"・制限あり：**PF {res_regime['pf']:.2f} / 勝率 {res_regime['win_rate']:.1f}% / 最終 {res_regime['final_gross']/10000:,.1f}万円**"
+                f"📈 **{title_prefix} 検証グラフ**\n"
+                f"・現行（取引制限あり）：PF {res_base['pf']:.2f} / 勝率 {res_base['win_rate']:.1f}% / MDD {res_base['max_dd_pct']:.1f}% / 最終 {res_base['final_gross']/10000:,.1f}万円\n"
+                f"・改善案A（TOPIX25MA割れRSI停止）：**PF {res_tpx['pf']:.2f} / 勝率 {res_tpx['win_rate']:.1f}% / MDD {res_tpx['max_dd_pct']:.1f}% / 最終 {res_tpx['final_gross']/10000:,.1f}万円**"
             )
             with open(filename, "rb") as f:
                 res = requests.post(
@@ -701,7 +733,7 @@ def print_summary(title: str, res: dict[str, Any]) -> None:
     if not res:
         print("・約定なし")
         return
-    print(f"・実約定数：{res['executed_count']:,}回（予兆回避：{res['skipped_by_guard']:,}回 / 制限BB除外：{res['skipped_by_regime_bb']:,}件）")
+    print(f"・実約定数：{res['executed_count']:,}回（予兆回避:{res['skipped_by_guard']} / 制限BB:{res['skipped_by_regime_bb']} / TOPIX_RSI除外:{res['skipped_by_topix_rsi']}）")
     print(f"・全体勝率：{res['win_rate']:.1f}%（平均勝ち:{res['avg_win']:+.2f}% / 平均負け:{res['avg_loss']:+.2f}% / PF:{res['pf']:.2f}）")
     print(f"・最大ドローダウン：{res['max_dd_pct']:.1f}%")
     print(f"・最終資産（税引前）：{res['final_gross']/10000:,.1f}万円（損益: {(res['final_gross']-3000000)/10000:+.1f}万円）")
@@ -714,6 +746,7 @@ def print_summary(title: str, res: dict[str, Any]) -> None:
 
 def main() -> None:
     start_time = time.time()
+    topix_bull_map = fetch_topix_bull_map()
     tickers = get_prime_tickers()
     if not tickers:
         print("銘柄リストが空のため終了します")
@@ -755,7 +788,7 @@ def main() -> None:
 
     median_vr_map = {dt: float(np.median(vals)) for dt, vals in vol_ratios_by_date.items() if vals}
     sig_tickers = sorted(list({c["ticker"] for c in raw_cands}))
-    print(f"直近730日「1時間足」比較検証（候補: {len(raw_cands)}件 / 対象: {len(sig_tickers)}銘柄）-> 1時間足取得中...")
+    print(f"直近730日「1時間足」改善案A（TOPIX連動）検証（候補: {len(raw_cands)}件 / 対象: {len(sig_tickers)}銘柄）-> 1時間足取得中...")
     intraday_map = fetch_1h_data(sig_tickers)
 
     outcomes = []
@@ -773,12 +806,12 @@ def main() -> None:
         if res_o is not None:
             outcomes.append({**c, **res_o})
 
-    res_base = run_simulation_1h(outcomes, pre_panic_by_date, dsc_count_by_date, median_vr_map, use_regime_filter=False)
-    res_regime = run_simulation_1h(outcomes, pre_panic_by_date, dsc_count_by_date, median_vr_map, use_regime_filter=True)
+    res_base = run_simulation_1h(outcomes, pre_panic_by_date, dsc_count_by_date, median_vr_map, topix_bull_map, use_topix_rsi_filter=False)
+    res_tpx = run_simulation_1h(outcomes, pre_panic_by_date, dsc_count_by_date, median_vr_map, topix_bull_map, use_topix_rsi_filter=True)
 
-    print_summary("① 最強ベース改（制限なし・最大3枠）", res_base)
-    print_summary("② 最強ベース改 ＋ 取引制限モード（薄商い・SQ・出来高細り時：枠縮小＋BB停止）", res_regime)
-    save_and_send_chart(res_base, res_regime, filename="backtest_1h_equity.png", title_prefix="1H (730d)")
+    print_summary("① 現行ベース（取引制限モードあり）", res_base)
+    print_summary("② 改善案A（取引制限 ＋ TOPIX25MA割れ時はRSI押し目停止）", res_tpx)
+    save_and_send_chart(res_base, res_tpx, filename="backtest_1h_topix_filter.png", title_prefix="1H (730d) TOPIX25MA RSI Filter")
     print(f"完了時間: {time.time() - start_time:.1f}秒")
 
 if __name__ == "__main__":
