@@ -221,8 +221,7 @@ def extract_raw_candidates(
     df: pd.DataFrame,
     pre_panic_by_date: dict[Any, int],
     dsc_count_by_date: dict[Any, int],
-    strict_bb: bool = False,
-    rsi_tp_mult: float = 1.03,
+    bb_bullish_only: bool = False,
 ) -> list[dict[str, Any]]:
     if len(df) < 100:
         return []
@@ -298,14 +297,14 @@ def extract_raw_candidates(
         is_rebound = (c_now > o_now) or ((c_now - l_now) > (h_now - c_now))
         d_key = dates[i]
 
-        if not strict_bb and rsi_tp_mult == 1.03:
+        if not bb_bullish_only:
             if is_rpo and kairi_25 <= -7.0 and v_20 >= BT_CONFIG["MIN_VOL_SELLCLIMAX"]:
                 pre_panic_by_date[d_key] = pre_panic_by_date.get(d_key, 0) + 1
 
         atr = float(atr14.iloc[i])
         limit_buy = min(max(c_now - atr * 0.35, c_now * 0.985), c_now * 0.994)
         tp_limit = limit_buy * 1.03
-        tp_rsi = c_now * rsi_tp_mult
+        tp_direct = c_now * 1.03
         tp_dsc = c_now * 1.07
 
         sl_support = float(recent_low_3d.iloc[i]) * 0.997
@@ -314,7 +313,7 @@ def extract_raw_candidates(
         sl_dsc = min(max(sl_support, c_now * 0.92), c_now * 0.95)
 
         rr_limit = (tp_limit - limit_buy) / (limit_buy - sl_limit)
-        rr_rsi = (tp_rsi - c_now) / (c_now - sl_direct)
+        rr_direct = (tp_direct - c_now) / (c_now - sl_direct)
         rr_dsc = (tp_dsc - c_now) / (c_now - sl_dsc)
 
         candidates: list[tuple[str, str, float, float, float]] = []
@@ -328,7 +327,7 @@ def extract_raw_candidates(
             and ma25_slope <= -0.5
             and kairi_25 <= -15.0
         ):
-            if not strict_bb and rsi_tp_mult == 1.03:
+            if not bb_bullish_only:
                 dsc_count_by_date[d_key] = dsc_count_by_date.get(d_key, 0) + 1
             candidates.append(("dsc", "direct", c_now, sl_dsc, rr_dsc))
 
@@ -363,11 +362,11 @@ def extract_raw_candidates(
             if (
                 m75 > m75_prev and m25 > m75 and r_prev <= 42.0 and r_now > r_prev
                 and drop_from_30d >= BT_CONFIG["MAX_DROP_30D_HIGH"]
-                and c_now > o_now and is_rebound and rr_rsi >= BT_CONFIG["MIN_RR_DIRECT"]
+                and c_now > o_now and is_rebound and rr_direct >= BT_CONFIG["MIN_RR_DIRECT"]
             ):
-                candidates.append(("rsi", "direct", c_now, sl_direct, rr_rsi))
+                candidates.append(("rsi", "direct", c_now, sl_direct, rr_direct))
 
-            bb_extra_ok = (vol_ratio >= 1.2 and c_now > o_now) if strict_bb else True
+            bb_extra_ok = (c_now > o_now) if bb_bullish_only else True
             if (
                 float(bb_width.iloc[i]) <= float(bb_width_q30.iloc[i])
                 and macd_now > macd_sig_now and macd_now > macd_prev
@@ -380,7 +379,7 @@ def extract_raw_candidates(
         if candidates:
             candidates.sort(key=lambda x: STRATEGY_PRIORITY[x[0]])
             st_key, mode, lb, sl_p, rr_val = candidates[0]
-            tp_m = rsi_tp_mult if st_key == "rsi" else (1.07 if st_key == "dsc" else 1.03)
+            tp_m = 1.07 if st_key == "dsc" else 1.03
             raw_signals.append({
                 "ticker": code,
                 "code": short_code,
@@ -402,8 +401,8 @@ def run_multi_strategy_simulation(
     all_signals: list[dict[str, Any]],
     pre_panic_by_date: dict[Any, int],
     dsc_count_by_date: dict[Any, int],
-    use_cash_guard: bool = True,
     sort_by_vol: bool = False,
+    dynamic_slots: bool = False,
 ) -> dict[str, Any]:
     if not all_signals:
         return {}
@@ -414,7 +413,7 @@ def run_multi_strategy_simulation(
         if s["strategy"] == "dsc":
             if dsc_count_by_date.get(s["signal_date"], 0) < BT_CONFIG["PANIC_ALERT_COUNT"]:
                 continue
-        if use_cash_guard and s["strategy"] != "dsc":
+        if s["strategy"] != "dsc":
             if pre_panic_by_date.get(s["signal_date"], 0) >= BT_CONFIG["PRE_PANIC_CRASH_COUNT"]:
                 skipped_by_guard += 1
                 continue
@@ -440,7 +439,7 @@ def run_multi_strategy_simulation(
         sigs_by_entry.setdefault(s["entry_date"], []).append(s)
 
     cash = float(BT_CONFIG["INITIAL_CAPITAL"])
-    max_pos = BT_CONFIG["MAX_POSITIONS"]
+    base_max_pos = BT_CONFIG["MAX_POSITIONS"]
     tax_rate = BT_CONFIG["TAX_RATE"]
 
     active_positions: list[dict[str, Any]] = []
@@ -465,14 +464,16 @@ def run_multi_strategy_simulation(
         active_positions = remaining
 
         total_equity = cash + sum(p["invested"] for p in active_positions)
-        if len(active_positions) < max_pos and current_date in sigs_by_entry:
+        cur_max_pos = 4 if (dynamic_slots and total_equity >= 4_500_000) else base_max_pos
+
+        if len(active_positions) < cur_max_pos and current_date in sigs_by_entry:
             for sig in sigs_by_entry[current_date]:
-                if len(active_positions) >= max_pos:
+                if len(active_positions) >= cur_max_pos:
                     break
                 if any(p["code"] == sig["code"] for p in active_positions):
                     continue
 
-                slot_budget = total_equity / max_pos
+                slot_budget = total_equity / cur_max_pos
                 unit_cost = sig["entry_price"] * 100
                 lots = int(min(slot_budget, cash) // unit_cost)
                 if lots >= 1:
@@ -564,8 +565,7 @@ def main() -> None:
     codes = list(tickers.keys())
     daily_map: dict[str, pd.DataFrame] = {}
     raw_base: list[dict[str, Any]] = []
-    raw_imp_a: list[dict[str, Any]] = []
-    raw_imp_b: list[dict[str, Any]] = []
+    raw_hyb: list[dict[str, Any]] = []
     pre_panic_by_date: dict[Any, int] = {}
     dsc_count_by_date: dict[Any, int] = {}
 
@@ -588,23 +588,21 @@ def main() -> None:
                 df = data[code].dropna() if is_multi else data.dropna()
                 if len(df) >= 100:
                     daily_map[code] = df
-                    raw_base.extend(extract_raw_candidates(code, tickers[code], df, pre_panic_by_date, dsc_count_by_date, False, 1.03))
-                    raw_imp_a.extend(extract_raw_candidates(code, tickers[code], df, pre_panic_by_date, dsc_count_by_date, True, 1.03))
-                    raw_imp_b.extend(extract_raw_candidates(code, tickers[code], df, pre_panic_by_date, dsc_count_by_date, True, 1.04))
+                    raw_base.extend(extract_raw_candidates(code, tickers[code], df, pre_panic_by_date, dsc_count_by_date, False))
+                    raw_hyb.extend(extract_raw_candidates(code, tickers[code], df, pre_panic_by_date, dsc_count_by_date, True))
             except Exception:
                 continue
 
-    all_sig_tickers = sorted(list({c["ticker"] for c in (raw_base + raw_imp_a + raw_imp_b)}))
+    all_sig_tickers = sorted(list({c["ticker"] for c in (raw_base + raw_hyb)}))
     print(f"比較検証開始（対象: {len(all_sig_tickers)}銘柄）-> 1時間足取得中...")
     hourly_map = fetch_hourly_data(all_sig_tickers)
 
-    outcome_cache: dict[tuple[str, int, str, float], dict[str, Any] | None] = {}
+    outcome_cache: dict[tuple[str, int, str], dict[str, Any] | None] = {}
 
     def eval_candidates(cands: list[dict[str, Any]]) -> list[dict[str, Any]]:
         out_list = []
         for c in cands:
-            tp_m = c.get("tp_mult", 1.03)
-            key = (c["ticker"], c["sig_idx"], c["strategy"], tp_m)
+            key = (c["ticker"], c["sig_idx"], c["strategy"])
             if key not in outcome_cache:
                 outcome_cache[key] = simulate_trade_outcome_hourly(
                     daily_map[c["ticker"]],
@@ -615,7 +613,7 @@ def main() -> None:
                     c["c_now"],
                     c["limit_buy"],
                     c["sl"],
-                    tp_m,
+                    c.get("tp_mult", 1.03),
                 )
             res_o = outcome_cache[key]
             if res_o is not None:
@@ -623,18 +621,17 @@ def main() -> None:
         return out_list
 
     outcomes_base = eval_candidates(raw_base)
-    outcomes_imp_a = eval_candidates(raw_imp_a)
-    outcomes_imp_b = eval_candidates(raw_imp_b)
+    outcomes_hyb = eval_candidates(raw_hyb)
 
-    res_base = run_multi_strategy_simulation(outcomes_base, pre_panic_by_date, dsc_count_by_date, True, False)
-    res_imp_a = run_multi_strategy_simulation(outcomes_imp_a, pre_panic_by_date, dsc_count_by_date, True, True)
-    res_imp_b = run_multi_strategy_simulation(outcomes_imp_b, pre_panic_by_date, dsc_count_by_date, True, True)
+    res_base = run_multi_strategy_simulation(outcomes_base, pre_panic_by_date, dsc_count_by_date, False, False)
+    res_hyb_a = run_multi_strategy_simulation(outcomes_hyb, pre_panic_by_date, dsc_count_by_date, True, False)
+    res_hyb_b = run_multi_strategy_simulation(outcomes_hyb, pre_panic_by_date, dsc_count_by_date, True, True)
 
     print_summary("① 現行4戦略ベース", res_base)
     print()
-    print_summary("② 改善版A（BB出来高1.2倍陽線厳選 ＋ 出来高順ソート）", res_imp_a)
+    print_summary("② ハイブリッド版A（出来高順ソート ＋ BB陽線のみ緩和・3枠）", res_hyb_a)
     print()
-    print_summary("③ 改善版B（改善版A ＋ RSI押し目利確+4.0%）", res_imp_b)
+    print_summary("③ ハイブリッド版B（ハイブリッドA ＋ 資産450万以上で4枠拡大）", res_hyb_b)
     print("=" * 72)
     print(f"完了時間: {time.time() - start_time:.1f}秒")
 
