@@ -1,5 +1,6 @@
 import datetime
 import io
+import os
 import subprocess
 import sys
 import time
@@ -43,6 +44,7 @@ BT_CONFIG = {
     "CHUNK_SIZE": 500,
 }
 
+WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 JPX_BASE = "https://" + "www." + "jpx.co.jp"
 
@@ -603,7 +605,7 @@ def run_simulation_5m(
         "by_strategy": by_strategy,
         "history": daily_history,
     }
-def save_comparison_chart(
+def save_and_send_chart(
     res_base: dict[str, Any],
     res_regime: dict[str, Any],
     filename: str = "backtest_5m_equity.png",
@@ -672,6 +674,25 @@ def save_comparison_chart(
     plt.savefig(filename, dpi=150)
     plt.close(fig)
     print(f"グラフ画像を保存しました: {filename}")
+
+    if WEBHOOK_URL:
+        try:
+            summary_msg = (
+                f"📈 **{title_prefix} バックテスト検証グラフ**\n"
+                f"・制限なし：PF {res_base['pf']:.2f} / 勝率 {res_base['win_rate']:.1f}% / 最終 {res_base['final_gross']/10000:,.1f}万円\n"
+                f"・制限あり：**PF {res_regime['pf']:.2f} / 勝率 {res_regime['win_rate']:.1f}% / 最終 {res_regime['final_gross']/10000:,.1f}万円**"
+            )
+            with open(filename, "rb") as f:
+                res = requests.post(
+                    WEBHOOK_URL,
+                    data={"content": summary_msg},
+                    files={"file": (filename, f, "image/png")},
+                    timeout=25,
+                )
+                res.raise_for_status()
+            print("Discordにグラフ画像を送信しました")
+        except Exception as e:
+            print(f"[Warn] Discord画像送信失敗: {e}")
 
 def print_summary(title: str, res: dict[str, Any]) -> None:
     print("=" * 72)
@@ -757,7 +778,7 @@ def main() -> None:
 
     print_summary("① 最強ベース改（制限なし・最大3枠）", res_base)
     print_summary("② 最強ベース改 ＋ 取引制限モード（薄商い・SQ・出来高細り時：枠縮小＋BB停止）", res_regime)
-    save_comparison_chart(res_base, res_regime, filename="backtest_5m_equity.png", title_prefix="5M (60d)")
+    save_and_send_chart(res_base, res_regime, filename="backtest_5m_equity.png", title_prefix="5M (60d)")
     print(f"完了時間: {time.time() - start_time:.1f}秒")
 
 if __name__ == "__main__":
