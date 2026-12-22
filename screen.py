@@ -45,7 +45,7 @@ CONFIG = {
     "DISCORD_MAX_LEN": 1900,
     "LOG_CSV_PATH": "screening_log.csv",
     "ALLOW_DUPLICATE_SIGNALS": False,
-    "THIN_MARKET_BB_MIN_TURNOVER": None,  # 制限時はBB通知を完全停止（1_500_000_000にすると15億以上のみ通知）
+    "THIN_MARKET_BB_MIN_TURNOVER": None,
 }
 
 WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
@@ -74,7 +74,7 @@ def fetch_today_market_events(target_date: datetime.date) -> list[str]:
 
     for dt in check_dates:
         try:
-            url = f"https://yahoo.co.jp{dt.strftime('%Y%m%d')}"
+            url = "https://" + "info.finance.yahoo.co.jp" + f"/fx/marketcalendar/?d={dt.strftime('%Y%m%d')}"
             res = requests.get(url, headers=HEADERS, timeout=12)
             if res.status_code == 200:
                 text = BeautifulSoup(res.text, "html.parser").get_text(" ", strip=True)
@@ -664,7 +664,7 @@ def enrich_and_save_csv(results: dict[str, list[dict[str, Any]]]) -> dict[str, s
                 warn = earnings_map.get(c, "")
                 sub_tags = item.get("sub_tags", [])
                 sub_str = f" [+{','.join(sub_tags)}]" if sub_tags else ""
-                url = "https://kabutan.jp" + "/stock/chart?code=" + str(c)
+                url = "https://" + "kabutan.jp" + "/stock/chart?code=" + str(c)
                 item["final_line"] = f"{item['text']}{sub_str}{warn} [チャート](<{url}>)"
 
                 if key in ("ma25", "bb"):
@@ -756,6 +756,8 @@ def send_discord(sections: list[str]) -> None:
 
     if buffer:
         post_discord_with_retry(buffer)
+
+
 def extract_ticker_df(data: pd.DataFrame, code: str) -> pd.DataFrame | None:
     try:
         if isinstance(data.columns, pd.MultiIndex):
