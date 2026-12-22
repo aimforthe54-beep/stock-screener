@@ -5,12 +5,16 @@ import sys
 import time
 from typing import Any
 
-for pkg in ("openpyxl", "xlrd"):
+for pkg in ("openpyxl", "xlrd", "matplotlib"):
     try:
         __import__(pkg)
     except ImportError:
         subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", pkg])
 
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.dates as mdates
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import requests
@@ -494,16 +498,21 @@ def run_simulation_5m(
 
     active_positions: list[dict[str, Any]] = []
     executed_trades: list[dict[str, Any]] = []
+    daily_history: list[dict[str, Any]] = []
 
     peak_equity = cash
     max_dd_pct = 0.0
 
     for current_date in all_dates:
         remaining = []
+        day_pnl = {"dsc": 0.0, "ma25": 0.0, "rsi": 0.0, "bb": 0.0}
+        day_buys: list[str] = []
+
         for pos in active_positions:
             if pos["exit_date"] <= current_date:
                 gross_pnl = pos["invested"] * (pos["ret_pct"] / 100.0)
                 cash += pos["invested"] + gross_pnl
+                day_pnl[pos["strategy"]] += gross_pnl / 10000.0
                 executed_trades.append({**pos, "gross_pnl": gross_pnl})
             else:
                 remaining.append(pos)
@@ -529,6 +538,7 @@ def run_simulation_5m(
                 if lots >= 1:
                     invested = lots * unit_cost
                     cash -= invested
+                    day_buys.append(sig["strategy"])
                     active_positions.append({**sig, "lots": lots, "invested": invested})
 
         current_equity = cash + sum(p["invested"] for p in active_positions)
@@ -537,6 +547,17 @@ def run_simulation_5m(
         dd = ((current_equity - peak_equity) / peak_equity) * 100
         if dd < max_dd_pct:
             max_dd_pct = dd
+
+        daily_history.append({
+            "date": current_date,
+            "equity_man": current_equity / 10000.0,
+            "dd_pct": dd,
+            "pnl_dsc": day_pnl["dsc"],
+            "pnl_ma25": day_pnl["ma25"],
+            "pnl_rsi": day_pnl["rsi"],
+            "pnl_bb": day_pnl["bb"],
+            "buys": day_buys,
+        })
 
     for pos in active_positions:
         gross_pnl = pos["invested"] * (pos["ret_pct"] / 100.0)
@@ -580,7 +601,77 @@ def run_simulation_5m(
         "final_net": final_net,
         "max_dd_pct": max_dd_pct,
         "by_strategy": by_strategy,
+        "history": daily_history,
     }
+def save_comparison_chart(
+    res_base: dict[str, Any],
+    res_regime: dict[str, Any],
+    filename: str = "backtest_5m_equity.png",
+    title_prefix: str = "5M (60d)",
+) -> None:
+    if not res_base.get("history") or not res_regime.get("history"):
+        return
+
+    df_b = pd.DataFrame(res_base["history"]).set_index("date")
+    df_r = pd.DataFrame(res_regime["history"]).set_index("date")
+
+    fig, (ax1, ax2, ax3) = plt.subplots(
+        3, 1, figsize=(13, 10), sharex=True, gridspec_kw={"height_ratios": [3, 1.3, 2.2]}
+    )
+
+    colors = {"dsc": "#d62728", "ma25": "#1f77b4", "rsi": "#2ca02c", "bb": "#ff7f0e"}
+    labels = {"dsc": "1:DSC", "ma25": "2:MA25", "rsi": "3:RSI", "bb": "4:BB"}
+
+    # 1. 上段：日次資産推移（万円）＋新規買いマーカー
+    ax1.plot(df_b.index, df_b["equity_man"], label="Base (No Limit)", color="#888888", linestyle="--", linewidth=1.5)
+    ax1.plot(df_r.index, df_r["equity_man"], label="Regime Filter ON", color="#111111", linewidth=2.0)
+    ax1.axhline(BT_CONFIG["INITIAL_CAPITAL"] / 10000.0, color="black", linestyle=":", linewidth=1.0, alpha=0.5)
+
+    for st_key in ("dsc", "ma25", "rsi", "bb"):
+        buy_dates = [dt for dt, row in df_r.iterrows() if st_key in row["buys"]]
+        if buy_dates:
+            buy_vals = [df_r.loc[dt, "equity_man"] for dt in buy_dates]
+            ax1.scatter(
+                buy_dates, buy_vals, color=colors[st_key], marker="^", s=75, zorder=5,
+                label=f"Buy {labels[st_key]}"
+            )
+
+    ax1.set_title(f"{title_prefix} - Equity Curve, Drawdown & Strategy PnL", fontsize=13, fontweight="bold")
+    ax1.set_ylabel("Equity (10k JPY)", fontsize=10)
+    ax1.grid(True, linestyle="--", alpha=0.4)
+    ax1.legend(loc="upper left", ncol=3, fontsize=8.5)
+
+    # 2. 中段：日次ドローダウン（%）
+    ax2.fill_between(df_b.index, df_b["dd_pct"], 0, color="#888888", alpha=0.2, label="Base DD (%)")
+    ax2.plot(df_r.index, df_r["dd_pct"], color="#d62728", linewidth=1.3, label="Regime DD (%)")
+    ax2.set_ylabel("DD (%)", fontsize=10)
+    ax2.grid(True, linestyle="--", alpha=0.4)
+    ax2.legend(loc="lower left", fontsize=8.5)
+
+    # 3. 下段：方策別の日次確定損益（積み上げ棒グラフ）
+    pos_bottom = np.zeros(len(df_r))
+    neg_bottom = np.zeros(len(df_r))
+    for st_key in ("dsc", "ma25", "rsi", "bb"):
+        vals = df_r[f"pnl_{st_key}"].values
+        pos_vals = np.where(vals > 0, vals, 0.0)
+        neg_vals = np.where(vals < 0, vals, 0.0)
+        ax3.bar(df_r.index, pos_vals, bottom=pos_bottom, color=colors[st_key], width=0.7, alpha=0.85, label=f"PnL {labels[st_key]}")
+        ax3.bar(df_r.index, neg_vals, bottom=neg_bottom, color=colors[st_key], width=0.7, alpha=0.85)
+        pos_bottom += pos_vals
+        neg_bottom += neg_vals
+
+    ax3.axhline(0, color="black", linewidth=0.9)
+    ax3.set_ylabel("Daily Realized PnL (10k JPY)", fontsize=10)
+    ax3.set_xlabel("Date", fontsize=10)
+    ax3.grid(True, linestyle="--", alpha=0.4)
+    ax3.legend(loc="upper left", ncol=4, fontsize=8.5)
+
+    ax3.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m-%d"))
+    fig.autofmt_xdate()
+    plt.tight_layout()
+    plt.savefig(filename, dpi=150)
+    plt.close(fig)
+    print(f"グラフ画像を保存しました: {filename}")
 
 def print_summary(title: str, res: dict[str, Any]) -> None:
     print("=" * 72)
@@ -666,6 +757,7 @@ def main() -> None:
 
     print_summary("① 最強ベース改（制限なし・最大3枠）", res_base)
     print_summary("② 最強ベース改 ＋ 取引制限モード（薄商い・SQ・出来高細り時：枠縮小＋BB停止）", res_regime)
+    save_comparison_chart(res_base, res_regime, filename="backtest_5m_equity.png", title_prefix="5M (60d)")
     print(f"完了時間: {time.time() - start_time:.1f}秒")
 
 if __name__ == "__main__":
