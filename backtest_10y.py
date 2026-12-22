@@ -1,6 +1,6 @@
 # ==============================================================================
-# backtest_5m_fillrate.py [Part 1 / 5]
-# 直近60日「5分足」比較検証（同値指値 約定率20%モデル）
+# backtest_1h_fillrate.py [Part 1 / 5]
+# 直近730日「1時間足」比較検証（同値指値 約定率20%モデル）
 # ==============================================================================
 import datetime
 import io
@@ -31,9 +31,9 @@ from bs4 import BeautifulSoup
 BT_CONFIG = {
     "INITIAL_CAPITAL": 3_000_000,
     "MAX_POSITIONS": 3,
-    "DAILY_PERIOD": "1y",
-    "INTRADAY_PERIOD": "60d",
-    "INTRADAY_INTERVAL": "5m",
+    "DAILY_PERIOD": "3y",
+    "INTRADAY_PERIOD": "730d",
+    "INTRADAY_INTERVAL": "1h",
     "MAX_BUDGET": 1_000_000,
     "MIN_TURNOVER_20D": 500_000_000,
     "MIN_VOL_SELLCLIMAX": 500_000,
@@ -155,11 +155,11 @@ def get_prime_tickers() -> dict[str, str]:
         print(f"[Error] 銘柄取得失敗: {e}")
         return {}
 # ==============================================================================
-# backtest_5m_fillrate.py [Part 2 / 5]
+# backtest_1h_fillrate.py [Part 2 / 5]
 # ==============================================================================
 def fetch_intraday_data(codes: list[str]) -> dict[str, pd.DataFrame]:
     intraday_map: dict[str, pd.DataFrame] = {}
-    chunk_size = 150
+    chunk_size = 200
     for i in range(0, len(codes), chunk_size):
         chunk = codes[i : i + chunk_size]
         try:
@@ -251,7 +251,6 @@ def simulate_trade_outcome_intraday(
                     break
                 else:
                     stats["touch_missed"] += 1
-                    # このバーでは刺さらず未約定のまま次のバーへ
                     continue
         else:
             max_allowed_open = c_now * (1.0 + BT_CONFIG["MAX_GAP_UP_PCT"] / 100.0)
@@ -308,7 +307,7 @@ def simulate_trade_outcome_intraday(
         "ret_pct": ret_pct,
     }
 # ==============================================================================
-# backtest_5m_fillrate.py [Part 3 / 5]
+# backtest_1h_fillrate.py [Part 3 / 5]
 # ==============================================================================
 def extract_raw_candidates(
     code: str,
@@ -498,7 +497,7 @@ def extract_raw_candidates(
 
     return raw_signals
 # ==============================================================================
-# backtest_5m_fillrate.py [Part 4 / 5]
+# backtest_1h_fillrate.py [Part 4 / 5]
 # ==============================================================================
 def run_simulation_intraday(
     all_signals: list[dict[str, Any]],
@@ -671,12 +670,12 @@ def print_summary(title: str, res: dict[str, Any]) -> None:
     print(f"・最大ドローダウン：{res['max_dd_pct']:.1f}%")
     print(f"・最終資産（税引前）：{res['final_gross']/10000:,.1f}万円（損益: {(res['final_gross']-3000000)/10000:+.1f}万円）")
     print(f"・最終資産（税引後）：{res['final_net']/10000:,.1f}万円")
-    print("\n【戦略別パフォーマンス内訳（5分足・同値約定率20%ベース）】")
+    print("\n【戦略別パフォーマンス内訳（1時間足・同値約定率20%ベース）】")
     for k, st in res["by_strategy"].items():
         print(f"  - {STRATEGY_LABELS[k]:<26}：約定 {st['count']:>4}回 / 勝率 {st['win_rate']:>5.1f}% / 損益 {st['pnl']/10000:>+7.1f}万円")
     print("=" * 72 + "\n")
 # ==============================================================================
-# backtest_5m_fillrate.py [Part 5 / 5]
+# backtest_1h_fillrate.py [Part 5 / 5]
 # ==============================================================================
 def main() -> None:
     t0 = time.time()
@@ -716,7 +715,7 @@ def main() -> None:
             continue
         time.sleep(0.5)
 
-    cutoff_date = datetime.date.today() - datetime.timedelta(days=58)
+    cutoff_date = datetime.date.today() - datetime.timedelta(days=728)
     pre_panic_by_date: dict[Any, int] = {}
     dsc_count_by_date: dict[Any, int] = {}
     vol_ratios_by_date: dict[Any, list[float]] = {}
@@ -735,7 +734,7 @@ def main() -> None:
         raw_signals.extend(sigs)
 
     target_codes = sorted(list({s["ticker"] for s in raw_signals}))
-    print(f"直近60日「5分足」検証（候補: {len(raw_signals)}件 / 対象: {len(target_codes)}銘柄）-> 5分足取得中...")
+    print(f"直近730日「1時間足」検証（候補: {len(raw_signals)}件 / 対象: {len(target_codes)}銘柄）-> 1時間足取得中...")
     intraday_map = fetch_intraday_data(target_codes)
 
     resolved_signals: list[dict[str, Any]] = []
