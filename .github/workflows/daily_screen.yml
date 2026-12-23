@@ -2,8 +2,8 @@ name: Daily Stock Screener
 
 on:
   schedule:
-    # 月〜金の17:00（日本時間）に自動実行（UTC 08:00 月〜金）
-    - cron: "0 8 * * 1-5"
+    # 月〜金の16:00（日本時間）に自動実行（UTC 07:00 月〜金）
+    - cron: "0 7 * * 1-5"
   workflow_dispatch:
 
 permissions:
