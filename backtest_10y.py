@@ -1,34 +1,37 @@
 # ==============================================================================
-# backtest_1h_bb_compare.py [Part 1 / 5]
-# 直近730日「1時間足」比較検証（現行BB制限 vs BB常時OFF ＋ 決済内訳付き）
+# backtest_intraday_3strategies.py [Part 1 / 4]
+# 3本体制（DSC・MA25・RSI）1時間足(730日)＆5分足(60日) 注文約定率＆損益バックテスト
 # ==============================================================================
+import argparse
 import datetime
 import io
+import logging
 import math
-import random
 import subprocess
 import sys
 import time
 from typing import Any
+from zoneinfo import ZoneInfo
 
-for pkg in ("openpyxl", "xlrd"):
+for pkg in ("openpyxl", "xlrd", "jpholiday"):
     try:
         __import__(pkg)
     except ImportError:
         subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", pkg])
 
+import jpholiday
 import numpy as np
 import pandas as pd
 import requests
 import yfinance as yf
 from bs4 import BeautifulSoup
 
-BT_CONFIG = {
+logging.getLogger("yfinance").setLevel(logging.CRITICAL)
+
+JST = ZoneInfo("Asia/Tokyo")
+
+CONFIG = {
     "INITIAL_CAPITAL": 3_000_000,
-    "MAX_POSITIONS": 3,
-    "DAILY_PERIOD": "3y",
-    "INTRADAY_PERIOD": "730d",
-    "INTRADAY_INTERVAL": "1h",
     "MAX_BUDGET": 1_000_000,
     "MIN_TURNOVER_20D": 500_000_000,
     "MIN_VOL_SELLCLIMAX": 500_000,
@@ -38,42 +41,26 @@ BT_CONFIG = {
     "MIN_RR_LIMIT": 1.35,
     "MIN_RR_DIRECT": 1.30,
     "MAX_GAP_UP_PCT": 1.5,
-    "PANIC_ALERT_COUNT": 8,
     "PRE_PANIC_CRASH_COUNT": 15,
     "MAX_HOLD_DAYS": 10,
     "TAX_RATE": 0.20315,
-    "CHUNK_SIZE": 500,
-    "TOUCH_FILL_PROB": 0.20,
-    "RANDOM_SEED": 42,
+    "EXACT_TOUCH_FILL_PROB": 0.20,
+    "CHUNK_DAILY": 500,
+    "CHUNK_1H": 100,
+    "CHUNK_5M": 50,
 }
 
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 JPX_BASE = "https://" + "www." + "jpx.co.jp"
 
-STRATEGY_PRIORITY = {
-    "dsc": 1,
-    "ma25": 2,
-    "rsi": 3,
-    "bb": 4,
-}
-
-STRATEGY_LABELS = {
-    "dsc": "1位:ディープセリクラ(成行)",
-    "ma25": "2位:新MA25押し目(指値)",
-    "rsi": "3位:RSI押し目(成行)",
-    "bb": "4位:BBスクイーズ(指値)",
-}
-
-def round_to_tse_tick(price: float) -> float:
-    if price <= 3000:
-        tick = 1.0
-    elif price <= 5000:
-        tick = 5.0
-    elif price <= 30000:
-        tick = 10.0
-    else:
-        tick = 50.0
-    return math.floor(price / tick) * tick
+def is_market_holiday(target_date: datetime.date) -> bool:
+    if target_date.weekday() >= 5:
+        return True
+    if (target_date.month == 12 and target_date.day == 31) or (
+        target_date.month == 1 and target_date.day <= 3
+    ):
+        return True
+    return jpholiday.is_holiday(target_date)
 
 def is_major_sq_week(target_date: datetime.date) -> bool:
     if target_date.month not in (3, 6, 9, 12):
@@ -83,44 +70,106 @@ def is_major_sq_week(target_date: datetime.date) -> bool:
     second_fri = 1 + days_to_fri + 7
     return (second_fri - 2) <= target_date.day <= second_fri
 
-def get_backtest_regime(
-    target_date: datetime.date,
-    median_vol_ratio: float | None = None,
-) -> dict[str, Any]:
+def get_max_slots_for_date(target_date: datetime.date, median_vol_ratio: float | None = None) -> int:
     m, d = target_date.month, target_date.day
-    max_slots = BT_CONFIG["MAX_POSITIONS"]
-    restrict_bb = False
-
+    max_slots = 3
     if (m == 12 and 23 <= d <= 25) or (m == 1 and 4 <= d <= 5):
         max_slots = min(max_slots, 2)
-        restrict_bb = True
     elif m == 12 and 26 <= d <= 30:
         max_slots = min(max_slots, 1)
-        restrict_bb = True
     elif (m == 4 and d >= 28) or (m == 5 and d <= 6) or (m == 8 and 11 <= d <= 16):
         max_slots = min(max_slots, 2)
-        restrict_bb = True
 
     if is_major_sq_week(target_date):
         max_slots = min(max_slots, 2)
-        restrict_bb = True
 
     if median_vol_ratio is not None and median_vol_ratio <= 0.75:
         max_slots = min(max_slots, 2)
-        restrict_bb = True
 
-    return {
-        "is_restricted": restrict_bb,
-        "max_slots": max_slots,
-        "restrict_bb": restrict_bb,
-    }
+    return max_slots
 
-def get_prime_tickers() -> dict[str, str]:
+def round_to_tick(price: float, mode: str = "nearest") -> float:
+    if price <= 0:
+        return 0.0
+    if price <= 3000:
+        tick = 0.5
+    elif price <= 5000:
+        tick = 1.0
+    elif price <= 30000:
+        tick = 5.0
+    elif price <= 50000:
+        tick = 10.0
+    else:
+        tick = 50.0
+
+    ratio = price / tick
+    if mode == "floor":
+        rounded = math.floor(ratio + 1e-9) * tick
+    elif mode == "ceil":
+        rounded = math.ceil(ratio - 1e-9) * tick
+    else:
+        rounded = round(ratio) * tick
+    return round(rounded, 1)
+
+def normalize_ohlcv_df(raw_df: pd.DataFrame) -> pd.DataFrame | None:
+    if raw_df is None or raw_df.empty:
+        return None
+    df = raw_df.copy()
+    if isinstance(df.columns, pd.MultiIndex):
+        field_names = {"Open", "High", "Low", "Close", "Adj Close", "Volume"}
+        lvl0 = set(df.columns.get_level_values(0))
+        lvl1 = set(df.columns.get_level_values(-1))
+        if lvl0 & field_names:
+            df.columns = df.columns.get_level_values(0)
+        elif lvl1 & field_names:
+            df.columns = df.columns.get_level_values(-1)
+
+    df = df.loc[:, ~df.columns.duplicated()].copy()
+    required = ["Open", "High", "Low", "Close", "Volume"]
+    if not all(col in df.columns for col in required):
+        return None
+
+    for col in required:
+        s = df[col]
+        if isinstance(s, pd.DataFrame):
+            s = s.iloc[:, 0]
+        df[col] = pd.to_numeric(s, errors="coerce")
+
+    df = df.dropna(subset=["Open", "High", "Low", "Close"])
+    df["Volume"] = df["Volume"].fillna(0.0)
+    return df if not df.empty else None
+
+def extract_ticker_df(data: pd.DataFrame, code: str, chunk_len: int) -> pd.DataFrame | None:
+    if data is None or data.empty:
+        return None
+    try:
+        if isinstance(data.columns, pd.MultiIndex):
+            lvl0 = data.columns.get_level_values(0)
+            lvl1 = data.columns.get_level_values(1)
+            if code in lvl0:
+                sub = data[code]
+            elif code in lvl1:
+                sub = data.xs(code, axis=1, level=1)
+            elif chunk_len == 1:
+                sub = data
+            else:
+                return None
+        else:
+            if chunk_len != 1:
+                return None
+            sub = data
+        return normalize_ohlcv_df(sub)
+    except Exception:
+        return None
+
+def get_prime_tickers() -> list[str]:
     try:
         url = f"{JPX_BASE}/markets/statistics-equities/misc/01.html"
-        res = requests.get(url, headers=HEADERS, timeout=20)
+        res = requests.get(url, headers=HEADERS, timeout=25)
+        res.raise_for_status()
         res.encoding = res.apparent_encoding
         soup = BeautifulSoup(res.text, "html.parser")
+
         xls_url = next(
             (
                 a["href"] if a["href"].startswith("http") else JPX_BASE + a["href"]
@@ -129,621 +178,698 @@ def get_prime_tickers() -> dict[str, str]:
             ),
             f"{JPX_BASE}/markets/statistics-equities/misc/tvdivq0000001vg2-att/data_j.xls",
         )
-        xls_data = requests.get(xls_url, headers=HEADERS, timeout=20).content
-        df = pd.read_excel(io.BytesIO(xls_data))
-        tickers = {}
+        xls_res = requests.get(xls_url, headers=HEADERS, timeout=25)
+        xls_res.raise_for_status()
+        df = pd.read_excel(io.BytesIO(xls_res.content))
+
+        tickers: list[str] = []
         for _, row in df.iterrows():
             vals = [str(v).strip() for v in row.values]
             if any("プライム" in v for v in vals):
-                for i, v in enumerate(vals):
+                for v in vals:
                     if len(v) == 4 and v.isdigit():
-                        tickers[f"{v}.T"] = vals[i + 1] if i + 1 < len(vals) else ""
+                        tickers.append(f"{v}.T")
                         break
         return tickers
     except Exception as e:
-        print(f"[Error] 銘柄取得失敗: {e}")
-        return {}
+        print(f"[Error] 銘柄一覧取得失敗: {e}")
+        return []
 # ==============================================================================
-# backtest_1h_bb_compare.py [Part 2 / 5]
+# backtest_intraday_3strategies.py [Part 2 / 4]
+# 日足シグナル生成（本番ロジックと同一のベクトル化判定）
 # ==============================================================================
-def fetch_intraday_data(codes: list[str]) -> dict[str, pd.DataFrame]:
-    intraday_map: dict[str, pd.DataFrame] = {}
-    chunk_size = 200
-    for i in range(0, len(codes), chunk_size):
-        chunk = codes[i : i + chunk_size]
+def generate_daily_signals_for_stock(
+    code: str,
+    df: pd.DataFrame,
+    min_signal_date: datetime.date,
+    daily_stats: dict[datetime.date, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    if len(df) < 85:
+        return []
+
+    idx_dates = [
+        ts.tz_convert(JST).date() if getattr(ts, "tzinfo", None) else ts.date()
+        for ts in df.index
+    ]
+
+    open_s = df["Open"]
+    high_s = df["High"]
+    low_s = df["Low"]
+    close_s = df["Close"]
+    vol_s = df["Volume"]
+
+    vol_20d = vol_s.rolling(20).mean()
+    turnover_20d = (close_s * vol_s).rolling(20).mean()
+    vol_today_ratio = vol_s / vol_20d.replace(0, np.nan)
+    vol_spike_3d = vol_s.rolling(3).max() / vol_20d.replace(0, np.nan)
+
+    ma5 = close_s.rolling(5).mean()
+    ma20 = close_s.rolling(20).mean()
+    ma25 = close_s.rolling(25).mean()
+    ma75 = close_s.rolling(75).mean()
+    std20 = close_s.rolling(20).std()
+
+    bb_upper = ma20 + std20 * 2
+    bb_lower = ma20 - std20 * 2
+    bb_width = (bb_upper - bb_lower) / ma20.replace(0, np.nan)
+    bb_width_q30 = bb_width.rolling(60).quantile(0.30)
+
+    macd = close_s.ewm(span=12, adjust=False).mean() - close_s.ewm(span=26, adjust=False).mean()
+    macd_sig = macd.ewm(span=9, adjust=False).mean()
+
+    high_30d = high_s.rolling(30).max()
+    drop_from_30d = ((close_s - high_30d) / high_30d.replace(0, np.nan)) * 100
+
+    delta = close_s.diff()
+    gain = delta.clip(lower=0).rolling(14).mean()
+    loss = (-delta.clip(upper=0)).rolling(14).mean()
+    rs = gain / loss.replace(0, np.nan)
+    rsi = 100 - (100 / (1 + rs))
+
+    tr = pd.concat(
+        [
+            high_s - low_s,
+            (high_s - close_s.shift(1)).abs(),
+            (low_s - close_s.shift(1)).abs(),
+        ],
+        axis=1,
+    ).max(axis=1)
+    atr14 = tr.rolling(14).mean()
+    recent_low_3d = low_s.rolling(3).min()
+
+    rev_po = (
+        (close_s < ma5)
+        & (ma5 < ma25)
+        & (ma25 < ma75)
+        & (ma5 < ma5.shift(1))
+        & (ma25 < ma25.shift(1))
+        & (ma75 < ma75.shift(1))
+    )
+
+    kairi_5 = ((close_s - ma5) / ma5.replace(0, np.nan)) * 100
+    kairi_25 = ((close_s - ma25) / ma25.replace(0, np.nan)) * 100
+    ma25_slope = ((ma25 - ma25.shift(1)) / ma25.shift(1).replace(0, np.nan)) * 100
+    ma25_slope_5d = ((ma25 - ma25.shift(5)) / ma25.shift(5).replace(0, np.nan)) * 100
+    daily_gain_pct = ((close_s - close_s.shift(1)) / close_s.shift(1).replace(0, np.nan)) * 100
+
+    cross_up = (ma5 > ma25) & (ma5.shift(1) <= ma25.shift(1))
+    had_recent_gc = (ma5 > ma25) & (cross_up.rolling(12).max() > 0)
+
+    bar_range = high_s - low_s
+    close_pos = (close_s - low_s) / bar_range.replace(0, np.nan)
+    is_strong_bull = (close_s > open_s) & (close_pos >= 0.60)
+    is_rebound_bar = (close_s > open_s) | ((close_s - low_s) > (high_s - close_s))
+
+    signals: list[dict[str, Any]] = []
+
+    for i in range(80, len(df) - 1):
+        sig_date = idx_dates[i]
+        next_date = idx_dates[i + 1]
+        if sig_date < min_signal_date:
+            continue
+
+        cl = float(close_s.iloc[i])
+        if cl <= 0 or cl * 100 > CONFIG["MAX_BUDGET"]:
+            continue
+        to20 = float(turnover_20d.iloc[i])
+        if not np.isfinite(to20) or to20 < CONFIG["MIN_TURNOVER_20D"]:
+            continue
+
+        vr = float(vol_today_ratio.iloc[i]) if np.isfinite(vol_today_ratio.iloc[i]) else 0.0
+        st = daily_stats.setdefault(sig_date, {"vol_ratios": [], "pre_panic": 0, "bb_excluded": 0})
+        st["vol_ratios"].append(vr)
+
+        is_rpo = bool(rev_po.iloc[i])
+        k25 = float(kairi_25.iloc[i])
+        v20 = float(vol_20d.iloc[i])
+
+        if is_rpo and k25 <= -7.0 and v20 >= CONFIG["MIN_VOL_SELLCLIMAX"]:
+            st["pre_panic"] += 1
+
+        atr = float(atr14.iloc[i])
+        r_low3 = float(recent_low_3d.iloc[i])
+        if not (np.isfinite(atr) and np.isfinite(r_low3)):
+            continue
+
+        raw_limit = cl - (atr * 0.35)
+        limit_buy = round_to_tick(min(max(raw_limit, cl * 0.985), cl * 0.994), mode="floor")
+        sl_support = r_low3 * 0.997
+        sl_direct = round_to_tick(max(min(max(sl_support, cl - atr * 1.5), cl * 0.982), cl * 0.94), mode="floor")
+        sl_dsc = round_to_tick(min(max(sl_support, cl * 0.92), cl * 0.95), mode="floor")
+        sl_limit = round_to_tick(max(min(max(sl_support, limit_buy - atr * 1.2), limit_buy * 0.982), limit_buy * 0.945), mode="floor")
+
+        max_gap_open = round_to_tick(cl * (1.0 + CONFIG["MAX_GAP_UP_PCT"] / 100.0), mode="floor")
+        tp_from_limit = round_to_tick(limit_buy * 1.03, mode="ceil")
+        tp_direct = round_to_tick(cl * 1.03, mode="ceil")
+        tp_dsc = round_to_tick(cl * 1.07, mode="ceil")
+
+        op = float(open_s.iloc[i])
+        lo = float(low_s.iloc[i])
+        reb = bool(is_rebound_bar.iloc[i])
+
+        # 1位: ディープセリクラ (DSC)
+        if (
+            v20 >= CONFIG["MIN_VOL_SELLCLIMAX"]
+            and is_rpo
+            and lo <= float(bb_lower.iloc[i])
+            and float(vol_spike_3d.iloc[i]) >= 1.8
+            and reb
+            and float(ma25_slope.iloc[i]) <= -0.5
+            and k25 <= -15.0
+        ):
+            signals.append({
+                "code": code,
+                "sig_date": sig_date,
+                "entry_date": next_date,
+                "strategy": "dsc",
+                "order_type": "direct",
+                "close": cl,
+                "entry_target": cl,
+                "max_gap_open": max_gap_open,
+                "tp": tp_dsc,
+                "sl": sl_dsc,
+                "sort_key": k25,
+            })
+            continue
+
+        if float(kairi_5.iloc[i]) >= CONFIG["MAX_KAIRI_5MA"] or float(daily_gain_pct.iloc[i]) >= CONFIG["MAX_DAILY_GAIN"]:
+            continue
+
+        ma25_v = float(ma25.iloc[i])
+        ma75_v = float(ma75.iloc[i])
+        macd_v = float(macd.iloc[i])
+        macd_p = float(macd.iloc[i - 1])
+        hit_any = False
+
+        # 2位: 新MA25押し目 (指値)
+        if (
+            bool(had_recent_gc.iloc[i])
+            and macd_v > 0
+            and macd_v >= macd_p
+            and lo < ma25_v
+            and cl >= ma25_v
+            and bool(is_strong_bull.iloc[i])
+            and reb
+            and float(ma25_slope_5d.iloc[i]) >= -0.1
+            and ma25_v > ma75_v
+        ):
+            rr_lim = (tp_from_limit - limit_buy) / max(limit_buy - sl_limit, 0.01)
+            if rr_lim >= CONFIG["MIN_RR_LIMIT"]:
+                signals.append({
+                    "code": code,
+                    "sig_date": sig_date,
+                    "entry_date": next_date,
+                    "strategy": "ma25",
+                    "order_type": "limit",
+                    "close": cl,
+                    "entry_target": limit_buy,
+                    "max_gap_open": max_gap_open,
+                    "tp": tp_from_limit,
+                    "sl": sl_limit,
+                    "sort_key": -vr,
+                })
+                hit_any = True
+
+        # 3位: RSI押し目 (成行)
+        if not hit_any:
+            rsi_v = float(rsi.iloc[i])
+            rsi_p = float(rsi.iloc[i - 1])
+            if (
+                ma75_v > float(ma75.iloc[i - 1])
+                and ma25_v > ma75_v
+                and rsi_p <= 42.0
+                and rsi_v > rsi_p
+                and float(drop_from_30d.iloc[i]) >= CONFIG["MAX_DROP_30D_HIGH"]
+                and cl > op
+                and reb
+            ):
+                rr_dir = (tp_direct - cl) / max(cl - sl_direct, 0.01)
+                if rr_dir >= CONFIG["MIN_RR_DIRECT"]:
+                    signals.append({
+                        "code": code,
+                        "sig_date": sig_date,
+                        "entry_date": next_date,
+                        "strategy": "rsi",
+                        "order_type": "direct",
+                        "close": cl,
+                        "entry_target": cl,
+                        "max_gap_open": max_gap_open,
+                        "tp": tp_direct,
+                        "sl": sl_direct,
+                        "sort_key": -vr,
+                    })
+                    hit_any = True
+
+        # BB除外カウント集計（BB条件を満たすが3本体制で除外される件数）
+        if not hit_any:
+            bw = float(bb_width.iloc[i])
+            bw_q = float(bb_width_q30.iloc[i])
+            rsi_v = float(rsi.iloc[i])
+            if (
+                np.isfinite(bw_q)
+                and bw <= bw_q
+                and macd_v > float(macd_sig.iloc[i])
+                and macd_v > macd_p
+                and 45.0 <= rsi_v <= 65.0
+                and ma25_v >= float(ma25.iloc[i - 1]) * 0.998
+                and cl > float(ma20.iloc[i])
+                and vr >= 1.2
+                and cl > op
+            ):
+                rr_bb = (tp_from_limit - limit_buy) / max(limit_buy - sl_limit, 0.01)
+                if rr_bb >= CONFIG["MIN_RR_LIMIT"]:
+                    st["bb_excluded"] += 1
+
+    return signals
+# ==============================================================================
+# backtest_intraday_3strategies.py [Part 3 / 4]
+# 分足・時間足データインデックス化＆1トレード約定〜手仕舞いシミュレーション
+# ==============================================================================
+def build_intraday_index(df: pd.DataFrame) -> dict[str, Any] | None:
+    if df is None or df.empty:
+        return None
+    ts_jst = df.index.tz_convert(JST) if getattr(df.index, "tzinfo", None) else df.index.tz_localize(JST)
+    dates_arr = np.array([t.date() for t in ts_jst])
+    unique_dates, start_idx = np.unique(dates_arr, return_index=True)
+
+    day_slices: dict[datetime.date, tuple[int, int]] = {}
+    for idx_pos, d in enumerate(unique_dates):
+        s = int(start_idx[idx_pos])
+        e = int(start_idx[idx_pos + 1]) if idx_pos + 1 < len(unique_dates) else len(df)
+        day_slices[d] = (s, e)
+
+    return {
+        "dates": list(unique_dates),
+        "slices": day_slices,
+        "open": df["Open"].to_numpy(dtype=float),
+        "high": df["High"].to_numpy(dtype=float),
+        "low": df["Low"].to_numpy(dtype=float),
+        "close": df["Close"].to_numpy(dtype=float),
+    }
+
+def simulate_single_order(
+    sig: dict[str, Any],
+    intra: dict[str, Any] | None,
+    rng: np.random.Generator,
+) -> dict[str, Any]:
+    """1件の発注に対する約定判定とイグジット結果（未約定なら filled=False）"""
+    if intra is None:
+        return {"filled": False}
+
+    entry_date = sig["entry_date"]
+    slices = intra["slices"]
+    if entry_date not in slices:
+        return {"filled": False}
+
+    dates_list: list[datetime.date] = intra["dates"]
+    try:
+        start_day_pos = dates_list.index(entry_date)
+    except ValueError:
+        return {"filled": False}
+
+    s0, e0 = slices[entry_date]
+    op_arr = intra["open"]
+    hi_arr = intra["high"]
+    lo_arr = intra["low"]
+    cl_arr = intra["close"]
+
+    first_open = op_arr[s0]
+    tp = sig["tp"]
+    sl = sig["sl"]
+    filled = False
+    fill_price = 0.0
+    fill_bar_idx = -1
+
+    if sig["order_type"] == "direct":
+        # 寄付き成行：上限超過なら見送り、寄付き時点で既に損切割れなら見送り
+        if first_open > sig["max_gap_open"] or first_open <= sl:
+            return {"filled": False}
+        filled = True
+        fill_price = first_open
+        fill_bar_idx = s0
+    else:
+        # 指値買い：寄付きが指値以下なら寄付き価格で約定、そうでなければ当日の安値到達判定
+        lim = sig["entry_target"]
+        if first_open <= lim:
+            if first_open <= sl:
+                return {"filled": False}
+            filled = True
+            fill_price = first_open
+            fill_bar_idx = s0
+        else:
+            for b in range(s0, e0):
+                if lo_arr[b] < lim:
+                    filled = True
+                    fill_price = lim
+                    fill_bar_idx = b
+                    break
+                elif lo_arr[b] == lim:
+                    if rng.random() < CONFIG["EXACT_TOUCH_FILL_PROB"]:
+                        filled = True
+                        fill_price = lim
+                        fill_bar_idx = b
+                        break
+
+    if not filled:
+        return {"filled": False}
+
+    # 約定後のイグジット探索（最大10営業日・大引け強制決済）
+    max_day_pos = min(start_day_pos + CONFIG["MAX_HOLD_DAYS"] - 1, len(dates_list) - 1)
+    exit_price = cl_arr[slices[dates_list[max_day_pos]][1] - 1]
+    exit_date = dates_list[max_day_pos]
+    exit_reason = "time"
+
+    for d_pos in range(start_day_pos, max_day_pos + 1):
+        cur_d = dates_list[d_pos]
+        ds, de = slices[cur_d]
+        bar_start = fill_bar_idx if d_pos == start_day_pos else ds
+
+        # 2日目以降の寄付きギャップ判定
+        if d_pos > start_day_pos:
+            d_open = op_arr[ds]
+            if d_open <= sl:
+                exit_price = d_open
+                exit_date = cur_d
+                exit_reason = "sl"
+                break
+            if d_open >= tp:
+                exit_price = d_open
+                exit_date = cur_d
+                exit_reason = "tp"
+                break
+
+        hit_exit = False
+        for b in range(bar_start, de):
+            # 約定バー自体では寄付き成行以外は同足内の急変スリッページ回避のため次バー以降を主判定、ただし損切割れは即判定
+            if b == fill_bar_idx and sig["order_type"] == "limit":
+                if lo_arr[b] <= sl:
+                    exit_price = sl
+                    exit_date = cur_d
+                    exit_reason = "sl"
+                    hit_exit = True
+                    break
+                continue
+
+            hit_sl = lo_arr[b] <= sl
+            hit_tp = hi_arr[b] >= tp
+            if hit_sl and hit_tp:
+                # 同一足内同時ヒットは保守的に損切優先
+                exit_price = sl
+                exit_date = cur_d
+                exit_reason = "sl"
+                hit_exit = True
+                break
+            elif hit_sl:
+                exit_price = sl
+                exit_date = cur_d
+                exit_reason = "sl"
+                hit_exit = True
+                break
+            elif hit_tp:
+                exit_price = tp
+                exit_date = cur_d
+                exit_reason = "tp"
+                hit_exit = True
+                break
+
+        if hit_exit:
+            break
+
+    hold_days = (dates_list.index(exit_date) - start_day_pos) + 1
+    ret_pct = ((exit_price - fill_price) / fill_price) * 100.0
+
+    return {
+        "filled": True,
+        "entry_date": entry_date,
+        "exit_date": exit_date,
+        "fill_price": fill_price,
+        "exit_price": exit_price,
+        "ret_pct": ret_pct,
+        "exit_reason": exit_reason,
+        "hold_days": hold_days,
+    }
+# ==============================================================================
+# backtest_intraday_3strategies.py [Part 4A / 4]
+# ポートフォリオ枠シミュレーション＆レポート出力（前半）
+# ==============================================================================
+def run_timeframe_backtest(
+    mode_label: str,
+    interval: str,
+    days_back: int,
+    chunk_size: int,
+    all_signals: list[dict[str, Any]],
+    daily_stats: dict[datetime.date, dict[str, Any]],
+) -> None:
+    t0 = time.time()
+    today = datetime.datetime.now(JST).date()
+    cutoff_date = today - datetime.timedelta(days=days_back)
+
+    target_signals = [s for s in all_signals if s["entry_date"] >= cutoff_date]
+    target_codes = sorted({s["code"] for s in target_signals})
+
+    print(f"直近{days_back}日「{mode_label}」3本体制 約定率集計（候補: {len(target_signals)}件 / 対象: {len(target_codes)}銘柄）-> {mode_label}取得中...")
+
+    intra_cache: dict[str, dict[str, Any]] = {}
+    start_dt = cutoff_date - datetime.timedelta(days=3)
+
+    for i in range(0, len(target_codes), chunk_size):
+        chunk = target_codes[i : i + chunk_size]
         try:
             data = yf.download(
                 chunk,
-                period=BT_CONFIG["INTRADAY_PERIOD"],
-                interval=BT_CONFIG["INTRADAY_INTERVAL"],
+                start=start_dt.isoformat(),
+                interval=interval,
                 group_by="ticker",
                 threads=True,
                 progress=False,
             )
             if data is None or data.empty:
                 continue
-            is_multi = isinstance(data.columns, pd.MultiIndex)
             for code in chunk:
-                try:
-                    df_m = data[code].dropna() if is_multi else data.dropna()
-                    if not df_m.empty:
-                        if df_m.index.tz is None:
-                            df_m.index = df_m.index.tz_localize("UTC").tz_convert("Asia/Tokyo")
-                        else:
-                            df_m.index = df_m.index.tz_convert("Asia/Tokyo")
-                        intraday_map[code] = df_m
-                except Exception:
-                    continue
+                df_c = extract_ticker_df(data, code, len(chunk))
+                if df_c is not None:
+                    idx_obj = build_intraday_index(df_c)
+                    if idx_obj is not None:
+                        intra_cache[code] = idx_obj
         except Exception:
-            continue
-        time.sleep(0.5)
-    return intraday_map
+            pass
+        time.sleep(0.3)
 
-def simulate_trade_outcome_intraday(
-    df_daily: pd.DataFrame,
-    df_intra: pd.DataFrame | None,
-    sig_idx: int,
-    strategy: str,
-    mode: str,
-    c_now: float,
-    limit_buy: float,
-    sl: float,
-    rng: random.Random,
-) -> dict[str, Any] | None:
-    if df_intra is None or df_intra.empty:
-        return None
+    strat_prio = {"dsc": 1, "ma25": 2, "rsi": 3}
+    rng = np.random.default_rng(42)
 
-    n = len(df_daily)
-    if sig_idx + 1 >= n:
-        return None
+    bb_excluded_total = sum(
+        v.get("bb_excluded", 0)
+        for d, v in daily_stats.items()
+        if d >= cutoff_date
+    )
+    panic_avoided_orders = 0
 
-    sig_date = df_daily.index[sig_idx].date()
-    end_idx = min(sig_idx + BT_CONFIG["MAX_HOLD_DAYS"], n - 1)
-    end_date = df_daily.index[end_idx].date()
-
-    mask = (df_intra.index.date > sig_date) & (df_intra.index.date <= end_date)
-    sub_m = df_intra.loc[mask]
-    if sub_m.empty:
-        return None
-
-    first_day = sub_m.index.date[0]
-    day1_bars = sub_m[sub_m.index.date == first_day]
-    if day1_bars.empty:
-        return None
-
-    actual_entry = None
-    entry_time = None
-    tick_limit = round_to_tse_tick(limit_buy)
-
-    for ts, bar in day1_bars.iterrows():
-        b_open = float(bar["Open"])
-        b_low = float(bar["Low"])
-
-        if mode == "limit":
-            if ts == day1_bars.index[0] and b_open <= sl:
-                return None
-
-            if b_open <= tick_limit or b_low < tick_limit - 1e-6:
-                actual_entry = min(b_open, tick_limit)
-                entry_time = ts
-                break
-            elif abs(b_low - tick_limit) <= 1e-6:
-                if rng.random() < BT_CONFIG["TOUCH_FILL_PROB"]:
-                    actual_entry = tick_limit
-                    entry_time = ts
-                    break
-                else:
-                    continue
-        else:
-            max_gap = 2.5 if strategy == "dsc" else BT_CONFIG["MAX_GAP_UP_PCT"]
-            max_allowed_open = c_now * (1.0 + max_gap / 100.0)
-            if b_open <= sl or b_open > max_allowed_open:
-                return None
-            actual_entry = b_open
-            entry_time = ts
-            break
-
-
-    if actual_entry is None or entry_time is None:
-        return None
-
-    if strategy == "dsc":
-        actual_tp = actual_entry * 1.07
-        actual_sl = min(sl, actual_entry * 0.95)
-    else:
-        actual_tp = actual_entry * 1.03
-        actual_sl = min(sl, actual_entry * 0.982)
-
-    after_entry = sub_m.loc[sub_m.index >= entry_time]
-    exit_price = None
-    exit_date = None
-    exit_reason = "TIME"
-
-    for ts, bar in after_entry.iterrows():
-        b_open = float(bar["Open"])
-        b_high = float(bar["High"])
-        b_low = float(bar["Low"])
-
-        if ts > entry_time:
-            if b_open <= actual_sl:
-                exit_price, exit_date, exit_reason = b_open, pd.Timestamp(ts.date()), "SL"
-                break
-            if b_open >= actual_tp:
-                exit_price, exit_date, exit_reason = b_open, pd.Timestamp(ts.date()), "TP"
-                break
-
-        if b_low <= actual_sl:
-            exit_price, exit_date, exit_reason = actual_sl, pd.Timestamp(ts.date()), "SL"
-            break
-        if b_high >= actual_tp:
-            exit_price, exit_date, exit_reason = actual_tp, pd.Timestamp(ts.date()), "TP"
-            break
-
-    if exit_price is None:
-        last_bar = after_entry.iloc[-1]
-        exit_price = float(last_bar["Close"])
-        exit_date = pd.Timestamp(after_entry.index[-1].date())
-        exit_reason = "TIME"
-
-    entry_d = entry_time.date()
-    exit_d = exit_date.date()
-    trading_days = [d for d in df_daily.index.date if entry_d <= d <= exit_d]
-    hold_days = max(1, len(trading_days))
-
-    ret_pct = ((exit_price - actual_entry) / actual_entry) * 100
-    return {
-        "entry_date": pd.Timestamp(entry_d),
-        "exit_date": exit_date,
-        "entry_price": actual_entry,
-        "ret_pct": ret_pct,
-        "exit_reason": exit_reason,
-        "hold_days": hold_days,
-    }
-# ==============================================================================
-# backtest_1h_bb_compare.py [Part 3 / 5]
-# ==============================================================================
-def extract_raw_candidates(
-    code: str,
-    name: str,
-    df: pd.DataFrame,
-    pre_panic_by_date: dict[Any, int],
-    dsc_count_by_date: dict[Any, int],
-    vol_ratios_by_date: dict[Any, list[float]],
-    cutoff_date: datetime.date,
-) -> list[dict[str, Any]]:
-    if len(df) < 100:
-        return []
-
-    close = df["Close"]
-    open_p = df["Open"]
-    high = df["High"]
-    low = df["Low"]
-    vol = df["Volume"]
-
-    ma5 = close.rolling(5).mean()
-    ma20 = close.rolling(20).mean()
-    ma25 = close.rolling(25).mean()
-    ma75 = close.rolling(75).mean()
-    ma25_5d_ago = ma25.shift(5)
-    ma25_slope_5d = ((ma25 - ma25_5d_ago) / ma25_5d_ago) * 100
-    std20 = close.rolling(20).std()
-
-    bb_upper = ma20 + std20 * 2
-    bb_lower = ma20 - std20 * 2
-    bb_width = (bb_upper - bb_lower) / ma20
-
-    macd = close.ewm(span=12, adjust=False).mean() - close.ewm(span=26, adjust=False).mean()
-    macd_sig = macd.ewm(span=9, adjust=False).mean()
-
-    vol_20d = vol.rolling(20).mean()
-    vol_spike_3d = vol.rolling(3).max() / vol_20d.replace(0, float("nan"))
-    turnover_20d = (close * vol).rolling(20).mean()
-    high_30d = high.rolling(30).max()
-    bb_width_q30 = bb_width.rolling(60).quantile(0.30)
-
-    delta = close.diff()
-    gain = delta.clip(lower=0).rolling(14).mean()
-    loss = (-delta.clip(upper=0)).rolling(14).mean()
-    rsi = 100 - (100 / (1 + (gain / loss.replace(0, float("nan")))))
-
-    tr = pd.concat(
-        [high - low, (high - close.shift(1)).abs(), (low - close.shift(1)).abs()],
-        axis=1,
-    ).max(axis=1)
-    atr14 = tr.rolling(14).mean()
-    recent_low_3d = low.rolling(3).min()
-
-    raw_signals = []
-    dates = df.index
-    n = len(df)
-    short_code = code.replace(".T", "")
-
-    for i in range(80, n - 1):
-        d_key = dates[i]
-        if d_key.date() < cutoff_date:
-            continue
-
-        c_now = float(close.iloc[i])
-        c_prev = float(close.iloc[i - 1])
-        o_now = float(open_p.iloc[i])
-        h_now = float(high.iloc[i])
-        l_now = float(low.iloc[i])
-        v_now = float(vol.iloc[i])
-        v_20 = float(vol_20d.iloc[i])
-
-        if c_now * 100 > BT_CONFIG["MAX_BUDGET"] or float(turnover_20d.iloc[i]) < BT_CONFIG["MIN_TURNOVER_20D"]:
-            continue
-
-        vol_ratio = v_now / v_20 if v_20 > 0 else 0.0
-        vol_ratios_by_date.setdefault(d_key.date(), []).append(vol_ratio)
-
-        m5 = float(ma5.iloc[i])
-        m5_prev = float(ma5.iloc[i - 1])
-        m20 = float(ma20.iloc[i])
-        m25 = float(ma25.iloc[i])
-        m25_prev = float(ma25.iloc[i - 1])
-        m75 = float(ma75.iloc[i])
-        m75_prev = float(ma75.iloc[i - 1])
-
-        is_rpo = (c_now < m5 < m25 < m75) and (m5 < m5_prev) and (m25 < m25_prev) and (m75 < m75_prev)
-        kairi_25 = ((c_now - m25) / m25) * 100
-        ma25_slope = ((m25 - m25_prev) / m25_prev) * 100
-        is_rebound = (c_now > o_now) or ((c_now - l_now) > (h_now - c_now))
-        bar_range = h_now - l_now
-        close_pos = ((c_now - l_now) / bar_range) if bar_range > 0 else 0.5
-        is_strong_bull_ma25 = (c_now > o_now) and (close_pos >= 0.60)
-
-        if is_rpo and kairi_25 <= -7.0 and v_20 >= BT_CONFIG["MIN_VOL_SELLCLIMAX"]:
-            pre_panic_by_date[d_key] = pre_panic_by_date.get(d_key, 0) + 1
-
-        atr = float(atr14.iloc[i])
-        limit_buy = min(max(c_now - atr * 0.35, c_now * 0.985), c_now * 0.994)
-        tp_limit = limit_buy * 1.03
-        tp_direct = c_now * 1.03
-        tp_dsc = c_now * 1.07
-
-        sl_support = float(recent_low_3d.iloc[i]) * 0.997
-        sl_direct = max(min(max(sl_support, c_now - atr * 1.5), c_now * 0.982), c_now * 0.94)
-        sl_limit = max(min(max(sl_support, limit_buy - atr * 1.2), limit_buy * 0.982), limit_buy * 0.945)
-        sl_dsc = min(max(sl_support, c_now * 0.92), c_now * 0.95)
-
-        rr_limit = (tp_limit - limit_buy) / (limit_buy - sl_limit)
-        rr_direct = (tp_direct - c_now) / (c_now - sl_direct)
-        rr_dsc = (tp_dsc - c_now) / (c_now - sl_dsc)
-
-        candidates: list[tuple[str, str, float, float, float]] = []
-
-        if (
-            v_20 >= BT_CONFIG["MIN_VOL_SELLCLIMAX"]
-            and is_rpo
-            and l_now <= float(bb_lower.iloc[i])
-            and float(vol_spike_3d.iloc[i]) >= 1.8
-            and is_rebound
-            and ma25_slope <= -0.5
-            and kairi_25 <= -15.0
-        ):
-            dsc_count_by_date[d_key] = dsc_count_by_date.get(d_key, 0) + 1
-            candidates.append(("dsc", "direct", c_now, sl_dsc, rr_dsc))
-
-        daily_gain = ((c_now - c_prev) / c_prev) * 100 if c_prev > 0 else 0.0
-        kairi_5 = ((c_now - m5) / m5) * 100 if m5 > 0 else 99.0
-        if daily_gain < BT_CONFIG["MAX_DAILY_GAIN"] and kairi_5 < BT_CONFIG["MAX_KAIRI_5MA"]:
-            r_now = float(rsi.iloc[i])
-            r_prev = float(rsi.iloc[i - 1])
-            macd_now = float(macd.iloc[i])
-            macd_prev = float(macd.iloc[i - 1])
-            macd_sig_now = float(macd_sig.iloc[i])
-
-            had_recent_gc = (m5 > m25) and any(
-                float(ma5.iloc[i - d]) <= float(ma25.iloc[i - d]) for d in range(1, 13)
-            )
-            if (
-                had_recent_gc
-                and macd_now > 0
-                and macd_now >= macd_prev
-                and l_now < m25
-                and c_now >= m25
-                and is_strong_bull_ma25
-                and is_rebound
-                and float(ma25_slope_5d.iloc[i]) >= -0.1
-                and m25 > m75
-                and rr_limit >= BT_CONFIG["MIN_RR_LIMIT"]
-            ):
-                candidates.append(("ma25", "limit", limit_buy, sl_limit, rr_limit))
-
-            h30 = float(high_30d.iloc[i])
-            drop_from_30d = ((c_now - h30) / h30) * 100 if h30 > 0 else -99.0
-            if (
-                m75 > m75_prev and m25 > m75 and r_prev <= 42.0 and r_now > r_prev
-                and drop_from_30d >= BT_CONFIG["MAX_DROP_30D_HIGH"]
-                and c_now > o_now and is_rebound and rr_direct >= BT_CONFIG["MIN_RR_DIRECT"]
-            ):
-                candidates.append(("rsi", "direct", c_now, sl_direct, rr_direct))
-
-            if (
-                float(bb_width.iloc[i]) <= float(bb_width_q30.iloc[i])
-                and macd_now > macd_sig_now and macd_now > macd_prev
-                and 45.0 <= r_now <= 65.0
-                and m25 >= m25_prev * 0.998 and c_now > m20
-                and vol_ratio >= 1.2 and c_now > o_now
-                and rr_limit >= BT_CONFIG["MIN_RR_LIMIT"]
-            ):
-                candidates.append(("bb", "limit", limit_buy, sl_limit, rr_limit))
-
-        if candidates:
-            candidates.sort(key=lambda x: STRATEGY_PRIORITY[x[0]])
-            raw_signals.append({
-                "ticker": code,
-                "code": short_code,
-                "name": name,
-                "signal_date": d_key,
-                "sig_idx": i,
-                "c_now": c_now,
-                "vol_ratio": vol_ratio,
-                "candidates": candidates,
-            })
-
-    return raw_signals
-# ==============================================================================
-# backtest_1h_bb_compare.py [Part 4 / 5]（戦略別の注文発生数・約定率集計付き）
-# ==============================================================================
-def calc_breakdown_metrics(trades: list[dict[str, Any]]) -> dict[str, Any]:
-    n = len(trades)
-    if n == 0:
-        return {
-            "count": 0, "win_rate": 0.0, "pnl": 0.0,
-            "tp_rate": 0.0, "sl_rate": 0.0, "time_rate": 0.0,
-            "avg_tp_days": 0.0, "avg_sl_days": 0.0,
-            "time_avg_ret": 0.0, "time_win_rate": 0.0,
-        }
-    wins = [t for t in trades if t["gross_pnl"] > 0]
-    tp_trades = [t for t in trades if t.get("exit_reason") == "TP"]
-    sl_trades = [t for t in trades if t.get("exit_reason") == "SL"]
-    tm_trades = [t for t in trades if t.get("exit_reason") == "TIME"]
-
-    return {
-        "count": n,
-        "win_rate": (len(wins) / n) * 100,
-        "pnl": sum(t["gross_pnl"] for t in trades),
-        "tp_rate": (len(tp_trades) / n) * 100,
-        "sl_rate": (len(sl_trades) / n) * 100,
-        "time_rate": (len(tm_trades) / n) * 100,
-        "avg_tp_days": (sum(t["hold_days"] for t in tp_trades) / len(tp_trades)) if tp_trades else 0.0,
-        "avg_sl_days": (sum(t["hold_days"] for t in sl_trades) / len(sl_trades)) if sl_trades else 0.0,
-        "time_avg_ret": (sum(t["ret_pct"] for t in tm_trades) / len(tm_trades)) if tm_trades else 0.0,
-        "time_win_rate": (len([t for t in tm_trades if t["ret_pct"] > 0]) / len(tm_trades) * 100) if tm_trades else 0.0,
+    strat_keys = ["dsc", "ma25", "rsi"]
+    order_stats = {
+        k: {"orders": 0, "fills": 0, "adopted": 0, "tp": 0, "sl": 0, "tp_days": [], "pnl": 0.0}
+        for k in strat_keys
     }
 
-def run_simulation_intraday(
-    raw_signals: list[dict[str, Any]],
-    resolved_map: dict[tuple[str, Any, str], dict[str, Any]],
-    pre_panic_by_date: dict[Any, int],
-    dsc_count_by_date: dict[Any, int],
-    median_vr_map: dict[datetime.date, float],
-    disable_bb: bool = True,
-) -> dict[str, Any]:
-    if not raw_signals:
-        return {}
+    by_entry_date: dict[datetime.date, list[dict[str, Any]]] = {}
+    for sig in target_signals:
+        by_entry_date.setdefault(sig["entry_date"], []).append(sig)
 
-    order_placed_counts: dict[str, int] = {"dsc": 0, "ma25": 0, "rsi": 0, "bb": 0}
-    filled_counts: dict[str, int] = {"dsc": 0, "ma25": 0, "rsi": 0, "bb": 0}
-
-    filtered_sigs = []
-    skipped_by_guard = 0
-    skipped_by_bb = 0
-
-    for s in raw_signals:
-        valid_raw = [
-            c for c in s["candidates"]
-            if not (disable_bb and c[0] == "bb")
-        ]
-        if not valid_raw:
-            skipped_by_bb += 1
-            continue
-
-        st_key, mode, lb, sl_p, rr_val = valid_raw[0]
-
-        if st_key == "dsc":
-            if dsc_count_by_date.get(s["signal_date"], 0) < BT_CONFIG["PANIC_ALERT_COUNT"]:
-                continue
-        else:
-            if pre_panic_by_date.get(s["signal_date"], 0) >= BT_CONFIG["PRE_PANIC_CRASH_COUNT"]:
-                skipped_by_guard += 1
-                continue
-
-        sig_d = s["signal_date"].date()
-        if st_key == "bb":
-            regime = get_backtest_regime(sig_d, median_vr_map.get(sig_d))
-            if regime["restrict_bb"]:
-                skipped_by_bb += 1
-                continue
-
-        order_placed_counts[st_key] += 1
-
-        outcome = resolved_map.get((s["ticker"], s["signal_date"], st_key))
-        if not outcome:
-            continue
-
-        filled_counts[st_key] += 1
-        filtered_sigs.append({
-            "ticker": s["ticker"],
-            "code": s["code"],
-            "name": s["name"],
-            "signal_date": s["signal_date"],
-            "vol_ratio": s["vol_ratio"],
-            "strategy": st_key,
-            "mode": mode,
-            "limit_buy": lb,
-            "sl": sl_p,
-            "rr": rr_val,
-            **outcome,
-        })
-
-    sorted_sigs = sorted(
-        filtered_sigs,
-        key=lambda x: (x["entry_date"], STRATEGY_PRIORITY[x["strategy"]], -x["vol_ratio"]),
-    )
-
-    all_dates = sorted(
-        list({s["entry_date"] for s in sorted_sigs} | {s["exit_date"] for s in sorted_sigs})
-    )
-
-    sigs_by_entry: dict[Any, list[dict[str, Any]]] = {}
-    for s in sorted_sigs:
-        sigs_by_entry.setdefault(s["entry_date"], []).append(s)
-
-    cash = float(BT_CONFIG["INITIAL_CAPITAL"])
-    base_max_pos = BT_CONFIG["MAX_POSITIONS"]
-    tax_rate = BT_CONFIG["TAX_RATE"]
-
-    active_positions: list[dict[str, Any]] = []
-    executed_trades: list[dict[str, Any]] = []
-
-    peak_equity = cash
+    all_trading_dates = sorted(by_entry_date.keys())
+    capital = float(CONFIG["INITIAL_CAPITAL"])
+    peak_capital = capital
     max_dd_pct = 0.0
+    active_positions: list[dict[str, Any]] = []
+    adopted_trades: list[dict[str, Any]] = []
 
-    for current_date in all_dates:
-        remaining = []
+    for cur_date in all_trading_dates:
+        still_active = []
         for pos in active_positions:
-            if pos["exit_date"] <= current_date:
-                gross_pnl = pos["invested"] * (pos["ret_pct"] / 100.0)
-                cash += pos["invested"] + gross_pnl
-                executed_trades.append({**pos, "gross_pnl": gross_pnl})
+            if pos["exit_date"] < cur_date:
+                capital += pos["pnl_yen"]
+                if capital > peak_capital:
+                    peak_capital = capital
+                dd = ((capital - peak_capital) / peak_capital) * 100.0
+                if dd < max_dd_pct:
+                    max_dd_pct = dd
             else:
-                remaining.append(pos)
-        active_positions = remaining
+                still_active.append(pos)
+        active_positions = still_active
 
-        if current_date in sigs_by_entry:
-            sig_d = sigs_by_entry[current_date][0]["signal_date"].date()
-            max_pos = get_backtest_regime(sig_d, median_vr_map.get(sig_d))["max_slots"]
-        else:
-            max_pos = base_max_pos
+        day_sigs = by_entry_date[cur_date]
+        sig_date = day_sigs[0]["sig_date"]
+        st = daily_stats.get(sig_date, {"vol_ratios": [], "pre_panic": 0})
+        med_vr = float(np.median(st["vol_ratios"])) if st["vol_ratios"] else None
+        max_slots = get_max_slots_for_date(cur_date, med_vr)
+        is_pre_panic = st.get("pre_panic", 0) >= CONFIG["PRE_PANIC_CRASH_COUNT"]
 
-        total_equity = cash + sum(p["invested"] for p in active_positions)
-        if len(active_positions) < max_pos and current_date in sigs_by_entry:
-            for sig in sigs_by_entry[current_date]:
-                if len(active_positions) >= max_pos:
-                    break
-                if any(p["code"] == sig["code"] for p in active_positions):
-                    continue
+        day_sigs.sort(key=lambda x: (strat_prio[x["strategy"]], x["sort_key"]))
 
-                slot_budget = total_equity / base_max_pos
-                unit_cost = sig["entry_price"] * 100
-                lots = int(min(slot_budget, cash) // unit_cost)
-                if lots >= 1:
-                    invested = lots * unit_cost
-                    cash -= invested
-                    active_positions.append({**sig, "lots": lots, "invested": invested})
+        filled_candidates: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        for sig in day_sigs:
+            sk = sig["strategy"]
+            if is_pre_panic and sk in ("ma25", "rsi"):
+                panic_avoided_orders += 1
+                continue
 
-        current_equity = cash + sum(p["invested"] for p in active_positions)
-        if current_equity > peak_equity:
-            peak_equity = current_equity
-        dd = ((current_equity - peak_equity) / peak_equity) * 100
-        if dd < max_dd_pct:
-            max_dd_pct = dd
+            order_stats[sk]["orders"] += 1
+            sim = simulate_single_order(sig, intra_cache.get(sig["code"]), rng)
+            if sim["filled"]:
+                order_stats[sk]["fills"] += 1
+                filled_candidates.append((sig, sim))
+
+        available_slots = max(0, max_slots - len(active_positions))
+        held_codes = {p["code"] for p in active_positions}
+
+        for sig, sim in filled_candidates:
+            if available_slots <= 0:
+                break
+            if sig["code"] in held_codes:
+                continue
+
+            alloc_budget = min(capital / 3.0, float(CONFIG["MAX_BUDGET"]))
+            unit_cost = sim["fill_price"] * 100.0
+            units = int(alloc_budget // unit_cost)
+            if units <= 0:
+                continue
+
+            invested = unit_cost * units
+            pnl_yen = invested * (sim["ret_pct"] / 100.0)
+
+            sk = sig["strategy"]
+            order_stats[sk]["adopted"] += 1
+            order_stats[sk]["pnl"] += pnl_yen
+            if sim["exit_reason"] == "tp":
+                order_stats[sk]["tp"] += 1
+                order_stats[sk]["tp_days"].append(sim["hold_days"])
+            elif sim["exit_reason"] == "sl":
+                order_stats[sk]["sl"] += 1
+
+            pos_record = {
+                "code": sig["code"],
+                "strategy": sk,
+                "exit_date": sim["exit_date"],
+                "pnl_yen": pnl_yen,
+                "ret_pct": sim["ret_pct"],
+            }
+            active_positions.append(pos_record)
+            adopted_trades.append(pos_record)
+            held_codes.add(sig["code"])
+            available_slots -= 1
 
     for pos in active_positions:
-        gross_pnl = pos["invested"] * (pos["ret_pct"] / 100.0)
-        cash += pos["invested"] + gross_pnl
-        executed_trades.append({**pos, "gross_pnl": gross_pnl})
+        capital += pos["pnl_yen"]
+        if capital > peak_capital:
+            peak_capital = capital
+        dd = ((capital - peak_capital) / peak_capital) * 100.0
+        if dd < max_dd_pct:
+            max_dd_pct = dd
+# ==============================================================================
+# backtest_intraday_3strategies.py [Part 4B / 4]
+# ポートフォリオ枠シミュレーション＆レポート出力（後半）
+# ==============================================================================
+    total_adopted = len(adopted_trades)
+    wins = [t["ret_pct"] for t in adopted_trades if t["ret_pct"] > 0]
+    losses = [t["ret_pct"] for t in adopted_trades if t["ret_pct"] <= 0]
+    win_rate = (len(wins) / total_adopted * 100.0) if total_adopted > 0 else 0.0
+    avg_win = float(np.mean(wins)) if wins else 0.0
+    avg_loss = float(np.mean(losses)) if losses else 0.0
+    gross_profit = sum(t["pnl_yen"] for t in adopted_trades if t["pnl_yen"] > 0)
+    gross_loss = abs(sum(t["pnl_yen"] for t in adopted_trades if t["pnl_yen"] < 0))
+    pf = (gross_profit / gross_loss) if gross_loss > 0 else 99.99
 
-    total_pnl = cash - BT_CONFIG["INITIAL_CAPITAL"]
-    total_tax = max(0.0, total_pnl) * tax_rate
-    final_gross = cash
-    final_net = cash - total_tax
+    net_pnl = capital - CONFIG["INITIAL_CAPITAL"]
+    after_tax_pnl = net_pnl * (1.0 - CONFIG["TAX_RATE"]) if net_pnl > 0 else net_pnl
+    final_after_tax = CONFIG["INITIAL_CAPITAL"] + after_tax_pnl
 
-    wins = [t for t in executed_trades if t["gross_pnl"] > 0]
-    losses = [t for t in executed_trades if t["gross_pnl"] <= 0]
-    win_rate = (len(wins) / len(executed_trades)) * 100 if executed_trades else 0.0
-    avg_win = sum(t["ret_pct"] for t in wins) / len(wins) if wins else 0.0
-    avg_loss = sum(t["ret_pct"] for t in losses) / len(losses) if losses else 0.0
+    print("=" * 105)
+    print(f"■ {mode_label}({days_back}日)：3本体制（DSC・MA25・RSI）注文約定率＆決済内訳")
+    print("=" * 105)
+    print(f"・実約定数：{total_adopted}回（BB除外：{bb_excluded_total}件 / 予兆回避：{panic_avoided_orders}回）")
+    print(f"・全体勝率：{win_rate:.1f}%（平均勝ち:{avg_win:+.2f}% / 平均負け:{avg_loss:+.2f}% / PF:{pf:.2f}）")
+    print(f"・最大ドローダウン：{max_dd_pct:.1f}%")
+    print(f"・最終資産（税引前）：{capital / 10000:.1f}万円（損益: {net_pnl / 10000:+.1f}万円）")
+    print(f"・最終資産（税引後）：{final_after_tax / 10000:.1f}万円\n")
 
-    gross_profit_sum = sum(t["gross_pnl"] for t in wins)
-    gross_loss_sum = abs(sum(t["gross_pnl"] for t in losses))
-    pf = (gross_profit_sum / gross_loss_sum) if gross_loss_sum > 0 else 99.9
+    print(f"【戦略別・注文約定率＆決済内訳（{mode_label}・3本体制）】")
+    print(f"  {'戦略':<24} | {'発注数':>6} | {'約定数':>6} | {'約定率':>7} | {'枠採用':>6} | {'利確率':>7} | {'損切率':>7} | {'平均利確日':>8} | {'合計損益':>8}")
+    print("  " + "-" * 111)
 
-    by_strategy: dict[str, dict[str, Any]] = {}
-    for k in STRATEGY_PRIORITY.keys():
-        st_trades = [t for t in executed_trades if t["strategy"] == k]
-        metrics = calc_breakdown_metrics(st_trades)
-        metrics["placed"] = order_placed_counts[k]
-        metrics["filled"] = filled_counts[k]
-        metrics["fill_rate"] = (filled_counts[k] / order_placed_counts[k] * 100) if order_placed_counts[k] > 0 else 0.0
-        by_strategy[k] = metrics
-
-    overall_breakdown = calc_breakdown_metrics(executed_trades)
-    total_placed = sum(order_placed_counts.values())
-    total_filled = sum(filled_counts.values())
-    overall_breakdown["placed"] = total_placed
-    overall_breakdown["filled"] = total_filled
-    overall_breakdown["fill_rate"] = (total_filled / total_placed * 100) if total_placed > 0 else 0.0
-
-    return {
-        "executed_count": len(executed_trades),
-        "skipped_by_bb": skipped_by_bb,
-        "skipped_by_guard": skipped_by_guard,
-        "win_rate": win_rate,
-        "avg_win": avg_win,
-        "avg_loss": avg_loss,
-        "pf": pf,
-        "final_gross": final_gross,
-        "final_net": final_net,
-        "max_dd_pct": max_dd_pct,
-        "by_strategy": by_strategy,
-        "overall_breakdown": overall_breakdown,
+    labels_map = {
+        "dsc": "1位:ディープセリクラ(成行)",
+        "ma25": "2位:新MA25押し目(指値)",
+        "rsi": "3位:RSI押し目(成行)",
     }
 
-def print_summary(title: str, res: dict[str, Any]) -> None:
-    print("=" * 105)
-    print(f"■ {title}")
-    print("=" * 105)
-    if not res:
-        print("・約定なし")
-        return
-    print(f"・実約定数：{res['executed_count']:,}回（BB除外：{res['skipped_by_bb']}件 / 予兆回避：{res['skipped_by_guard']}回）")
-    print(f"・全体勝率：{res['win_rate']:.1f}%（平均勝ち:{res['avg_win']:+.2f}% / 平均負け:{res['avg_loss']:+.2f}% / PF:{res['pf']:.2f}）")
-    print(f"・最大ドローダウン：{res['max_dd_pct']:.1f}%")
-    print(f"・最終資産（税引前）：{res['final_gross']/10000:,.1f}万円（損益: {(res['final_gross']-3000000)/10000:+.1f}万円）")
-    print(f"・最終資産（税引後）：{res['final_net']/10000:,.1f}万円")
-    print("\n【戦略別・注文約定率＆決済内訳（1時間足・3本体制）】")
-    header = f"  {'戦略':<24} | {'発注数':>5} | {'約定数':>5} | {'約定率':>6} | {'枠採用':>5} | {'利確率':>6} | {'損切率':>6} | {'平均利確日':>8} | {'合計損益':>8}"
-    print(header)
-    print("  " + "-" * (len(header) + 12))
+    tot_orders = tot_fills = tot_adopted = tot_tp = tot_sl = 0
+    all_tp_days: list[int] = []
+    tot_pnl_all = 0.0
 
-    rows = list(res["by_strategy"].items()) + [("ALL", res["overall_breakdown"])]
-    for k, st in rows:
-        if k == "bb" and st["placed"] == 0:
-            continue
-        label = "全体合計" if k == "ALL" else STRATEGY_LABELS[k]
-        if k == "ALL":
-            print("  " + "-" * (len(header) + 12))
+    for sk in strat_keys:
+        st = order_stats[sk]
+        o_cnt = st["orders"]
+        f_cnt = st["fills"]
+        a_cnt = st["adopted"]
+        tp_cnt = st["tp"]
+        sl_cnt = st["sl"]
+        pnl_v = st["pnl"]
+
+        fill_rate = (f_cnt / o_cnt * 100.0) if o_cnt > 0 else 0.0
+        tp_rate = (tp_cnt / a_cnt * 100.0) if a_cnt > 0 else 0.0
+        sl_rate = (sl_cnt / a_cnt * 100.0) if a_cnt > 0 else 0.0
+        avg_tp_d = f"{np.mean(st['tp_days']):.1f}日" if st["tp_days"] else "-"
+
+        tot_orders += o_cnt
+        tot_fills += f_cnt
+        tot_adopted += a_cnt
+        tot_tp += tp_cnt
+        tot_sl += sl_cnt
+        all_tp_days.extend(st["tp_days"])
+        tot_pnl_all += pnl_v
+
         print(
-            f"  {label:<24} | {st['placed']:>4}件 | {st['filled']:>4}件 | {st['fill_rate']:>5.1f}% | "
-            f"{st['count']:>4}回 | {st['tp_rate']:>5.1f}% | {st['sl_rate']:>5.1f}% | "
-            f"{st['avg_tp_days']:>6.1f}日 | {st['pnl']/10000:>+6.1f}万"
+            f"  {labels_map[sk]:<20} | {o_cnt:>5}件 | {f_cnt:>5}件 | {fill_rate:>6.1f}% | "
+            f"{a_cnt:>5}回 | {tp_rate:>6.1f}% | {sl_rate:>6.1f}% | {avg_tp_d:>8} | {pnl_v / 10000:>+7.1f}万"
         )
-    print("=" * 105 + "\n")
-# ==============================================================================
-# backtest_1h_bb_compare.py [Part 5 / 5]
-# ==============================================================================
+
+    print("  " + "-" * 111)
+    tot_fill_r = (tot_fills / tot_orders * 100.0) if tot_orders > 0 else 0.0
+    tot_tp_r = (tot_tp / tot_adopted * 100.0) if tot_adopted > 0 else 0.0
+    tot_sl_r = (tot_sl / tot_adopted * 100.0) if tot_adopted > 0 else 0.0
+    tot_avg_d = f"{np.mean(all_tp_days):.1f}日" if all_tp_days else "-"
+    print(
+        f"  {'全体合計':<22} | {tot_orders:>5}件 | {tot_fills:>5}件 | {tot_fill_r:>6.1f}% | "
+        f"{tot_adopted:>5}回 | {tot_tp_r:>6.1f}% | {tot_sl_r:>6.1f}% | {tot_avg_d:>8} | {tot_pnl_all / 10000:>+7.1f}万"
+    )
+    print("=" * 105)
+    print(f"\n完了（処理時間: {time.time() - t0:.1f}秒）\n")
+
 def main() -> None:
-    t0 = time.time()
-    rng = random.Random(BT_CONFIG["RANDOM_SEED"])
+    parser = argparse.ArgumentParser(description="1時間足＆5分足バックテスト（3本体制）")
+    parser.add_argument(
+        "--mode",
+        choices=["both", "1h", "5m"],
+        default="both",
+        help="実行する時間足（both / 1h / 5m）",
+    )
+    args = parser.parse_args()
 
     tickers = get_prime_tickers()
     if not tickers:
-        print("銘柄取得に失敗したため終了します。")
+        print("[Abort] 銘柄リスト取得失敗")
         return
 
-    codes = list(tickers.keys())
-    daily_map: dict[str, pd.DataFrame] = {}
+    today = datetime.datetime.now(JST).date()
+    min_sig_date = today - datetime.timedelta(days=730)
+    all_signals: list[dict[str, Any]] = []
+    daily_stats: dict[datetime.date, dict[str, Any]] = {}
 
-    for i in range(0, len(codes), BT_CONFIG["CHUNK_SIZE"]):
-        chunk = codes[i : i + BT_CONFIG["CHUNK_SIZE"]]
+    for i in range(0, len(tickers), CONFIG["CHUNK_DAILY"]):
+        chunk = tickers[i : i + CONFIG["CHUNK_DAILY"]]
         try:
             data = yf.download(
                 chunk,
-                period=BT_CONFIG["DAILY_PERIOD"],
+                period="3y",
                 interval="1d",
                 group_by="ticker",
                 threads=True,
@@ -751,71 +877,26 @@ def main() -> None:
             )
             if data is None or data.empty:
                 continue
-            is_multi = isinstance(data.columns, pd.MultiIndex)
             for code in chunk:
-                try:
-                    df_d = data[code].dropna() if is_multi else data.dropna()
-                    if not df_d.empty:
-                        daily_map[code] = df_d
-                except Exception:
-                    continue
+                df_d = extract_ticker_df(data, code, len(chunk))
+                if df_d is not None:
+                    sigs = generate_daily_signals_for_stock(
+                        code, df_d, min_sig_date, daily_stats
+                    )
+                    all_signals.extend(sigs)
         except Exception:
-            continue
-        time.sleep(0.5)
+            pass
+        time.sleep(0.3)
 
-    cutoff_date = datetime.date.today() - datetime.timedelta(days=728)
-    pre_panic_by_date: dict[Any, int] = {}
-    dsc_count_by_date: dict[Any, int] = {}
-    vol_ratios_by_date: dict[Any, list[float]] = {}
-    raw_signals: list[dict[str, Any]] = []
-
-    for code, df_d in daily_map.items():
-        sigs = extract_raw_candidates(
-            code,
-            tickers.get(code, ""),
-            df_d,
-            pre_panic_by_date,
-            dsc_count_by_date,
-            vol_ratios_by_date,
-            cutoff_date,
+    if args.mode in ("both", "1h"):
+        run_timeframe_backtest(
+            "1時間足", "1h", 730, CONFIG["CHUNK_1H"], all_signals, daily_stats
         )
-        raw_signals.extend(sigs)
 
-    target_codes = sorted(list({s["ticker"] for s in raw_signals}))
-    print(f"直近730日「1時間足」3本体制 約定率集計（候補: {len(raw_signals)}件 / 対象: {len(target_codes)}銘柄）-> 1時間足取得中...")
-    intraday_map = fetch_intraday_data(target_codes)
-
-    resolved_map: dict[tuple[str, Any, str], dict[str, Any]] = {}
-    for s in raw_signals:
-        for st_key, mode, lb, sl_p, rr_val in s["candidates"]:
-            outcome = simulate_trade_outcome_intraday(
-                daily_map[s["ticker"]],
-                intraday_map.get(s["ticker"]),
-                s["sig_idx"],
-                st_key,
-                mode,
-                s["c_now"],
-                lb,
-                sl_p,
-                rng,
-            )
-            if outcome:
-                resolved_map[(s["ticker"], s["signal_date"], st_key)] = outcome
-
-    median_vr_map = {
-        d: float(np.median(vrs)) for d, vrs in vol_ratios_by_date.items() if vrs
-    }
-
-    res_3st = run_simulation_intraday(
-        raw_signals,
-        resolved_map,
-        pre_panic_by_date,
-        dsc_count_by_date,
-        median_vr_map,
-        disable_bb=True,
-    )
-    print_summary("1時間足(730日)：3本体制（DSC・MA25・RSI）注文約定率＆決済内訳", res_3st)
-    print(f"完了（処理時間: {time.time() - t0:.1f}秒）")
+    if args.mode in ("both", "5m"):
+        run_timeframe_backtest(
+            "5分足", "5m", 60, CONFIG["CHUNK_5M"], all_signals, daily_stats
+        )
 
 if __name__ == "__main__":
     main()
