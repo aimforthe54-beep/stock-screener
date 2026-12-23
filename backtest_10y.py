@@ -1,6 +1,6 @@
 # ==============================================================================
-# backtest_topix_regime_exit.py [Part 1 / 5]
-# 3本体制「TOPIX(1306.T) MA5/MA25 地合い別 出口切替検証」（1h 730d ＆ 5m 60d）
+# backtest_topix_overheat.py [Part 1 / 5]
+# 3本体制「TOPIX(1306.T) 上昇配列 ＋ BB/エンベロープ過熱キャップ検証」
 # ==============================================================================
 import datetime
 import io
@@ -51,14 +51,14 @@ BT_CONFIG = {
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 JPX_BASE = "https://" + ".".join(["www", "jpx", "co", "jp"])
 
-# 比較するTOPIX地合い別出口切替バリエーション
-REGIME_VARIANTS = [
-    ("always_base",   "0. 現行ベース固定（常に+3%利確 / 10日満期）"),
-    ("always_m4",     "T1. M4固定（常に5日+0.5%切＋2.5%追従）"),
-    ("tpx_above25",   "T2. TOPIX終値>MA25ならM4 / それ以外は現行"),
-    ("tpx_gc5_25",    "T3. TOPIX MA5>MA25ならM4 / それ以外は現行"),
-    ("tpx_perfect",   "T4. TOPIX終値>MA5>MA25ならM4 / それ以外現行"),
-    ("tpx_perf_slp",  "T5. TOPIX終値>MA5>MA25+25上向ならM4/他現行"),
+OVERHEAT_VARIANTS = [
+    ("always_base", "0. 現行ベース固定（常に+3%利確 / 10日満期）"),
+    ("t4_no_cap",   "T4. 上昇配列のみ（過熱上限なし / 前回ベスト）"),
+    ("o1_bb20",     "O1. T4 ＋ BB+2.0σ未満（+2σ超えは+3%利確）"),
+    ("o2_bb15",     "O2. T4 ＋ BB+1.5σ未満（+1.5σ超えは+3%利確）"),
+    ("o3_env5",     "O3. T4 ＋ 25MAエンベロープ+5.0%未満"),
+    ("o4_env4",     "O4. T4 ＋ 25MAエンベロープ+4.0%未満"),
+    ("o5_env3",     "O5. T4 ＋ 25MAエンベロープ+3.0%未満"),
 ]
 
 def round_to_tse_tick(price: float, mode: str = "floor") -> float:
@@ -173,10 +173,10 @@ def get_prime_tickers() -> dict[str, str]:
         print(f"[Error] 銘柄取得失敗: {e}")
         return {}
 # ==============================================================================
-# backtest_topix_regime_exit.py [Part 2 / 5]
+# backtest_topix_overheat.py [Part 2 / 5]
 # ==============================================================================
-def fetch_topix_ma_regime(period_str: str) -> dict[datetime.date, dict[str, bool]]:
-    """TOPIX連動ETF(1306.T)のMA5・MA25配列を日次で計算"""
+def fetch_topix_overheat_regime(period_str: str) -> dict[datetime.date, dict[str, bool]]:
+    """TOPIX連動ETF(1306.T)のMA5/MA25配列 ＋ BB(20日) ＋ 25MAエンベロープを日次計算"""
     tpx_map: dict[datetime.date, dict[str, bool]] = {}
     try:
         raw = yf.download("1306.T", period=period_str, interval="1d", progress=False)
@@ -185,26 +185,32 @@ def fetch_topix_ma_regime(period_str: str) -> dict[datetime.date, dict[str, bool
             return tpx_map
         cl = df["Close"]
         ma5 = cl.rolling(5).mean()
+        ma20 = cl.rolling(20).mean()
+        std20 = cl.rolling(20).std()
         ma25 = cl.rolling(25).mean()
-        ma25_slope = ma25.diff()
+
+        bb_20 = ma20 + std20 * 2.0
+        bb_15 = ma20 + std20 * 1.5
+        kairi_25 = ((cl - ma25) / ma25) * 100.0
 
         for ts in df.index:
             d = ts.date()
             c_val = float(cl.loc[ts])
             m5_val = float(ma5.loc[ts]) if pd.notna(ma5.loc[ts]) else c_val
             m25_val = float(ma25.loc[ts]) if pd.notna(ma25.loc[ts]) else c_val
-            slp_val = float(ma25_slope.loc[ts]) if pd.notna(ma25_slope.loc[ts]) else 0.0
+            bb20_val = float(bb_20.loc[ts]) if pd.notna(bb_20.loc[ts]) else 999999.0
+            bb15_val = float(bb_15.loc[ts]) if pd.notna(bb_15.loc[ts]) else 999999.0
+            k25_val = float(kairi_25.loc[ts]) if pd.notna(kairi_25.loc[ts]) else 0.0
 
-            above25 = c_val > m25_val
-            gc5_25 = m5_val > m25_val
             perfect = (c_val > m5_val) and (m5_val > m25_val)
-            perf_slp = perfect and (slp_val > 0)
 
             tpx_map[d] = {
-                "above25": above25,
-                "gc5_25": gc5_25,
-                "perfect": perfect,
-                "perf_slp": perf_slp,
+                "t4_no_cap": perfect,
+                "o1_bb20": perfect and (c_val < bb20_val),
+                "o2_bb15": perfect and (c_val < bb15_val),
+                "o3_env5": perfect and (k25_val < 5.0),
+                "o4_env4": perfect and (k25_val < 4.0),
+                "o5_env3": perfect and (k25_val < 3.0),
             }
     except Exception as e:
         print(f"[Warn] TOPIX(1306.T)取得失敗: {e}")
@@ -254,7 +260,6 @@ def resolve_base_and_m4_for_signal(
     sl: float,
     rng: random.Random,
 ) -> dict[str, dict[str, Any]] | None:
-    """同一の約定に対して『現行ベース(base)』と『M4(m4)』の2種類の出口結果を算出"""
     if df_intra is None or df_intra.empty:
         return None
 
@@ -406,7 +411,7 @@ def resolve_base_and_m4_for_signal(
 
     return outcomes
 # ==============================================================================
-# backtest_topix_regime_exit.py [Part 3 / 5]
+# backtest_topix_overheat.py [Part 3 / 5]
 # ==============================================================================
 def extract_raw_candidates(
     code: str,
@@ -578,16 +583,16 @@ def extract_raw_candidates(
 
     return raw_signals
 # ==============================================================================
-# backtest_topix_regime_exit.py [Part 4 / 5]
+# backtest_topix_overheat.py [Part 4 / 5]
 # ==============================================================================
-def run_simulation_for_regime_switch(
+def run_simulation_for_overheat(
     raw_signals: list[dict[str, Any]],
     resolved_map: dict[tuple[str, Any, str], dict[str, dict[str, Any]]],
     pre_panic_by_date: dict[Any, int],
     dsc_count_by_date: dict[Any, int],
     median_vr_map: dict[datetime.date, float],
     tpx_regime_map: dict[datetime.date, dict[str, bool]],
-    regime_key: str,
+    variant_key: str,
 ) -> dict[str, Any]:
     prio_map = {"dsc": 1, "ma25": 2, "rsi": 3}
     filtered_sigs = []
@@ -612,22 +617,9 @@ def run_simulation_for_regime_switch(
         if not exit_dict:
             continue
 
-        # シグナル日引け時点のTOPIX(1306.T) MA5/MA25配列で出口モードを選択
         sig_d = s["signal_date"].date()
-        tpx = tpx_regime_map.get(sig_d, {"above25": False, "gc5_25": False, "perfect": False, "perf_slp": False})
-
-        if regime_key == "always_m4":
-            use_m4 = True
-        elif regime_key == "tpx_above25":
-            use_m4 = tpx["above25"]
-        elif regime_key == "tpx_gc5_25":
-            use_m4 = tpx["gc5_25"]
-        elif regime_key == "tpx_perfect":
-            use_m4 = tpx["perfect"]
-        elif regime_key == "tpx_perf_slp":
-            use_m4 = tpx["perf_slp"]
-        else:
-            use_m4 = False
+        tpx = tpx_regime_map.get(sig_d, {})
+        use_m4 = False if variant_key == "always_base" else bool(tpx.get(variant_key, False))
 
         chosen_mode = "m4" if use_m4 else "base"
         outcome = exit_dict[chosen_mode]
@@ -744,9 +736,9 @@ def run_simulation_for_regime_switch(
         "rsi_str": strat_summary["rsi"],
     }
 # ==============================================================================
-# backtest_topix_regime_exit.py [Part 5 / 5]
+# backtest_topix_overheat.py [Part 5 / 5]
 # ==============================================================================
-def evaluate_timeframe_topix(
+def evaluate_timeframe_overheat(
     tf_label: str,
     period_str: str,
     interval_str: str,
@@ -765,7 +757,7 @@ def evaluate_timeframe_topix(
     sub_signals = [s for s in raw_signals if s["signal_date"].date() >= cutoff_d]
     target_codes = sorted({s["ticker"] for s in sub_signals})
 
-    print(f"直近{days_back}日「{tf_label}」TOPIX MA5/MA25別出口切替検証（対象: {len(target_codes)}銘柄）-> データ取得中...")
+    print(f"直近{days_back}日「{tf_label}」TOPIX過熱キャップ検証（対象: {len(target_codes)}銘柄）-> データ取得中...")
 
     chunk_sz = 150 if interval_str == "1h" else 50
     intra_map = fetch_intraday_data(target_codes, period_str, interval_str, chunk_size=chunk_sz)
@@ -787,7 +779,7 @@ def evaluate_timeframe_topix(
                 resolved_map[(ticker, s["signal_date"], st_key)] = exit_dict
 
     print("=" * 134)
-    print(f"■ {tf_label}({days_back}日)：TOPIX(1306.T) MA5/MA25 地合い別 出口切替比較（3本体制）")
+    print(f"■ {tf_label}({days_back}日)：TOPIX(1306.T) 上昇配列 ＋ BB/エンベロープ過熱キャップ比較")
     print("=" * 134)
     print("【全体ポートフォリオ成績（初期300万円・税引前/後）】")
     h1 = f"  {'パターン':<44} | {'総約定':>5} | {'全体勝率':>7} | {'PF':>5} | {'最大DD':>6} | {'税引前資産':>9} | {'総損益':>8} | {'税引後資産':>9}"
@@ -795,20 +787,20 @@ def evaluate_timeframe_topix(
     print("  " + "-" * (len(h1) + 12))
 
     variant_results: list[tuple[str, dict[str, Any]]] = []
-    for r_key, r_label in REGIME_VARIANTS:
-        res = run_simulation_for_regime_switch(
+    for v_key, v_label in OVERHEAT_VARIANTS:
+        res = run_simulation_for_overheat(
             sub_signals,
             resolved_map,
             pre_panic_by_date,
             dsc_count_by_date,
             median_vr_map,
             tpx_regime_map,
-            r_key,
+            v_key,
         )
-        variant_results.append((r_label, res))
+        variant_results.append((v_label, res))
         pnl_man = (res["final_gross"] - 3_000_000) / 10000
         print(
-            f"  {r_label:<44} | {res['total_trades']:>4}回 | {res['win_rate']:>6.1f}% | "
+            f"  {v_label:<44} | {res['total_trades']:>4}回 | {res['win_rate']:>6.1f}% | "
             f"{res['pf']:>5.2f} | {res['max_dd']:>5.1f}% | {res['final_gross']/10000:>7.1f}万 | "
             f"{pnl_man:>+6.1f}万 | {res['final_net']/10000:>7.1f}万"
         )
@@ -817,9 +809,9 @@ def evaluate_timeframe_topix(
     h2 = f"  {'パターン':<44} | {'M4適用率':>8} | {'DSC損益(回数)':>14} | {'MA25損益(回数)':>14} | {'RSI損益(回数)':>14}"
     print(h2)
     print("  " + "-" * (len(h2) + 8))
-    for r_label, res in variant_results:
+    for v_label, res in variant_results:
         print(
-            f"  {r_label:<44} | {res['m4_ratio']:>7.1f}% | "
+            f"  {v_label:<44} | {res['m4_ratio']:>7.1f}% | "
             f"{res['dsc_str']:>14} | {res['ma25_str']:>14} | {res['rsi_str']:>14}"
         )
     print("=" * 134)
@@ -830,7 +822,7 @@ def main() -> None:
     tickers = get_prime_tickers()
     codes = list(tickers.keys())
 
-    tpx_regime_map = fetch_topix_ma_regime(BT_CONFIG["DAILY_PERIOD"])
+    tpx_regime_map = fetch_topix_overheat_regime(BT_CONFIG["DAILY_PERIOD"])
     daily_map: dict[str, pd.DataFrame] = {}
 
     for i in range(0, len(codes), BT_CONFIG["CHUNK_SIZE"]):
@@ -871,12 +863,12 @@ def main() -> None:
         d: float(np.median(vrs)) for d, vrs in vol_ratios_by_date.items() if vrs
     }
 
-    evaluate_timeframe_topix(
+    evaluate_timeframe_overheat(
         "1時間足", "730d", "1h", 730,
         daily_map, raw_signals, pre_panic_by_date, dsc_count_by_date, median_vr_map, tpx_regime_map
     )
 
-    evaluate_timeframe_topix(
+    evaluate_timeframe_overheat(
         "5分足", "60d", "5m", 60,
         daily_map, raw_signals, pre_panic_by_date, dsc_count_by_date, median_vr_map, tpx_regime_map
     )
@@ -885,4 +877,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
