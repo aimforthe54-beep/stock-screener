@@ -2,8 +2,9 @@ name: Daily Stock Screener
 
 on:
   schedule:
-    # 月〜金の16:00（日本時間）に自動実行（UTC 07:00 月〜金）
-    - cron: "0 7 * * 1-5"
+    # 月〜金の18:00（日本時間）に自動実行（UTC 09:00 月〜金）
+    # ※16:00時点ではYahoo Financeの一部銘柄の終値反映が遅れるため18:00に設定
+    - cron: "0 9 * * 1-5"
   workflow_dispatch:
 
 permissions:
@@ -35,6 +36,9 @@ jobs:
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@https://github.com"
             git add screening_log.csv
-            git diff --staged --quiet || git commit -m "Update screening_log.csv"
-            git push
+            if ! git diff --staged --quiet; then
+              git commit -m "Update screening_log.csv [skip ci]"
+              git pull --rebase
+              git push
+            fi
           fi
