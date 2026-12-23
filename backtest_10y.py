@@ -1,6 +1,6 @@
 # ==============================================================================
-# backtest_1h_fillrate.py [Part 1 / 5]
-# 直近730日「1時間足」比較検証（同値指値 約定率20%モデル）
+# backtest_1h_rr_compare.py [Part 1 / 5]
+# 直近730日「1時間足」比較検証（MIN_RR_DIRECT: 1.30 vs 1.50）
 # ==============================================================================
 import datetime
 import io
@@ -20,8 +20,6 @@ for pkg in ("openpyxl", "xlrd", "matplotlib"):
 
 import matplotlib
 matplotlib.use("Agg")
-import matplotlib.dates as mdates
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import requests
@@ -41,18 +39,18 @@ BT_CONFIG = {
     "MAX_DAILY_GAIN": 3.5,
     "MAX_DROP_30D_HIGH": -10.0,
     "MIN_RR_LIMIT": 1.35,
-    "MIN_RR_DIRECT": 1.30,
+    "MIN_RR_DIRECT_BASE": 1.30,  # 現行閾値
+    "MIN_RR_DIRECT_HIGH": 1.50,  # 引き上げ検証用閾値
     "MAX_GAP_UP_PCT": 1.5,
     "PANIC_ALERT_COUNT": 8,
     "PRE_PANIC_CRASH_COUNT": 15,
     "MAX_HOLD_DAYS": 10,
     "TAX_RATE": 0.20315,
     "CHUNK_SIZE": 500,
-    "TOUCH_FILL_PROB": 0.20,  # 安値==指値（同値タッチ）時の約定確率（20%）
-    "RANDOM_SEED": 42,        # 再現性確保用シード
+    "TOUCH_FILL_PROB": 0.20,
+    "RANDOM_SEED": 42,
 }
 
-WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 JPX_BASE = "https://" + "www." + "jpx.co.jp"
 
@@ -70,9 +68,7 @@ STRATEGY_LABELS = {
     "bb": "4位:BBスクイーズ(指値)",
 }
 
-
 def round_to_tse_tick(price: float) -> float:
-    """東証プライム（TOPIX500基準等）の代表的な呼値単位へ切り捨て丸め"""
     if price <= 3000:
         tick = 1.0
     elif price <= 5000:
@@ -83,7 +79,6 @@ def round_to_tse_tick(price: float) -> float:
         tick = 50.0
     return math.floor(price / tick) * tick
 
-
 def is_major_sq_week(target_date: datetime.date) -> bool:
     if target_date.month not in (3, 6, 9, 12):
         return False
@@ -91,7 +86,6 @@ def is_major_sq_week(target_date: datetime.date) -> bool:
     days_to_fri = (4 - first_day.weekday()) % 7
     second_fri = 1 + days_to_fri + 7
     return (second_fri - 2) <= target_date.day <= second_fri
-
 
 def get_backtest_regime(
     target_date: datetime.date,
@@ -125,7 +119,6 @@ def get_backtest_regime(
         "restrict_bb": restrict_bb,
     }
 
-
 def get_prime_tickers() -> dict[str, str]:
     try:
         url = f"{JPX_BASE}/markets/statistics-equities/misc/01.html"
@@ -155,7 +148,7 @@ def get_prime_tickers() -> dict[str, str]:
         print(f"[Error] 銘柄取得失敗: {e}")
         return {}
 # ==============================================================================
-# backtest_1h_fillrate.py [Part 2 / 5]
+# backtest_1h_rr_compare.py [Part 2 / 5]
 # ==============================================================================
 def fetch_intraday_data(codes: list[str]) -> dict[str, pd.DataFrame]:
     intraday_map: dict[str, pd.DataFrame] = {}
@@ -190,7 +183,6 @@ def fetch_intraday_data(codes: list[str]) -> dict[str, pd.DataFrame]:
         time.sleep(0.5)
     return intraday_map
 
-
 def simulate_trade_outcome_intraday(
     df_daily: pd.DataFrame,
     df_intra: pd.DataFrame | None,
@@ -201,7 +193,6 @@ def simulate_trade_outcome_intraday(
     limit_buy: float,
     sl: float,
     rng: random.Random,
-    stats: dict[str, int],
 ) -> dict[str, Any] | None:
     if df_intra is None or df_intra.empty:
         return None
@@ -236,21 +227,16 @@ def simulate_trade_outcome_intraday(
             if ts == day1_bars.index[0] and b_open <= sl:
                 return None
 
-            # 1) 始値または安値が指値を明確に下抜けた場合 -> 100%約定
             if b_open <= tick_limit or b_low < tick_limit - 1e-6:
                 actual_entry = min(b_open, tick_limit)
                 entry_time = ts
                 break
-            # 2) 安値が指値と完全同値タッチ（b_low == tick_limit） -> 20%の確率で約定
             elif abs(b_low - tick_limit) <= 1e-6:
-                stats["touch_events"] += 1
                 if rng.random() < BT_CONFIG["TOUCH_FILL_PROB"]:
-                    stats["touch_filled"] += 1
                     actual_entry = tick_limit
                     entry_time = ts
                     break
                 else:
-                    stats["touch_missed"] += 1
                     continue
         else:
             max_allowed_open = c_now * (1.0 + BT_CONFIG["MAX_GAP_UP_PCT"] / 100.0)
@@ -307,7 +293,7 @@ def simulate_trade_outcome_intraday(
         "ret_pct": ret_pct,
     }
 # ==============================================================================
-# backtest_1h_fillrate.py [Part 3 / 5]
+# backtest_1h_rr_compare.py [Part 3 / 5]
 # ==============================================================================
 def extract_raw_candidates(
     code: str,
@@ -418,6 +404,7 @@ def extract_raw_candidates(
         rr_direct = (tp_direct - c_now) / (c_now - sl_direct)
         rr_dsc = (tp_dsc - c_now) / (c_now - sl_dsc)
 
+        # RR=1.30基準と1.50基準の差を比較するため、最低ライン1.30で抽出してrrを保持
         candidates: list[tuple[str, str, float, float, float]] = []
 
         if (
@@ -463,7 +450,7 @@ def extract_raw_candidates(
             if (
                 m75 > m75_prev and m25 > m75 and r_prev <= 42.0 and r_now > r_prev
                 and drop_from_30d >= BT_CONFIG["MAX_DROP_30D_HIGH"]
-                and c_now > o_now and is_rebound and rr_direct >= BT_CONFIG["MIN_RR_DIRECT"]
+                and c_now > o_now and is_rebound and rr_direct >= BT_CONFIG["MIN_RR_DIRECT_BASE"]
             ):
                 candidates.append(("rsi", "direct", c_now, sl_direct, rr_direct))
 
@@ -477,59 +464,74 @@ def extract_raw_candidates(
             ):
                 candidates.append(("bb", "limit", limit_buy, sl_limit, rr_limit))
 
+        # 同日にrsiとbbが両方ヒットし、rsiがRR=1.3〜1.49で弾かれた場合にbbへフォールバックできるよう全候補保持
         if candidates:
             candidates.sort(key=lambda x: STRATEGY_PRIORITY[x[0]])
-            st_key, mode, lb, sl_p, rr_val = candidates[0]
             raw_signals.append({
                 "ticker": code,
                 "code": short_code,
                 "name": name,
-                "strategy": st_key,
                 "signal_date": d_key,
                 "sig_idx": i,
-                "mode": mode,
                 "c_now": c_now,
-                "limit_buy": lb,
-                "sl": sl_p,
-                "rr": rr_val,
                 "vol_ratio": vol_ratio,
+                "candidates": candidates,
             })
 
     return raw_signals
 # ==============================================================================
-# backtest_1h_fillrate.py [Part 4 / 5]
+# backtest_1h_rr_compare.py [Part 4 / 5]
 # ==============================================================================
 def run_simulation_intraday(
-    all_signals: list[dict[str, Any]],
+    resolved_signals: list[dict[str, Any]],
     pre_panic_by_date: dict[Any, int],
     dsc_count_by_date: dict[Any, int],
     median_vr_map: dict[datetime.date, float],
-    use_regime: bool = True,
+    min_rr_direct: float,
 ) -> dict[str, Any]:
-    if not all_signals:
+    if not resolved_signals:
         return {}
 
     filtered_sigs = []
     skipped_by_guard = 0
     skipped_by_regime_bb = 0
+    skipped_by_rr = 0
 
-    for s in all_signals:
-        if s["strategy"] == "dsc":
+    for s in resolved_signals:
+        # 指定された min_rr_direct で採用候補を選択
+        valid_cands = [
+            c for c in s["resolved_candidates"]
+            if not (c["strategy"] == "rsi" and c["rr"] < min_rr_direct)
+        ]
+        if not valid_cands:
+            skipped_by_rr += 1
+            continue
+
+        chosen = valid_cands[0]
+
+        if chosen["strategy"] == "dsc":
             if dsc_count_by_date.get(s["signal_date"], 0) < BT_CONFIG["PANIC_ALERT_COUNT"]:
                 continue
-        if s["strategy"] != "dsc":
+        if chosen["strategy"] != "dsc":
             if pre_panic_by_date.get(s["signal_date"], 0) >= BT_CONFIG["PRE_PANIC_CRASH_COUNT"]:
                 skipped_by_guard += 1
                 continue
 
         sig_d = s["signal_date"].date()
-        if use_regime and s["strategy"] == "bb":
+        if chosen["strategy"] == "bb":
             regime = get_backtest_regime(sig_d, median_vr_map.get(sig_d))
             if regime["restrict_bb"]:
                 skipped_by_regime_bb += 1
                 continue
 
-        filtered_sigs.append(s)
+        filtered_sigs.append({
+            "ticker": s["ticker"],
+            "code": s["code"],
+            "name": s["name"],
+            "signal_date": s["signal_date"],
+            "vol_ratio": s["vol_ratio"],
+            **chosen,
+        })
 
     sorted_sigs = sorted(
         filtered_sigs,
@@ -550,28 +552,22 @@ def run_simulation_intraday(
 
     active_positions: list[dict[str, Any]] = []
     executed_trades: list[dict[str, Any]] = []
-    daily_history: list[dict[str, Any]] = []
 
     peak_equity = cash
     max_dd_pct = 0.0
 
     for current_date in all_dates:
         remaining = []
-        day_pnl = {"dsc": 0.0, "ma25": 0.0, "rsi": 0.0, "bb": 0.0}
-        day_buys: list[str] = []
-
         for pos in active_positions:
             if pos["exit_date"] <= current_date:
                 gross_pnl = pos["invested"] * (pos["ret_pct"] / 100.0)
                 cash += pos["invested"] + gross_pnl
-                st = pos["strategy"]
-                day_pnl[st] += gross_pnl / 10000.0
                 executed_trades.append({**pos, "gross_pnl": gross_pnl})
             else:
                 remaining.append(pos)
         active_positions = remaining
 
-        if use_regime and current_date in sigs_by_entry:
+        if current_date in sigs_by_entry:
             sig_d = sigs_by_entry[current_date][0]["signal_date"].date()
             max_pos = get_backtest_regime(sig_d, median_vr_map.get(sig_d))["max_slots"]
         else:
@@ -591,7 +587,6 @@ def run_simulation_intraday(
                 if lots >= 1:
                     invested = lots * unit_cost
                     cash -= invested
-                    day_buys.append(sig["strategy"])
                     active_positions.append({**sig, "lots": lots, "invested": invested})
 
         current_equity = cash + sum(p["invested"] for p in active_positions)
@@ -600,17 +595,6 @@ def run_simulation_intraday(
         dd = ((current_equity - peak_equity) / peak_equity) * 100
         if dd < max_dd_pct:
             max_dd_pct = dd
-
-        daily_history.append({
-            "date": current_date,
-            "equity_man": current_equity / 10000.0,
-            "dd_pct": dd,
-            "pnl_dsc": day_pnl["dsc"],
-            "pnl_ma25": day_pnl["ma25"],
-            "pnl_rsi": day_pnl["rsi"],
-            "pnl_bb": day_pnl["bb"],
-            "buys": day_buys,
-        })
 
     for pos in active_positions:
         gross_pnl = pos["invested"] * (pos["ret_pct"] / 100.0)
@@ -644,6 +628,7 @@ def run_simulation_intraday(
 
     return {
         "executed_count": len(executed_trades),
+        "skipped_by_rr": skipped_by_rr,
         "skipped_by_guard": skipped_by_guard,
         "skipped_by_regime_bb": skipped_by_regime_bb,
         "win_rate": win_rate,
@@ -654,9 +639,7 @@ def run_simulation_intraday(
         "final_net": final_net,
         "max_dd_pct": max_dd_pct,
         "by_strategy": by_strategy,
-        "history": daily_history,
     }
-
 
 def print_summary(title: str, res: dict[str, Any]) -> None:
     print("=" * 72)
@@ -665,22 +648,21 @@ def print_summary(title: str, res: dict[str, Any]) -> None:
     if not res:
         print("・約定なし")
         return
-    print(f"・実約定数：{res['executed_count']:,}回（予兆回避：{res['skipped_by_guard']}回 / 制限BB除外：{res['skipped_by_regime_bb']}件）")
+    print(f"・実約定数：{res['executed_count']:,}回（RR不足除外：{res['skipped_by_rr']}件 / 予兆回避：{res['skipped_by_guard']}回）")
     print(f"・全体勝率：{res['win_rate']:.1f}%（平均勝ち:{res['avg_win']:+.2f}% / 平均負け:{res['avg_loss']:+.2f}% / PF:{res['pf']:.2f}）")
     print(f"・最大ドローダウン：{res['max_dd_pct']:.1f}%")
     print(f"・最終資産（税引前）：{res['final_gross']/10000:,.1f}万円（損益: {(res['final_gross']-3000000)/10000:+.1f}万円）")
     print(f"・最終資産（税引後）：{res['final_net']/10000:,.1f}万円")
-    print("\n【戦略別パフォーマンス内訳（1時間足・同値約定率20%ベース）】")
+    print("\n【戦略別パフォーマンス内訳（1時間足・取引制限あり・同値約定20%）】")
     for k, st in res["by_strategy"].items():
         print(f"  - {STRATEGY_LABELS[k]:<26}：約定 {st['count']:>4}回 / 勝率 {st['win_rate']:>5.1f}% / 損益 {st['pnl']/10000:>+7.1f}万円")
     print("=" * 72 + "\n")
 # ==============================================================================
-# backtest_1h_fillrate.py [Part 5 / 5]
+# backtest_1h_rr_compare.py [Part 5 / 5]
 # ==============================================================================
 def main() -> None:
     t0 = time.time()
     rng = random.Random(BT_CONFIG["RANDOM_SEED"])
-    touch_stats = {"touch_events": 0, "touch_filled": 0, "touch_missed": 0}
 
     tickers = get_prime_tickers()
     if not tickers:
@@ -734,46 +716,52 @@ def main() -> None:
         raw_signals.extend(sigs)
 
     target_codes = sorted(list({s["ticker"] for s in raw_signals}))
-    print(f"直近730日「1時間足」検証（候補: {len(raw_signals)}件 / 対象: {len(target_codes)}銘柄）-> 1時間足取得中...")
+    print(f"直近730日「1時間足」RR閾値比較（候補: {len(raw_signals)}件 / 対象: {len(target_codes)}銘柄）-> 1時間足取得中...")
     intraday_map = fetch_intraday_data(target_codes)
 
     resolved_signals: list[dict[str, Any]] = []
     for s in raw_signals:
-        outcome = simulate_trade_outcome_intraday(
-            daily_map[s["ticker"]],
-            intraday_map.get(s["ticker"]),
-            s["sig_idx"],
-            s["strategy"],
-            s["mode"],
-            s["c_now"],
-            s["limit_buy"],
-            s["sl"],
-            rng,
-            touch_stats,
-        )
-        if outcome:
-            resolved_signals.append({**s, **outcome})
+        res_cands = []
+        for st_key, mode, lb, sl_p, rr_val in s["candidates"]:
+            outcome = simulate_trade_outcome_intraday(
+                daily_map[s["ticker"]],
+                intraday_map.get(s["ticker"]),
+                s["sig_idx"],
+                st_key,
+                mode,
+                s["c_now"],
+                lb,
+                sl_p,
+                rng,
+            )
+            if outcome:
+                res_cands.append({
+                    "strategy": st_key,
+                    "mode": mode,
+                    "limit_buy": lb,
+                    "sl": sl_p,
+                    "rr": rr_val,
+                    **outcome,
+                })
+        if res_cands:
+            resolved_signals.append({**s, "resolved_candidates": res_cands})
 
     median_vr_map = {
         d: float(np.median(vrs)) for d, vrs in vol_ratios_by_date.items() if vrs
     }
 
-    print(
-        f"【同値タッチ指値（安値==指値）判定内訳】"
-        f"発生: {touch_stats['touch_events']}回 / 約定(20%): {touch_stats['touch_filled']}回 / 見送り: {touch_stats['touch_missed']}回\n"
+    res_130 = run_simulation_intraday(
+        resolved_signals, pre_panic_by_date, dsc_count_by_date, median_vr_map,
+        min_rr_direct=BT_CONFIG["MIN_RR_DIRECT_BASE"],
+    )
+    res_150 = run_simulation_intraday(
+        resolved_signals, pre_panic_by_date, dsc_count_by_date, median_vr_map,
+        min_rr_direct=BT_CONFIG["MIN_RR_DIRECT_HIGH"],
     )
 
-    res_no_reg = run_simulation_intraday(
-        resolved_signals, pre_panic_by_date, dsc_count_by_date, median_vr_map, use_regime=False
-    )
-    res_with_reg = run_simulation_intraday(
-        resolved_signals, pre_panic_by_date, dsc_count_by_date, median_vr_map, use_regime=True
-    )
-
-    print_summary("① 最強ベース改（制限なし・最大3枠・同値約定20%）", res_no_reg)
-    print_summary("② 最強ベース改 ＋ 取引制限モード（同値約定20%）", res_with_reg)
+    print_summary("① 現行モデル（MIN_RR_DIRECT = 1.30 / 取引制限ON / 同値20%）", res_130)
+    print_summary("② RR厳格化モデル（MIN_RR_DIRECT = 1.50 / 取引制限ON / 同値20%）", res_150)
     print(f"完了時間: {time.time() - t0:.1f}秒")
-
 
 if __name__ == "__main__":
     main()
