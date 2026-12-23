@@ -1,3 +1,7 @@
+# ==============================================================================
+# screen_prod_3strategies.py [Part 1 / 5]
+# 本番用スクリーニングスクリプト（3本体制：DSC・MA25・RSI / BB常時OFF）
+# ==============================================================================
 import csv
 import datetime
 import io
@@ -17,6 +21,7 @@ for pkg in ("openpyxl", "xlrd", "jpholiday"):
         subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", pkg])
 
 import jpholiday
+import numpy as np
 import pandas as pd
 import requests
 import yfinance as yf
@@ -45,7 +50,7 @@ CONFIG = {
     "DISCORD_MAX_LEN": 1900,
     "LOG_CSV_PATH": "screening_log.csv",
     "ALLOW_DUPLICATE_SIGNALS": False,
-    "THIN_MARKET_BB_MIN_TURNOVER": None,
+    "ENABLE_BB": False,
 }
 
 WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
@@ -104,43 +109,38 @@ def get_auto_market_regime(
     m, d = target_date.month, target_date.day
     reasons: list[str] = []
     max_slots = 3
-    restrict_bb = False
 
     if (m == 12 and 23 <= d <= 25) or (m == 1 and 4 <= d <= 5):
         reasons.append("年末年始の薄商い・リバランス期")
         max_slots = min(max_slots, 2)
-        restrict_bb = True
     elif m == 12 and 26 <= d <= 30:
         reasons.append("年末最終週〜大納会（超薄商い・年越し警戒）")
         max_slots = min(max_slots, 1)
-        restrict_bb = True
     elif (m == 4 and d >= 28) or (m == 5 and d <= 6) or (m == 8 and 11 <= d <= 16):
         reasons.append("大型連休・お盆の薄商い期間")
         max_slots = min(max_slots, 2)
-        restrict_bb = True
 
     if is_major_sq_week(target_date):
         reasons.append("メジャーSQ週（乱高下警戒）")
         max_slots = min(max_slots, 2)
-        restrict_bb = True
 
     events = fetch_today_market_events(target_date)
     if events:
         reasons.append(f"重要イベント検知({','.join(events)})")
         max_slots = min(max_slots, 2)
-        restrict_bb = True
 
     if median_vol_ratio is not None and median_vol_ratio <= 0.75:
         reasons.append(f"市場全体の出来高減少(中央値{median_vol_ratio:.2f}倍)")
         max_slots = min(max_slots, 2)
-        restrict_bb = True
 
     return {
         "is_restricted": len(reasons) > 0,
         "reason": " / ".join(reasons) if reasons else "通常相場",
         "max_slots": max_slots,
-        "restrict_bb": restrict_bb,
     }
+# ==============================================================================
+# screen_prod_3strategies.py [Part 2 / 5]
+# ==============================================================================
 def get_nikkei_status() -> tuple[str, float]:
     try:
         nk = yf.download("^N225", period="3mo", progress=False)
@@ -253,7 +253,9 @@ def get_margin_data() -> tuple[dict[str, float], dict[str, float]]:
     except Exception as e:
         print(f"[Error] 信用残取得失敗: {e}")
         return {}, {}
-
+# ==============================================================================
+# screen_prod_3strategies.py [Part 3 / 5]
+# ==============================================================================
 def is_perfect_order(df: pd.DataFrame, reverse: bool = False) -> bool:
     if len(df) < 76:
         return False
@@ -276,6 +278,7 @@ def is_perfect_order(df: pd.DataFrame, reverse: bool = False) -> bool:
         and (ma25.iloc[-1] < ma25.iloc[-2])
         and (ma75.iloc[-1] < ma75.iloc[-2])
     )
+
 def calc_indicators(
     df: pd.DataFrame,
     curr_buy: float | None,
@@ -414,6 +417,9 @@ def calc_indicators(
         "rsi_now": float(rsi.iloc[-1]) if pd.notna(rsi.iloc[-1]) else 50.0,
         "rsi_prev": float(rsi.iloc[-2]) if pd.notna(rsi.iloc[-2]) else 50.0,
     }
+# ==============================================================================
+# screen_prod_3strategies.py [Part 4 / 5]
+# ==============================================================================
 def format_trade_guide(ind: dict[str, Any], mode: str = "direct") -> tuple[str, float, float]:
     cl = ind["close"]
 
@@ -526,7 +532,8 @@ def check_core_pullback_strategies(
             matched.append(("rsi", {"sort": vol_sort, "code": ind["code"], "text": text, "ind": ind_copy, "sub_tags": []}))
 
     if (
-        pd.notna(ind["bb_width_q30"])
+        CONFIG.get("ENABLE_BB", False)
+        and pd.notna(ind["bb_width_q30"])
         and ind["bb_width_now"] <= ind["bb_width_q30"]
         and ind["macd_now"] > ind["macd_sig_now"]
         and ind["macd_now"] > ind["macd_prev"]
@@ -602,6 +609,9 @@ def analyze_stock(
         return
 
     check_core_pullback_strategies(ind, label, tag, vol_sort, results)
+# ==============================================================================
+# screen_prod_3strategies.py [Part 5 / 5]
+# ==============================================================================
 def fetch_earnings_warning(short_code: str) -> str:
     try:
         t = yf.Ticker(f"{short_code}.T")
@@ -642,7 +652,7 @@ def enrich_and_save_csv(results: dict[str, list[dict[str, Any]]]) -> dict[str, s
         "dsc": "ディープセリクラ(成行)",
         "ma25": "新MA25押し目(指値)",
         "rsi": "RSI押し目(成行)",
-        "bb": "BBスクイーズ(RSI45-65)",
+        "bb": "BBスクイーズ(指値)",
     }
 
     with open(CONFIG["LOG_CSV_PATH"], "a", newline="", encoding="utf-8-sig") as f:
@@ -707,82 +717,58 @@ def post_discord_with_retry(content: str) -> None:
                 time.sleep(retry_after + 0.5)
                 continue
             res.raise_for_status()
+            time.sleep(0.6)
             return
         except Exception as e:
-            if attempt == 2:
-                print(f"[Error] Discord送信失敗: {e}")
+            print(f"[Warn] Discord送信リトライ({attempt+1}/3): {e}")
             time.sleep(1.5)
 
-def send_discord(sections: list[str]) -> None:
+def send_discord_chunks(messages: list[str]) -> None:
     if not WEBHOOK_URL:
-        print("\n\n".join(sections))
+        print("\n--- [Discord未設定のためコンソール出力] ---")
+        for m in messages:
+            print(m)
+            print("-" * 50)
         return
 
-    max_len = CONFIG["DISCORD_MAX_LEN"]
-    chunks: list[str] = []
-
-    for sec in sections:
-        if len(sec) <= max_len:
-            chunks.append(sec)
+    buf = ""
+    for block in messages:
+        if len(buf) + len(block) + 2 > CONFIG["DISCORD_MAX_LEN"]:
+            if buf:
+                post_discord_with_retry(buf)
+                buf = ""
+        if len(block) > CONFIG["DISCORD_MAX_LEN"]:
+            for line in block.splitlines():
+                if len(buf) + len(line) + 1 > CONFIG["DISCORD_MAX_LEN"]:
+                    post_discord_with_retry(buf)
+                    buf = ""
+                buf += (line + "\n")
         else:
-            part = ""
-            for line in sec.split("\n"):
-                if len(part) + len(line) + 1 > max_len:
-                    chunks.append(part)
-                    part = line
-                else:
-                    part = f"{part}\n{line}" if part else line
-            if part:
-                chunks.append(part)
-
-    buffer = ""
-    for ch in chunks:
-        if len(buffer) + len(ch) + 2 > max_len:
-            post_discord_with_retry(buffer)
-            time.sleep(0.6)
-            buffer = ch
-        else:
-            buffer = f"{buffer}\n\n{ch}" if buffer else ch
-
-    if buffer:
-        post_discord_with_retry(buffer)
-
-def extract_ticker_df(data: pd.DataFrame, code: str) -> pd.DataFrame | None:
-    try:
-        if isinstance(data.columns, pd.MultiIndex):
-            if code in data.columns.get_level_values(0):
-                df = data[code].copy()
-            elif code in data.columns.get_level_values(1):
-                df = data.xs(code, axis=1, level=1).copy()
-            else:
-                return None
-        else:
-            df = data.copy()
-
-        req_cols = ["Open", "High", "Low", "Close", "Volume"]
-        if not all(c in df.columns for c in req_cols):
-            return None
-        return df[req_cols].dropna()
-    except Exception:
-        return None
+            buf += (block + "\n\n")
+    if buf.strip():
+        post_discord_with_retry(buf.strip())
 
 def main() -> None:
     today = jst_today()
     if is_market_holiday(today):
-        print(f"{today.isoformat()} は東証休場日（土日・祝日・年末年始）のためスキップします。")
+        print(f"{today} は休場日のためスキップします。")
         return
 
-    start_time = time.time()
+    next_td = get_next_trading_day(today)
     nk_status, _ = get_nikkei_status()
     tickers = get_prime_tickers()
     if not tickers:
-        print("銘柄リストが空のため終了します")
+        print("銘柄一覧が取得できませんでした。")
         return
 
     curr_m, prev_m = get_margin_data()
     codes = list(tickers.keys())
+
     results: dict[str, list[dict[str, Any]]] = {
-        k: [] for k in ("dsc", "ma25", "rsi", "bb")
+        "dsc": [],
+        "ma25": [],
+        "rsi": [],
+        "bb": [],
     }
     market_stats: dict[str, Any] = {
         "valid_count": 0,
@@ -792,96 +778,71 @@ def main() -> None:
         "vol_ratios": [],
     }
 
-    chunk_size = CONFIG["CHUNK_SIZE"]
-    for i in range(0, len(codes), chunk_size):
-        chunk = codes[i : i + chunk_size]
+    for i in range(0, len(codes), CONFIG["CHUNK_SIZE"]):
+        chunk = codes[i : i + CONFIG["CHUNK_SIZE"]]
         try:
             data = yf.download(
                 chunk,
                 period=CONFIG["HISTORY_PERIOD"],
+                interval="1d",
                 group_by="ticker",
                 threads=True,
                 progress=False,
             )
+            if data is None or data.empty:
+                continue
+            is_multi = isinstance(data.columns, pd.MultiIndex)
+            for code in chunk:
+                try:
+                    df = data[code].dropna() if is_multi else data.dropna()
+                    if not df.empty:
+                        analyze_stock(code, tickers[code], df, curr_m, prev_m, results, market_stats)
+                except Exception:
+                    continue
         except Exception as e:
-            print(f"[Warn] チャンク取得失敗 ({i}~): {e}")
-            continue
-
-        if data is None or data.empty:
-            continue
-
-        for code in chunk:
-            df = extract_ticker_df(data, code)
-            if df is not None and not df.empty:
-                analyze_stock(code, tickers[code], df, curr_m, prev_m, results, market_stats)
-
-    now_jst = datetime.datetime.now(JST)
-    trade_date = get_next_trading_day(today) if now_jst.hour >= 15 else today
+            print(f"[Warn] データ取得チャンクエラー: {e}")
+        time.sleep(0.5)
 
     vol_ratios = market_stats.get("vol_ratios", [])
-    median_vol_ratio = float(pd.Series(vol_ratios).median()) if vol_ratios else None
-    regime_rule = get_auto_market_regime(trade_date, median_vol_ratio)
-
-    bb_suppressed_count = 0
-    if regime_rule["restrict_bb"] and results.get("bb"):
-        orig_bb = results["bb"]
-        min_to = CONFIG.get("THIN_MARKET_BB_MIN_TURNOVER")
-        if min_to is None:
-            results["bb"] = []
-        else:
-            results["bb"] = [
-                item for item in orig_bb
-                if item["ind"]["turnover_oku"] * 100_000_000 >= min_to
-            ]
-        bb_suppressed_count = len(orig_bb) - len(results["bb"])
+    median_vr = float(np.median(vol_ratios)) if vol_ratios else None
+    regime = get_auto_market_regime(next_td, median_vr)
 
     enrich_and_save_csv(results)
 
-    if regime_rule["is_restricted"]:
-        bb_note = (
-            f"BBスクイーズ通知停止（{bb_suppressed_count}件除外）"
-            if CONFIG.get("THIN_MARKET_BB_MIN_TURNOVER") is None
-            else f"BBは売買代金{CONFIG['THIN_MARKET_BB_MIN_TURNOVER']/100_000_000:.0f}億以上のみ（{bb_suppressed_count}件除外）"
-        )
-        regime_banner = (
-            f"🚨 **【取引制限モード稼働中】**\n"
-            f"・理由：{regime_rule['reason']}\n"
-            f"・推奨最大保有枠：**{regime_rule['max_slots']}枠まで**（通常3枠）\n"
-            f"・フィルタ制限：{bb_note}"
-        )
-    else:
-        vol_med_str = f" / 出来高中央値:{median_vol_ratio:.2f}倍" if median_vol_ratio is not None else ""
-        regime_banner = f"✅ **【通常運転モード】** 推奨最大保有枠：**3枠**{vol_med_str}"
+    raw_dsc = market_stats["raw_dsc_count"]
+    pre_panic = market_stats["pre_panic_count"]
+    rpo_cnt = market_stats["rpo_count"]
+    valid_cnt = max(market_stats["valid_count"], 1)
+    rpo_pct = (rpo_cnt / valid_cnt) * 100
 
-    panic_alert = ""
-    if len(results["dsc"]) >= CONFIG["PANIC_ALERT_COUNT"]:
-        panic_alert = "\n🔥 **【全面セリクラ警報】** 市場全体が投げ売り状態です。反発期待値特大！"
-    elif market_stats["pre_panic_count"] >= CONFIG["PRE_PANIC_CRASH_COUNT"]:
-        panic_alert = f"\n⚠️ **【暴落予兆警戒】** 逆パーフェクトオーダーかつ乖離-7%以下が{market_stats['pre_panic_count']}銘柄発生中"
-
-    elapsed = time.time() - start_time
-    header = (
-        f"📊 **日本株スイングスクリーニング（{trade_date.isoformat()} 発注用 / 基準:{today.strftime('%m/%d')}引け）**\n"
-        f"{nk_status}\n"
-        f"{regime_banner}{panic_alert}\n"
-        f"対象:{market_stats['valid_count']}銘柄 / 処理:{elapsed:.1f}秒"
-    )
-
-    bb_title = (
-        "■ ④ BBスクイーズ(指値) [制限中・停止]"
-        if (regime_rule["restrict_bb"] and CONFIG.get("THIN_MARKET_BB_MIN_TURNOVER") is None)
-        else "■ ④ BBスクイーズ(指値)"
-    )
-
-    sections = [
-        header,
-        format_section("■ ① ディープセリクラ(成行)", results["dsc"]),
-        format_section("■ ② 新MA25押し目(指値)", results["ma25"]),
-        format_section("■ ③ RSI押し目(成行)", results["rsi"]),
-        format_section(bb_title, results["bb"]),
+    header_lines = [
+        f"📊 **【日本株スクリーニング｜3本体制】{next_td.month}/{next_td.day}({['月','火','水','木','金','土','日'][next_td.weekday()]}) 発注用**",
+        f"・{nk_status}",
+        f"・逆PO比率：{rpo_pct:.1f}% ({rpo_cnt}/{valid_cnt}銘柄) / 暴落予兆：{pre_panic}件 / セリクラ発生：{raw_dsc}件",
     ]
 
-    send_discord(sections)
+    if regime["is_restricted"]:
+        header_lines.append(f"⚠️ **取引制限モード発動中**：{regime['reason']} → **推奨最大保有枠：{regime['max_slots']}枠**")
+    else:
+        header_lines.append(f"✅ **通常相場モード**：推奨最大保有枠 **{regime['max_slots']}枠**（優先順位：①DSC ＞ ②MA25 ＞ ③RSI）")
+
+    if raw_dsc >= CONFIG["PANIC_ALERT_COUNT"]:
+        header_lines.append(f"🚨 **【パニック暴落アラート】セリクラ{raw_dsc}件発生！①DSCの逆張りチャンス到来**")
+    elif pre_panic >= CONFIG["PRE_PANIC_CRASH_COUNT"]:
+        header_lines.append(f"🛑 **【暴落予兆ガード発動】予兆{pre_panic}件検知！②MA25・③RSIの新規エントリーは見送り推奨**")
+
+    blocks = ["\n".join(header_lines)]
+    blocks.append(format_section("① ディープセリクラ（成行）", results["dsc"]))
+
+    if pre_panic >= CONFIG["PRE_PANIC_CRASH_COUNT"]:
+        blocks.append("② 新MA25押し目（指値）：暴落予兆ガード発動中のため見送り")
+        blocks.append("③ RSI押し目（成行）：暴落予兆ガード発動中のため見送り")
+    else:
+        blocks.append(format_section("② 新MA25押し目（指値）", results["ma25"]))
+        blocks.append(format_section("③ RSI押し目（成行）", results["rsi"]))
+
+    send_discord_chunks(blocks)
+    print(f"[{today}] スクリーニング完了（DSC:{len(results['dsc'])} / MA25:{len(results['ma25'])} / RSI:{len(results['rsi'])}）")
 
 if __name__ == "__main__":
     main()
