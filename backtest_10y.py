@@ -1,12 +1,13 @@
 # ==============================================================================
-# backtest_topix_overheat.py [Part 1 / 5]
-# 3本体制「TOPIX(1306.T) 上昇配列 ＋ BB/エンベロープ過熱キャップ検証」
+# backtest_topix_bear_guard.py [Part 1 / 6]
+# 3本体制「TOPIX(1306.T) 下落局面（MA75割れ・MA25<MA75）の入口・保有枠制限検証」
 # ==============================================================================
 import datetime
 import io
 import logging
 import math
 import random
+import re
 import subprocess
 import sys
 import time
@@ -51,15 +52,17 @@ BT_CONFIG = {
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 JPX_BASE = "https://" + ".".join(["www", "jpx", "co", "jp"])
 
-OVERHEAT_VARIANTS = [
-    ("always_base", "0. 現行ベース固定（常に+3%利確 / 10日満期）"),
-    ("t4_no_cap",   "T4. 上昇配列のみ（過熱上限なし / 前回ベスト）"),
-    ("o1_bb20",     "O1. T4 ＋ BB+2.0σ未満（+2σ超えは+3%利確）"),
-    ("o2_bb15",     "O2. T4 ＋ BB+1.5σ未満（+1.5σ超えは+3%利確）"),
-    ("o3_env5",     "O3. T4 ＋ 25MAエンベロープ+5.0%未満"),
-    ("o4_env4",     "O4. T4 ＋ 25MAエンベロープ+4.0%未満"),
-    ("o5_env3",     "O5. T4 ＋ 25MAエンベロープ+3.0%未満"),
+BEAR_VARIANTS = [
+    ("base_o2",        "0. 現行O2ベース（出口のみ切替 / 入口・枠制限なし）"),
+    ("tpx75_slot2",    "B1. TOPIX<MA75：最大2枠に制限（②③は継続）"),
+    ("tpx75_slot1",    "B2. TOPIX<MA75：最大1枠に制限（②③は継続）"),
+    ("tpx75_block23",  "B3. TOPIX<MA75：②MA25・③RSIを停止（①DSCのみ）"),
+    ("tpx_dc_block23", "B4. TOPIX MA25<MA75：②MA25・③RSIを停止（①DSCのみ）"),
+    ("w_bear_block23", "B5. TOPIX<MA75 かつ 日経<25MA：②③を停止"),
 ]
+
+def is_valid_tse_code(val: str) -> bool:
+    return bool(re.fullmatch(r"[0-9][0-9A-Z]{2}[0-9]", val))
 
 def round_to_tse_tick(price: float, mode: str = "floor") -> float:
     if price <= 0:
@@ -113,7 +116,9 @@ def get_backtest_regime(
         max_slots = min(max_slots, 2)
 
     return {"max_slots": max_slots}
-
+# ==============================================================================
+# backtest_topix_bear_guard.py [Part 2 / 6]
+# ==============================================================================
 def extract_clean_ohlcv(data: pd.DataFrame, code: str, chunk_len: int) -> pd.DataFrame | None:
     if data is None or data.empty:
         return None
@@ -165,57 +170,60 @@ def get_prime_tickers() -> dict[str, str]:
             vals = [str(v).strip() for v in row.values]
             if any("プライム" in v for v in vals):
                 for i, v in enumerate(vals):
-                    if len(v) == 4 and v.isdigit():
+                    if is_valid_tse_code(v):
                         tickers[f"{v}.T"] = vals[i + 1] if i + 1 < len(vals) else ""
                         break
         return tickers
     except Exception as e:
         print(f"[Error] 銘柄取得失敗: {e}")
         return {}
-# ==============================================================================
-# backtest_topix_overheat.py [Part 2 / 5]
-# ==============================================================================
-def fetch_topix_overheat_regime(period_str: str) -> dict[datetime.date, dict[str, bool]]:
-    """TOPIX連動ETF(1306.T)のMA5/MA25配列 ＋ BB(20日) ＋ 25MAエンベロープを日次計算"""
-    tpx_map: dict[datetime.date, dict[str, bool]] = {}
+
+def fetch_index_regimes(period_str: str) -> dict[datetime.date, dict[str, bool]]:
+    """TOPIX(1306.T) と 日経平均(^N225) のレジーム情報を日次で取得"""
+    idx_map: dict[datetime.date, dict[str, bool]] = {}
     try:
-        raw = yf.download("1306.T", period=period_str, interval="1d", progress=False)
-        df = extract_clean_ohlcv(raw, "1306.T", 1)
-        if df is None or df.empty:
-            return tpx_map
-        cl = df["Close"]
-        ma5 = cl.rolling(5).mean()
-        ma20 = cl.rolling(20).mean()
-        std20 = cl.rolling(20).std()
-        ma25 = cl.rolling(25).mean()
+        raw_tpx = yf.download("1306.T", period=period_str, interval="1d", progress=False)
+        df_tpx = extract_clean_ohlcv(raw_tpx, "1306.T", 1)
 
-        bb_20 = ma20 + std20 * 2.0
-        bb_15 = ma20 + std20 * 1.5
-        kairi_25 = ((cl - ma25) / ma25) * 100.0
+        raw_nk = yf.download("^N225", period=period_str, interval="1d", progress=False)
+        df_nk = extract_clean_ohlcv(raw_nk, "^N225", 1)
 
-        for ts in df.index:
-            d = ts.date()
-            c_val = float(cl.loc[ts])
-            m5_val = float(ma5.loc[ts]) if pd.notna(ma5.loc[ts]) else c_val
-            m25_val = float(ma25.loc[ts]) if pd.notna(ma25.loc[ts]) else c_val
-            bb20_val = float(bb_20.loc[ts]) if pd.notna(bb_20.loc[ts]) else 999999.0
-            bb15_val = float(bb_15.loc[ts]) if pd.notna(bb_15.loc[ts]) else 999999.0
-            k25_val = float(kairi_25.loc[ts]) if pd.notna(kairi_25.loc[ts]) else 0.0
+        nk_below25_map: dict[datetime.date, bool] = {}
+        if df_nk is not None and not df_nk.empty:
+            nk_ma25 = df_nk["Close"].rolling(25).mean()
+            for ts in df_nk.index:
+                if pd.notna(nk_ma25.loc[ts]):
+                    nk_below25_map[ts.date()] = float(df_nk["Close"].loc[ts]) < float(nk_ma25.loc[ts])
 
-            perfect = (c_val > m5_val) and (m5_val > m25_val)
+        if df_tpx is not None and not df_tpx.empty:
+            cl = df_tpx["Close"]
+            ma5 = cl.rolling(5).mean()
+            ma20 = cl.rolling(20).mean()
+            std20 = cl.rolling(20).std()
+            ma25 = cl.rolling(25).mean()
+            ma75 = cl.rolling(75).mean()
+            bb15 = ma20 + std20 * 1.5
 
-            tpx_map[d] = {
-                "t4_no_cap": perfect,
-                "o1_bb20": perfect and (c_val < bb20_val),
-                "o2_bb15": perfect and (c_val < bb15_val),
-                "o3_env5": perfect and (k25_val < 5.0),
-                "o4_env4": perfect and (k25_val < 4.0),
-                "o5_env3": perfect and (k25_val < 3.0),
-            }
+            for ts in df_tpx.index:
+                d = ts.date()
+                c_val = float(cl.loc[ts])
+                m5_val = float(ma5.loc[ts]) if pd.notna(ma5.loc[ts]) else c_val
+                m25_val = float(ma25.loc[ts]) if pd.notna(ma25.loc[ts]) else c_val
+                m75_val = float(ma75.loc[ts]) if pd.notna(ma75.loc[ts]) else c_val
+                bb15_val = float(bb15.loc[ts]) if pd.notna(bb15.loc[ts]) else 999999.0
+
+                idx_map[d] = {
+                    "o2_m4": (c_val > m5_val) and (m5_val > m25_val) and (c_val < bb15_val),
+                    "tpx_below75": c_val < m75_val,
+                    "tpx_ma25_below75": m25_val < m75_val,
+                    "nk_below25": nk_below25_map.get(d, False),
+                }
     except Exception as e:
-        print(f"[Warn] TOPIX(1306.T)取得失敗: {e}")
-    return tpx_map
-
+        print(f"[Warn] 指数データ取得失敗: {e}")
+    return idx_map
+# ==============================================================================
+# backtest_topix_bear_guard.py [Part 3 / 6]
+# ==============================================================================
 def fetch_intraday_data(
     codes: list[str],
     period_str: str,
@@ -411,7 +419,7 @@ def resolve_base_and_m4_for_signal(
 
     return outcomes
 # ==============================================================================
-# backtest_topix_overheat.py [Part 3 / 5]
+# backtest_topix_bear_guard.py [Part 4 / 6]
 # ==============================================================================
 def extract_raw_candidates(
     code: str,
@@ -583,21 +591,19 @@ def extract_raw_candidates(
 
     return raw_signals
 # ==============================================================================
-# backtest_topix_overheat.py [Part 4 / 5]
+# backtest_topix_bear_guard.py [Part 5 / 6]
 # ==============================================================================
-def run_simulation_for_overheat(
+def run_simulation_for_bear_guard(
     raw_signals: list[dict[str, Any]],
     resolved_map: dict[tuple[str, Any, str], dict[str, dict[str, Any]]],
     pre_panic_by_date: dict[Any, int],
     dsc_count_by_date: dict[Any, int],
     median_vr_map: dict[datetime.date, float],
-    tpx_regime_map: dict[datetime.date, dict[str, bool]],
+    idx_regime_map: dict[datetime.date, dict[str, bool]],
     variant_key: str,
 ) -> dict[str, Any]:
     prio_map = {"dsc": 1, "ma25": 2, "rsi": 3}
     filtered_sigs = []
-
-    m4_selected_cnt = 0
 
     for s in raw_signals:
         valid_cands = [c for c in s["candidates"] if c[0] in prio_map]
@@ -606,22 +612,30 @@ def run_simulation_for_overheat(
         valid_cands.sort(key=lambda x: prio_map[x[0]])
         st_key, mode, lb, sl_p, rr_val = valid_cands[0]
 
+        sig_d = s["signal_date"].date()
+        idx_info = idx_regime_map.get(
+            sig_d,
+            {"o2_m4": False, "tpx_below75": False, "tpx_ma25_below75": False, "nk_below25": False},
+        )
+
         if st_key == "dsc":
             if dsc_count_by_date.get(s["signal_date"], 0) < BT_CONFIG["PANIC_ALERT_COUNT"]:
                 continue
         else:
             if pre_panic_by_date.get(s["signal_date"], 0) >= BT_CONFIG["PRE_PANIC_CRASH_COUNT"]:
                 continue
+            if variant_key == "tpx75_block23" and idx_info["tpx_below75"]:
+                continue
+            if variant_key == "tpx_dc_block23" and idx_info["tpx_ma25_below75"]:
+                continue
+            if variant_key == "w_bear_block23" and idx_info["tpx_below75"] and idx_info["nk_below25"]:
+                continue
 
         exit_dict = resolved_map.get((s["ticker"], s["signal_date"], st_key))
         if not exit_dict:
             continue
 
-        sig_d = s["signal_date"].date()
-        tpx = tpx_regime_map.get(sig_d, {})
-        use_m4 = False if variant_key == "always_base" else bool(tpx.get(variant_key, False))
-
-        chosen_mode = "m4" if use_m4 else "base"
+        chosen_mode = "m4" if idx_info["o2_m4"] else "base"
         outcome = exit_dict[chosen_mode]
 
         filtered_sigs.append({
@@ -630,7 +644,8 @@ def run_simulation_for_overheat(
             "signal_date": s["signal_date"],
             "vol_ratio": s["vol_ratio"],
             "strategy": st_key,
-            "chosen_mode": chosen_mode,
+            "tpx_below75": idx_info["tpx_below75"],
+            "tpx_ma25_below75": idx_info["tpx_ma25_below75"],
             **outcome,
         })
 
@@ -670,6 +685,11 @@ def run_simulation_for_overheat(
         if current_date in sigs_by_entry:
             sig_d = sigs_by_entry[current_date][0]["signal_date"].date()
             max_pos = get_backtest_regime(sig_d, median_vr_map.get(sig_d))["max_slots"]
+            idx_info = idx_regime_map.get(sig_d, {"tpx_below75": False})
+            if variant_key == "tpx75_slot2" and idx_info["tpx_below75"]:
+                max_pos = min(max_pos, 2)
+            elif variant_key == "tpx75_slot1" and idx_info["tpx_below75"]:
+                max_pos = min(max_pos, 1)
         else:
             max_pos = base_max_pos
 
@@ -688,8 +708,6 @@ def run_simulation_for_overheat(
                     invested = lots * unit_cost
                     cash -= invested
                     active_positions.append({**sig, "lots": lots, "invested": invested})
-                    if sig["chosen_mode"] == "m4":
-                        m4_selected_cnt += 1
 
         current_equity = cash + sum(p["invested"] for p in active_positions)
         if current_equity > peak_equity:
@@ -714,9 +732,6 @@ def run_simulation_for_overheat(
     gl = abs(sum(t["gross_pnl"] for t in losses))
     pf = (gp / gl) if gl > 0 else 99.9
 
-    n_tr = max(len(executed_trades), 1)
-    m4_ratio = (m4_selected_cnt / n_tr) * 100
-
     strat_summary = {}
     for st in ("dsc", "ma25", "rsi"):
         st_trades = [t for t in executed_trades if t["strategy"] == st]
@@ -730,15 +745,38 @@ def run_simulation_for_overheat(
         "max_dd": max_dd_pct,
         "final_gross": final_gross,
         "final_net": final_net,
-        "m4_ratio": m4_ratio,
         "dsc_str": strat_summary["dsc"],
         "ma25_str": strat_summary["ma25"],
         "rsi_str": strat_summary["rsi"],
+        "executed_trades": executed_trades,
     }
+
+def print_bear_regime_diagnosis(executed_trades: list[dict[str, Any]]) -> None:
+    print("【診断：TOPIX下落局面における ②MA25・③RSI 単体の実力（PF 1.20 基準）】")
+    for label, cond_fn in [
+        ("TOPIX 終値 < MA75 局面（②MA25・③RSI合計）", lambda t: t["strategy"] in ("ma25", "rsi") and t["tpx_below75"]),
+        ("TOPIX MA25 < MA75 局面（②MA25・③RSI合計）", lambda t: t["strategy"] in ("ma25", "rsi") and t["tpx_ma25_below75"]),
+        ("TOPIX 終値 >= MA75 上昇局面（参考比較）",     lambda t: t["strategy"] in ("ma25", "rsi") and not t["tpx_below75"]),
+    ]:
+        sub = [t for t in executed_trades if cond_fn(t)]
+        cnt = len(sub)
+        if cnt == 0:
+            print(f"  ・{label:<38} | 約定:   0回")
+            continue
+        w = [t for t in sub if t["gross_pnl"] > 0]
+        l = [t for t in sub if t["gross_pnl"] <= 0]
+        wr = len(w) / cnt * 100
+        gp = sum(t["gross_pnl"] for t in w)
+        gl = abs(sum(t["gross_pnl"] for t in l))
+        pf = (gp / gl) if gl > 0 else 99.9
+        pnl = sum(t["gross_pnl"] for t in sub) / 10000
+        verdict = "⚠️ 要制限(PF<1.2)" if pf < 1.20 else "✅ 勝てている(制限不要)"
+        print(f"  ・{label:<38} | 約定:{cnt:>4}回 | 勝率:{wr:>5.1f}% | PF:{pf:>5.2f} | 損益:{pnl:>+6.1f}万 -> {verdict}")
+    print("-" * 134)
 # ==============================================================================
-# backtest_topix_overheat.py [Part 5 / 5]
+# backtest_topix_bear_guard.py [Part 6 / 6]
 # ==============================================================================
-def evaluate_timeframe_overheat(
+def evaluate_timeframe_bear(
     tf_label: str,
     period_str: str,
     interval_str: str,
@@ -748,7 +786,7 @@ def evaluate_timeframe_overheat(
     pre_panic_by_date: dict[Any, int],
     dsc_count_by_date: dict[Any, int],
     median_vr_map: dict[datetime.date, float],
-    tpx_regime_map: dict[datetime.date, dict[str, bool]],
+    idx_regime_map: dict[datetime.date, dict[str, bool]],
 ) -> None:
     t_sub = time.time()
     today = datetime.date.today()
@@ -757,7 +795,7 @@ def evaluate_timeframe_overheat(
     sub_signals = [s for s in raw_signals if s["signal_date"].date() >= cutoff_d]
     target_codes = sorted({s["ticker"] for s in sub_signals})
 
-    print(f"直近{days_back}日「{tf_label}」TOPIX過熱キャップ検証（対象: {len(target_codes)}銘柄）-> データ取得中...")
+    print(f"直近{days_back}日「{tf_label}」TOPIX下落局面ガード検証（対象: {len(target_codes)}銘柄）-> データ取得中...")
 
     chunk_sz = 150 if interval_str == "1h" else 50
     intra_map = fetch_intraday_data(target_codes, period_str, interval_str, chunk_size=chunk_sz)
@@ -779,40 +817,44 @@ def evaluate_timeframe_overheat(
                 resolved_map[(ticker, s["signal_date"], st_key)] = exit_dict
 
     print("=" * 134)
-    print(f"■ {tf_label}({days_back}日)：TOPIX(1306.T) 上昇配列 ＋ BB/エンベロープ過熱キャップ比較")
+    print(f"■ {tf_label}({days_back}日)：TOPIX(1306.T) 下落相場・入口＆保有枠制限 検証（3本体制）")
     print("=" * 134)
-    print("【全体ポートフォリオ成績（初期300万円・税引前/後）】")
-    h1 = f"  {'パターン':<44} | {'総約定':>5} | {'全体勝率':>7} | {'PF':>5} | {'最大DD':>6} | {'税引前資産':>9} | {'総損益':>8} | {'税引後資産':>9}"
-    print(h1)
-    print("  " + "-" * (len(h1) + 12))
 
     variant_results: list[tuple[str, dict[str, Any]]] = []
-    for v_key, v_label in OVERHEAT_VARIANTS:
-        res = run_simulation_for_overheat(
+    for v_key, v_label in BEAR_VARIANTS:
+        res = run_simulation_for_bear_guard(
             sub_signals,
             resolved_map,
             pre_panic_by_date,
             dsc_count_by_date,
             median_vr_map,
-            tpx_regime_map,
+            idx_regime_map,
             v_key,
         )
         variant_results.append((v_label, res))
+
+    print_bear_regime_diagnosis(variant_results[0][1]["executed_trades"])
+
+    print("【全体ポートフォリオ成績（初期300万円・税引前/後）】")
+    h1 = f"  {'パターン':<48} | {'総約定':>5} | {'全体勝率':>7} | {'PF':>5} | {'最大DD':>6} | {'税引前資産':>9} | {'総損益':>8} | {'税引後資産':>9}"
+    print(h1)
+    print("  " + "-" * (len(h1) + 12))
+
+    for v_label, res in variant_results:
         pnl_man = (res["final_gross"] - 3_000_000) / 10000
         print(
-            f"  {v_label:<44} | {res['total_trades']:>4}回 | {res['win_rate']:>6.1f}% | "
+            f"  {v_label:<48} | {res['total_trades']:>4}回 | {res['win_rate']:>6.1f}% | "
             f"{res['pf']:>5.2f} | {res['max_dd']:>5.1f}% | {res['final_gross']/10000:>7.1f}万 | "
             f"{pnl_man:>+6.1f}万 | {res['final_net']/10000:>7.1f}万"
         )
 
-    print("\n【M4採用比率 ＆ 戦略別単体損益】")
-    h2 = f"  {'パターン':<44} | {'M4適用率':>8} | {'DSC損益(回数)':>14} | {'MA25損益(回数)':>14} | {'RSI損益(回数)':>14}"
+    print("\n【戦略別単体損益（DSC / MA25 / RSI）】")
+    h2 = f"  {'パターン':<48} | {'DSC損益(回数)':>14} | {'MA25損益(回数)':>14} | {'RSI損益(回数)':>14}"
     print(h2)
     print("  " + "-" * (len(h2) + 8))
     for v_label, res in variant_results:
         print(
-            f"  {v_label:<44} | {res['m4_ratio']:>7.1f}% | "
-            f"{res['dsc_str']:>14} | {res['ma25_str']:>14} | {res['rsi_str']:>14}"
+            f"  {v_label:<48} | {res['dsc_str']:>14} | {res['ma25_str']:>14} | {res['rsi_str']:>14}"
         )
     print("=" * 134)
     print(f"完了（処理時間: {time.time() - t_sub:.1f}秒）\n")
@@ -822,7 +864,7 @@ def main() -> None:
     tickers = get_prime_tickers()
     codes = list(tickers.keys())
 
-    tpx_regime_map = fetch_topix_overheat_regime(BT_CONFIG["DAILY_PERIOD"])
+    idx_regime_map = fetch_index_regimes(BT_CONFIG["DAILY_PERIOD"])
     daily_map: dict[str, pd.DataFrame] = {}
 
     for i in range(0, len(codes), BT_CONFIG["CHUNK_SIZE"]):
@@ -863,14 +905,14 @@ def main() -> None:
         d: float(np.median(vrs)) for d, vrs in vol_ratios_by_date.items() if vrs
     }
 
-    evaluate_timeframe_overheat(
+    evaluate_timeframe_bear(
         "1時間足", "730d", "1h", 730,
-        daily_map, raw_signals, pre_panic_by_date, dsc_count_by_date, median_vr_map, tpx_regime_map
+        daily_map, raw_signals, pre_panic_by_date, dsc_count_by_date, median_vr_map, idx_regime_map
     )
 
-    evaluate_timeframe_overheat(
+    evaluate_timeframe_bear(
         "5分足", "60d", "5m", 60,
-        daily_map, raw_signals, pre_panic_by_date, dsc_count_by_date, median_vr_map, tpx_regime_map
+        daily_map, raw_signals, pre_panic_by_date, dsc_count_by_date, median_vr_map, idx_regime_map
     )
 
     print(f"全工程完了（合計処理時間: {time.time() - t_start:.1f}秒）")
