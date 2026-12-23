@@ -1,6 +1,6 @@
 # ==============================================================================
 # backtest_1h_rr_compare.py [Part 1 / 5]
-# 直近730日「1時間足」比較検証（MIN_RR_DIRECT: 1.30 vs 1.50）
+# 直近730日「1時間足」比較検証（決済理由・平均利確日数・10日時間切れ内訳付き）
 # ==============================================================================
 import datetime
 import io
@@ -259,6 +259,7 @@ def simulate_trade_outcome_intraday(
     after_entry = sub_m.loc[sub_m.index >= entry_time]
     exit_price = None
     exit_date = None
+    exit_reason = "TIME"
 
     for ts, bar in after_entry.iterrows():
         b_open = float(bar["Open"])
@@ -267,30 +268,38 @@ def simulate_trade_outcome_intraday(
 
         if ts > entry_time:
             if b_open <= actual_sl:
-                exit_price, exit_date = b_open, pd.Timestamp(ts.date())
+                exit_price, exit_date, exit_reason = b_open, pd.Timestamp(ts.date()), "SL"
                 break
             if b_open >= actual_tp:
-                exit_price, exit_date = b_open, pd.Timestamp(ts.date())
+                exit_price, exit_date, exit_reason = b_open, pd.Timestamp(ts.date()), "TP"
                 break
 
         if b_low <= actual_sl:
-            exit_price, exit_date = actual_sl, pd.Timestamp(ts.date())
+            exit_price, exit_date, exit_reason = actual_sl, pd.Timestamp(ts.date()), "SL"
             break
         if b_high >= actual_tp:
-            exit_price, exit_date = actual_tp, pd.Timestamp(ts.date())
+            exit_price, exit_date, exit_reason = actual_tp, pd.Timestamp(ts.date()), "TP"
             break
 
     if exit_price is None:
         last_bar = after_entry.iloc[-1]
         exit_price = float(last_bar["Close"])
         exit_date = pd.Timestamp(after_entry.index[-1].date())
+        exit_reason = "TIME"
+
+    entry_d = entry_time.date()
+    exit_d = exit_date.date()
+    trading_days = [d for d in df_daily.index.date if entry_d <= d <= exit_d]
+    hold_days = max(1, len(trading_days))
 
     ret_pct = ((exit_price - actual_entry) / actual_entry) * 100
     return {
-        "entry_date": pd.Timestamp(entry_time.date()),
+        "entry_date": pd.Timestamp(entry_d),
         "exit_date": exit_date,
         "entry_price": actual_entry,
         "ret_pct": ret_pct,
+        "exit_reason": exit_reason,
+        "hold_days": hold_days,
     }
 # ==============================================================================
 # backtest_1h_rr_compare.py [Part 3 / 5]
@@ -404,7 +413,6 @@ def extract_raw_candidates(
         rr_direct = (tp_direct - c_now) / (c_now - sl_direct)
         rr_dsc = (tp_dsc - c_now) / (c_now - sl_dsc)
 
-        # RR=1.30基準と1.50基準の差を比較するため、最低ライン1.30で抽出してrrを保持
         candidates: list[tuple[str, str, float, float, float]] = []
 
         if (
@@ -464,7 +472,6 @@ def extract_raw_candidates(
             ):
                 candidates.append(("bb", "limit", limit_buy, sl_limit, rr_limit))
 
-        # 同日にrsiとbbが両方ヒットし、rsiがRR=1.3〜1.49で弾かれた場合にbbへフォールバックできるよう全候補保持
         if candidates:
             candidates.sort(key=lambda x: STRATEGY_PRIORITY[x[0]])
             raw_signals.append({
@@ -482,6 +489,33 @@ def extract_raw_candidates(
 # ==============================================================================
 # backtest_1h_rr_compare.py [Part 4 / 5]
 # ==============================================================================
+def calc_breakdown_metrics(trades: list[dict[str, Any]]) -> dict[str, Any]:
+    n = len(trades)
+    if n == 0:
+        return {
+            "count": 0, "win_rate": 0.0, "pnl": 0.0,
+            "tp_rate": 0.0, "sl_rate": 0.0, "time_rate": 0.0,
+            "avg_tp_days": 0.0, "avg_sl_days": 0.0,
+            "time_avg_ret": 0.0, "time_win_rate": 0.0,
+        }
+    wins = [t for t in trades if t["gross_pnl"] > 0]
+    tp_trades = [t for t in trades if t.get("exit_reason") == "TP"]
+    sl_trades = [t for t in trades if t.get("exit_reason") == "SL"]
+    tm_trades = [t for t in trades if t.get("exit_reason") == "TIME"]
+
+    return {
+        "count": n,
+        "win_rate": (len(wins) / n) * 100,
+        "pnl": sum(t["gross_pnl"] for t in trades),
+        "tp_rate": (len(tp_trades) / n) * 100,
+        "sl_rate": (len(sl_trades) / n) * 100,
+        "time_rate": (len(tm_trades) / n) * 100,
+        "avg_tp_days": (sum(t["hold_days"] for t in tp_trades) / len(tp_trades)) if tp_trades else 0.0,
+        "avg_sl_days": (sum(t["hold_days"] for t in sl_trades) / len(sl_trades)) if sl_trades else 0.0,
+        "time_avg_ret": (sum(t["ret_pct"] for t in tm_trades) / len(tm_trades)) if tm_trades else 0.0,
+        "time_win_rate": (len([t for t in tm_trades if t["ret_pct"] > 0]) / len(tm_trades) * 100) if tm_trades else 0.0,
+    }
+
 def run_simulation_intraday(
     resolved_signals: list[dict[str, Any]],
     pre_panic_by_date: dict[Any, int],
@@ -498,7 +532,6 @@ def run_simulation_intraday(
     skipped_by_rr = 0
 
     for s in resolved_signals:
-        # 指定された min_rr_direct で採用候補を選択
         valid_cands = [
             c for c in s["resolved_candidates"]
             if not (c["strategy"] == "rsi" and c["rr"] < min_rr_direct)
@@ -619,12 +652,9 @@ def run_simulation_intraday(
     by_strategy: dict[str, dict[str, Any]] = {}
     for k in STRATEGY_PRIORITY.keys():
         st_trades = [t for t in executed_trades if t["strategy"] == k]
-        st_wins = [t for t in st_trades if t["gross_pnl"] > 0]
-        by_strategy[k] = {
-            "count": len(st_trades),
-            "win_rate": (len(st_wins) / len(st_trades)) * 100 if st_trades else 0.0,
-            "pnl": sum(t["gross_pnl"] for t in st_trades),
-        }
+        by_strategy[k] = calc_breakdown_metrics(st_trades)
+
+    overall_breakdown = calc_breakdown_metrics(executed_trades)
 
     return {
         "executed_count": len(executed_trades),
@@ -639,12 +669,13 @@ def run_simulation_intraday(
         "final_net": final_net,
         "max_dd_pct": max_dd_pct,
         "by_strategy": by_strategy,
+        "overall_breakdown": overall_breakdown,
     }
 
 def print_summary(title: str, res: dict[str, Any]) -> None:
-    print("=" * 72)
+    print("=" * 98)
     print(f"■ {title}")
-    print("=" * 72)
+    print("=" * 98)
     if not res:
         print("・約定なし")
         return
@@ -653,10 +684,22 @@ def print_summary(title: str, res: dict[str, Any]) -> None:
     print(f"・最大ドローダウン：{res['max_dd_pct']:.1f}%")
     print(f"・最終資産（税引前）：{res['final_gross']/10000:,.1f}万円（損益: {(res['final_gross']-3000000)/10000:+.1f}万円）")
     print(f"・最終資産（税引後）：{res['final_net']/10000:,.1f}万円")
-    print("\n【戦略別パフォーマンス内訳（1時間足・取引制限あり・同値約定20%）】")
-    for k, st in res["by_strategy"].items():
-        print(f"  - {STRATEGY_LABELS[k]:<26}：約定 {st['count']:>4}回 / 勝率 {st['win_rate']:>5.1f}% / 損益 {st['pnl']/10000:>+7.1f}万円")
-    print("=" * 72 + "\n")
+    print("\n【戦略別・決済理由＆保有日数内訳（1時間足・取引制限あり・同値約定20%）】")
+    header = f"  {'戦略':<24} | {'約定':>4} | {'利確率':>6} | {'損切率':>6} | {'10日流':>6} | {'平均利確日':>8} | {'流平均損益':>8} | {'流勝率':>6} | {'合計損益':>8}"
+    print(header)
+    print("  " + "-" * (len(header) + 12))
+
+    rows = list(res["by_strategy"].items()) + [("ALL", res["overall_breakdown"])]
+    for k, st in rows:
+        label = "全体合計" if k == "ALL" else STRATEGY_LABELS[k]
+        if k == "ALL":
+            print("  " + "-" * (len(header) + 12))
+        print(
+            f"  {label:<24} | {st['count']:>3}回 | {st['tp_rate']:>5.1f}% | {st['sl_rate']:>5.1f}% | "
+            f"{st['time_rate']:>5.1f}% | {st['avg_tp_days']:>6.1f}日 | {st['time_avg_ret']:>+7.2f}% | "
+            f"{st['time_win_rate']:>5.1f}% | {st['pnl']/10000:>+6.1f}万"
+        )
+    print("=" * 98 + "\n")
 # ==============================================================================
 # backtest_1h_rr_compare.py [Part 5 / 5]
 # ==============================================================================
@@ -744,24 +787,37 @@ def main() -> None:
                     **outcome,
                 })
         if res_cands:
-            resolved_signals.append({**s, "resolved_candidates": res_cands})
+            resolved_signals.append({
+                "ticker": s["ticker"],
+                "code": s["code"],
+                "name": s["name"],
+                "signal_date": s["signal_date"],
+                "vol_ratio": s["vol_ratio"],
+                "resolved_candidates": res_cands,
+            })
 
     median_vr_map = {
         d: float(np.median(vrs)) for d, vrs in vol_ratios_by_date.items() if vrs
     }
 
-    res_130 = run_simulation_intraday(
-        resolved_signals, pre_panic_by_date, dsc_count_by_date, median_vr_map,
-        min_rr_direct=BT_CONFIG["MIN_RR_DIRECT_BASE"],
+    res_base = run_simulation_intraday(
+        resolved_signals,
+        pre_panic_by_date,
+        dsc_count_by_date,
+        median_vr_map,
+        BT_CONFIG["MIN_RR_DIRECT_BASE"],
     )
-    res_150 = run_simulation_intraday(
-        resolved_signals, pre_panic_by_date, dsc_count_by_date, median_vr_map,
-        min_rr_direct=BT_CONFIG["MIN_RR_DIRECT_HIGH"],
-    )
+    print_summary(f"現行基準（MIN_RR_DIRECT = {BT_CONFIG['MIN_RR_DIRECT_BASE']:.2f}）", res_base)
 
-    print_summary("① 現行モデル（MIN_RR_DIRECT = 1.30 / 取引制限ON / 同値20%）", res_130)
-    print_summary("② RR厳格化モデル（MIN_RR_DIRECT = 1.50 / 取引制限ON / 同値20%）", res_150)
-    print(f"完了時間: {time.time() - t0:.1f}秒")
+    res_high = run_simulation_intraday(
+        resolved_signals,
+        pre_panic_by_date,
+        dsc_count_by_date,
+        median_vr_map,
+        BT_CONFIG["MIN_RR_DIRECT_HIGH"],
+    )
+    print_summary(f"引き上げ検証（MIN_RR_DIRECT = {BT_CONFIG['MIN_RR_DIRECT_HIGH']:.2f}）", res_high)
+    print(f"完了（処理時間: {time.time() - t0:.1f}秒）")
 
 if __name__ == "__main__":
     main()
