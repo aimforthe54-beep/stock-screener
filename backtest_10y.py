@@ -1,6 +1,6 @@
 # ==============================================================================
-# backtest_exit_mix.py [Part 1 / 5]
-# 3本体制「出口戦略 E4・E5・E6 組み合わせ比較」（1時間足730日 ＆ 5分足60日）
+# backtest_topix_regime_exit.py [Part 1 / 5]
+# 3本体制「TOPIX(1306.T) MA5/MA25 地合い別 出口切替検証」（1h 730d ＆ 5m 60d）
 # ==============================================================================
 import datetime
 import io
@@ -51,13 +51,14 @@ BT_CONFIG = {
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 JPX_BASE = "https://" + ".".join(["www", "jpx", "co", "jp"])
 
-EXIT_VARIANTS = [
-    ("exit_base",   "0. 現行ベース（+3%利確 / 10日満期）"),
-    ("mix_456",     "M1. 4+5+6全部（5日+0.5%切/+1.5%建値/+2.5%追従）"),
-    ("mix_456_mod", "M2. 4+5+6緩め（5日0%切/+2.0%建値/+2.5%幅1.2%）"),
-    ("mix_45",      "M3. 4+5のみ（5日+0.5%切＋+1.5%建値SL / +3%利確）"),
-    ("mix_46",      "M4. 4+6のみ（5日+0.5%切＋+2.5%追従 / 建値SLなし）"),
-    ("mix_56",      "M5. 5+6のみ（+1.5%建値SL＋+2.5%追従 / 10日満期）"),
+# 比較するTOPIX地合い別出口切替バリエーション
+REGIME_VARIANTS = [
+    ("always_base",   "0. 現行ベース固定（常に+3%利確 / 10日満期）"),
+    ("always_m4",     "T1. M4固定（常に5日+0.5%切＋2.5%追従）"),
+    ("tpx_above25",   "T2. TOPIX終値>MA25ならM4 / それ以外は現行"),
+    ("tpx_gc5_25",    "T3. TOPIX MA5>MA25ならM4 / それ以外は現行"),
+    ("tpx_perfect",   "T4. TOPIX終値>MA5>MA25ならM4 / それ以外現行"),
+    ("tpx_perf_slp",  "T5. TOPIX終値>MA5>MA25+25上向ならM4/他現行"),
 ]
 
 def round_to_tse_tick(price: float, mode: str = "floor") -> float:
@@ -172,8 +173,43 @@ def get_prime_tickers() -> dict[str, str]:
         print(f"[Error] 銘柄取得失敗: {e}")
         return {}
 # ==============================================================================
-# backtest_exit_mix.py [Part 2 / 5]
+# backtest_topix_regime_exit.py [Part 2 / 5]
 # ==============================================================================
+def fetch_topix_ma_regime(period_str: str) -> dict[datetime.date, dict[str, bool]]:
+    """TOPIX連動ETF(1306.T)のMA5・MA25配列を日次で計算"""
+    tpx_map: dict[datetime.date, dict[str, bool]] = {}
+    try:
+        raw = yf.download("1306.T", period=period_str, interval="1d", progress=False)
+        df = extract_clean_ohlcv(raw, "1306.T", 1)
+        if df is None or df.empty:
+            return tpx_map
+        cl = df["Close"]
+        ma5 = cl.rolling(5).mean()
+        ma25 = cl.rolling(25).mean()
+        ma25_slope = ma25.diff()
+
+        for ts in df.index:
+            d = ts.date()
+            c_val = float(cl.loc[ts])
+            m5_val = float(ma5.loc[ts]) if pd.notna(ma5.loc[ts]) else c_val
+            m25_val = float(ma25.loc[ts]) if pd.notna(ma25.loc[ts]) else c_val
+            slp_val = float(ma25_slope.loc[ts]) if pd.notna(ma25_slope.loc[ts]) else 0.0
+
+            above25 = c_val > m25_val
+            gc5_25 = m5_val > m25_val
+            perfect = (c_val > m5_val) and (m5_val > m25_val)
+            perf_slp = perfect and (slp_val > 0)
+
+            tpx_map[d] = {
+                "above25": above25,
+                "gc5_25": gc5_25,
+                "perfect": perfect,
+                "perf_slp": perf_slp,
+            }
+    except Exception as e:
+        print(f"[Warn] TOPIX(1306.T)取得失敗: {e}")
+    return tpx_map
+
 def fetch_intraday_data(
     codes: list[str],
     period_str: str,
@@ -207,7 +243,7 @@ def fetch_intraday_data(
         time.sleep(0.4)
     return intraday_map
 
-def resolve_all_exits_for_signal(
+def resolve_base_and_m4_for_signal(
     df_daily: pd.DataFrame,
     df_intra: pd.DataFrame | None,
     sig_idx: int,
@@ -218,6 +254,7 @@ def resolve_all_exits_for_signal(
     sl: float,
     rng: random.Random,
 ) -> dict[str, dict[str, Any]] | None:
+    """同一の約定に対して『現行ベース(base)』と『M4(m4)』の2種類の出口結果を算出"""
     if df_intra is None or df_intra.empty:
         return None
 
@@ -293,22 +330,14 @@ def resolve_all_exits_for_signal(
 
     outcomes: dict[str, dict[str, Any]] = {}
 
-    for exit_key, _ in EXIT_VARIANTS:
+    for mode_key in ("base", "m4"):
         cur_sl = base_sl
         cur_tp = base_tp
         trail_active = False
         highest_since_entry = actual_entry
 
-        use_cut5 = exit_key in ("mix_456", "mix_456_mod", "mix_45", "mix_46")
-        cut5_thresh = 1.000 if exit_key == "mix_456_mod" else 1.005
-
-        use_be = exit_key in ("mix_456", "mix_456_mod", "mix_45", "mix_56")
-        be_trigger = 1.020 if exit_key == "mix_456_mod" else 1.015
-
-        is_trail = exit_key in ("mix_456", "mix_456_mod", "mix_46", "mix_56")
-        trail_trigger_pct = 0.070 if (strategy == "dsc" and is_trail) else 0.025
-        trail_drop_mult = 0.988 if exit_key == "mix_456_mod" else 0.990
-
+        is_m4 = (mode_key == "m4")
+        trail_trigger_pct = 0.070 if strategy == "dsc" else 0.025
         max_days = BT_CONFIG["MAX_HOLD_DAYS"]
 
         exit_price = None
@@ -330,7 +359,7 @@ def resolve_all_exits_for_signal(
                 if b_open <= cur_sl:
                     exit_price, exit_date, exit_reason = b_open, pd.Timestamp(b_date), "SL"
                     break
-                if (not is_trail) and b_open >= cur_tp:
+                if (not is_m4) and b_open >= cur_tp:
                     exit_price, exit_date, exit_reason = b_open, pd.Timestamp(b_date), "TP"
                     break
 
@@ -338,25 +367,22 @@ def resolve_all_exits_for_signal(
                 exit_price, exit_date, exit_reason = cur_sl, pd.Timestamp(b_date), ("TRAIL" if trail_active else "SL")
                 break
 
-            if (not is_trail) and b_high >= cur_tp:
+            if (not is_m4) and b_high >= cur_tp:
                 exit_price, exit_date, exit_reason = cur_tp, pd.Timestamp(b_date), "TP"
                 break
 
-            if use_be and b_high >= actual_entry * be_trigger:
-                cur_sl = max(cur_sl, round_to_tse_tick(actual_entry, mode="ceil"))
-
-            if is_trail:
+            if is_m4:
                 if b_high > highest_since_entry:
                     highest_since_entry = b_high
                 if highest_since_entry >= actual_entry * (1.0 + trail_trigger_pct):
                     trail_active = True
-                    new_trail_sl = round_to_tse_tick(highest_since_entry * trail_drop_mult, mode="floor")
+                    new_trail_sl = round_to_tse_tick(highest_since_entry * 0.990, mode="floor")
                     cur_sl = max(cur_sl, new_trail_sl)
 
-            if use_cut5 and day_n == 5 and ts == last_ts_of_day.get(b_date):
-                if b_close < actual_entry * cut5_thresh:
-                    exit_price, exit_date, exit_reason = b_close, pd.Timestamp(b_date), "EARLY5"
-                    break
+                if day_n == 5 and ts == last_ts_of_day.get(b_date):
+                    if b_close < actual_entry * 1.005:
+                        exit_price, exit_date, exit_reason = b_close, pd.Timestamp(b_date), "EARLY5"
+                        break
 
             if day_n == max_days and ts == last_ts_of_day.get(b_date):
                 exit_price, exit_date, exit_reason = b_close, pd.Timestamp(b_date), "TIME"
@@ -370,7 +396,7 @@ def resolve_all_exits_for_signal(
             exit_reason = "TIME"
 
         ret_pct = ((exit_price - actual_entry) / actual_entry) * 100
-        outcomes[exit_key] = {
+        outcomes[mode_key] = {
             "entry_date": pd.Timestamp(entry_d),
             "exit_date": exit_date,
             "entry_price": actual_entry,
@@ -380,7 +406,7 @@ def resolve_all_exits_for_signal(
 
     return outcomes
 # ==============================================================================
-# backtest_exit_mix.py [Part 3 / 5]
+# backtest_topix_regime_exit.py [Part 3 / 5]
 # ==============================================================================
 def extract_raw_candidates(
     code: str,
@@ -552,18 +578,21 @@ def extract_raw_candidates(
 
     return raw_signals
 # ==============================================================================
-# backtest_exit_mix.py [Part 4 / 5]
+# backtest_topix_regime_exit.py [Part 4 / 5]
 # ==============================================================================
-def run_simulation_for_exit(
+def run_simulation_for_regime_switch(
     raw_signals: list[dict[str, Any]],
     resolved_map: dict[tuple[str, Any, str], dict[str, dict[str, Any]]],
     pre_panic_by_date: dict[Any, int],
     dsc_count_by_date: dict[Any, int],
     median_vr_map: dict[datetime.date, float],
-    exit_variant_key: str,
+    tpx_regime_map: dict[datetime.date, dict[str, bool]],
+    regime_key: str,
 ) -> dict[str, Any]:
     prio_map = {"dsc": 1, "ma25": 2, "rsi": 3}
     filtered_sigs = []
+
+    m4_selected_cnt = 0
 
     for s in raw_signals:
         valid_cands = [c for c in s["candidates"] if c[0] in prio_map]
@@ -580,16 +609,36 @@ def run_simulation_for_exit(
                 continue
 
         exit_dict = resolved_map.get((s["ticker"], s["signal_date"], st_key))
-        if not exit_dict or exit_variant_key not in exit_dict:
+        if not exit_dict:
             continue
 
-        outcome = exit_dict[exit_variant_key]
+        # シグナル日引け時点のTOPIX(1306.T) MA5/MA25配列で出口モードを選択
+        sig_d = s["signal_date"].date()
+        tpx = tpx_regime_map.get(sig_d, {"above25": False, "gc5_25": False, "perfect": False, "perf_slp": False})
+
+        if regime_key == "always_m4":
+            use_m4 = True
+        elif regime_key == "tpx_above25":
+            use_m4 = tpx["above25"]
+        elif regime_key == "tpx_gc5_25":
+            use_m4 = tpx["gc5_25"]
+        elif regime_key == "tpx_perfect":
+            use_m4 = tpx["perfect"]
+        elif regime_key == "tpx_perf_slp":
+            use_m4 = tpx["perf_slp"]
+        else:
+            use_m4 = False
+
+        chosen_mode = "m4" if use_m4 else "base"
+        outcome = exit_dict[chosen_mode]
+
         filtered_sigs.append({
             "ticker": s["ticker"],
             "code": s["code"],
             "signal_date": s["signal_date"],
             "vol_ratio": s["vol_ratio"],
             "strategy": st_key,
+            "chosen_mode": chosen_mode,
             **outcome,
         })
 
@@ -647,6 +696,8 @@ def run_simulation_for_exit(
                     invested = lots * unit_cost
                     cash -= invested
                     active_positions.append({**sig, "lots": lots, "invested": invested})
+                    if sig["chosen_mode"] == "m4":
+                        m4_selected_cnt += 1
 
         current_equity = cash + sum(p["invested"] for p in active_positions)
         if current_equity > peak_equity:
@@ -672,10 +723,7 @@ def run_simulation_for_exit(
     pf = (gp / gl) if gl > 0 else 99.9
 
     n_tr = max(len(executed_trades), 1)
-    tp_rate = len([t for t in executed_trades if t["exit_reason"] in ("TP", "TRAIL")]) / n_tr * 100
-    sl_rate = len([t for t in executed_trades if t["exit_reason"] == "SL"]) / n_tr * 100
-    e5_rate = len([t for t in executed_trades if t["exit_reason"] == "EARLY5"]) / n_tr * 100
-    tm_rate = len([t for t in executed_trades if t["exit_reason"] == "TIME"]) / n_tr * 100
+    m4_ratio = (m4_selected_cnt / n_tr) * 100
 
     strat_summary = {}
     for st in ("dsc", "ma25", "rsi"):
@@ -690,18 +738,15 @@ def run_simulation_for_exit(
         "max_dd": max_dd_pct,
         "final_gross": final_gross,
         "final_net": final_net,
-        "tp_rate": tp_rate,
-        "sl_rate": sl_rate,
-        "e5_rate": e5_rate,
-        "tm_rate": tm_rate,
+        "m4_ratio": m4_ratio,
         "dsc_str": strat_summary["dsc"],
         "ma25_str": strat_summary["ma25"],
         "rsi_str": strat_summary["rsi"],
     }
 # ==============================================================================
-# backtest_exit_mix.py [Part 5 / 5]
+# backtest_topix_regime_exit.py [Part 5 / 5]
 # ==============================================================================
-def evaluate_timeframe_exits(
+def evaluate_timeframe_topix(
     tf_label: str,
     period_str: str,
     interval_str: str,
@@ -711,6 +756,7 @@ def evaluate_timeframe_exits(
     pre_panic_by_date: dict[Any, int],
     dsc_count_by_date: dict[Any, int],
     median_vr_map: dict[datetime.date, float],
+    tpx_regime_map: dict[datetime.date, dict[str, bool]],
 ) -> None:
     t_sub = time.time()
     today = datetime.date.today()
@@ -719,7 +765,7 @@ def evaluate_timeframe_exits(
     sub_signals = [s for s in raw_signals if s["signal_date"].date() >= cutoff_d]
     target_codes = sorted({s["ticker"] for s in sub_signals})
 
-    print(f"直近{days_back}日「{tf_label}」出口M1〜M5一括検証（対象: {len(target_codes)}銘柄）-> データ取得中...")
+    print(f"直近{days_back}日「{tf_label}」TOPIX MA5/MA25別出口切替検証（対象: {len(target_codes)}銘柄）-> データ取得中...")
 
     chunk_sz = 150 if interval_str == "1h" else 50
     intra_map = fetch_intraday_data(target_codes, period_str, interval_str, chunk_size=chunk_sz)
@@ -734,14 +780,14 @@ def evaluate_timeframe_exits(
         if df_d is None or df_i is None:
             continue
         for st_key, mode, lb, sl_p, _ in s["candidates"]:
-            exit_dict = resolve_all_exits_for_signal(
+            exit_dict = resolve_base_and_m4_for_signal(
                 df_d, df_i, s["sig_idx"], st_key, mode, s["c_now"], lb, sl_p, rng
             )
             if exit_dict:
                 resolved_map[(ticker, s["signal_date"], st_key)] = exit_dict
 
     print("=" * 134)
-    print(f"■ {tf_label}({days_back}日)：出口戦略（E4・E5・E6 組み合わせ比較）（3本体制：DSC・MA25・RSI）")
+    print(f"■ {tf_label}({days_back}日)：TOPIX(1306.T) MA5/MA25 地合い別 出口切替比較（3本体制）")
     print("=" * 134)
     print("【全体ポートフォリオ成績（初期300万円・税引前/後）】")
     h1 = f"  {'パターン':<44} | {'総約定':>5} | {'全体勝率':>7} | {'PF':>5} | {'最大DD':>6} | {'税引前資産':>9} | {'総損益':>8} | {'税引後資産':>9}"
@@ -749,32 +795,32 @@ def evaluate_timeframe_exits(
     print("  " + "-" * (len(h1) + 12))
 
     variant_results: list[tuple[str, dict[str, Any]]] = []
-    for e_key, e_label in EXIT_VARIANTS:
-        res = run_simulation_for_exit(
+    for r_key, r_label in REGIME_VARIANTS:
+        res = run_simulation_for_regime_switch(
             sub_signals,
             resolved_map,
             pre_panic_by_date,
             dsc_count_by_date,
             median_vr_map,
-            e_key,
+            tpx_regime_map,
+            r_key,
         )
-        variant_results.append((e_label, res))
+        variant_results.append((r_label, res))
         pnl_man = (res["final_gross"] - 3_000_000) / 10000
         print(
-            f"  {e_label:<44} | {res['total_trades']:>4}回 | {res['win_rate']:>6.1f}% | "
+            f"  {r_label:<44} | {res['total_trades']:>4}回 | {res['win_rate']:>6.1f}% | "
             f"{res['pf']:>5.2f} | {res['max_dd']:>5.1f}% | {res['final_gross']/10000:>7.1f}万 | "
             f"{pnl_man:>+6.1f}万 | {res['final_net']/10000:>7.1f}万"
         )
 
-    print("\n【決済理由の内訳 ＆ 戦略別単体損益】")
-    h2 = f"  {'パターン':<44} | {'利確/追従':>8} | {'損切率':>6} | {'5日撤退':>7} | {'満期率':>6} | {'DSC損益':>12} | {'MA25損益':>12} | {'RSI損益':>12}"
+    print("\n【M4採用比率 ＆ 戦略別単体損益】")
+    h2 = f"  {'パターン':<44} | {'M4適用率':>8} | {'DSC損益(回数)':>14} | {'MA25損益(回数)':>14} | {'RSI損益(回数)':>14}"
     print(h2)
     print("  " + "-" * (len(h2) + 8))
-    for e_label, res in variant_results:
+    for r_label, res in variant_results:
         print(
-            f"  {e_label:<44} | {res['tp_rate']:>7.1f}% | {res['sl_rate']:>5.1f}% | "
-            f"{res['e5_rate']:>6.1f}% | {res['tm_rate']:>5.1f}% | "
-            f"{res['dsc_str']:>12} | {res['ma25_str']:>12} | {res['rsi_str']:>12}"
+            f"  {r_label:<44} | {res['m4_ratio']:>7.1f}% | "
+            f"{res['dsc_str']:>14} | {res['ma25_str']:>14} | {res['rsi_str']:>14}"
         )
     print("=" * 134)
     print(f"完了（処理時間: {time.time() - t_sub:.1f}秒）\n")
@@ -784,7 +830,9 @@ def main() -> None:
     tickers = get_prime_tickers()
     codes = list(tickers.keys())
 
+    tpx_regime_map = fetch_topix_ma_regime(BT_CONFIG["DAILY_PERIOD"])
     daily_map: dict[str, pd.DataFrame] = {}
+
     for i in range(0, len(codes), BT_CONFIG["CHUNK_SIZE"]):
         chunk = codes[i : i + BT_CONFIG["CHUNK_SIZE"]]
         try:
@@ -823,17 +871,18 @@ def main() -> None:
         d: float(np.median(vrs)) for d, vrs in vol_ratios_by_date.items() if vrs
     }
 
-    evaluate_timeframe_exits(
+    evaluate_timeframe_topix(
         "1時間足", "730d", "1h", 730,
-        daily_map, raw_signals, pre_panic_by_date, dsc_count_by_date, median_vr_map
+        daily_map, raw_signals, pre_panic_by_date, dsc_count_by_date, median_vr_map, tpx_regime_map
     )
 
-    evaluate_timeframe_exits(
+    evaluate_timeframe_topix(
         "5分足", "60d", "5m", 60,
-        daily_map, raw_signals, pre_panic_by_date, dsc_count_by_date, median_vr_map
+        daily_map, raw_signals, pre_panic_by_date, dsc_count_by_date, median_vr_map, tpx_regime_map
     )
 
     print(f"全工程完了（合計処理時間: {time.time() - t_start:.1f}秒）")
 
 if __name__ == "__main__":
     main()
+
