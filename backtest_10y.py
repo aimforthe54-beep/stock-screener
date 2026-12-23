@@ -235,12 +235,14 @@ def simulate_trade_outcome_intraday(
                 else:
                     continue
         else:
-            max_allowed_open = c_now * (1.0 + BT_CONFIG["MAX_GAP_UP_PCT"] / 100.0)
+            max_gap = 2.5 if strategy == "dsc" else BT_CONFIG["MAX_GAP_UP_PCT"]
+            max_allowed_open = c_now * (1.0 + max_gap / 100.0)
             if b_open <= sl or b_open > max_allowed_open:
                 return None
             actual_entry = b_open
             entry_time = ts
             break
+
 
     if actual_entry is None or entry_time is None:
         return None
