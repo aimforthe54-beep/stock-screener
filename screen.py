@@ -1,6 +1,6 @@
 # ==============================================================================
 # screen_prod_3strategies.py [Part 1 / 6]
-# 本番用スクリーニングスクリプト（3本体制：DSC・MA25・RSI / BB常時OFF / 堅牢化版）
+# 本番用スクリーニングスクリプト（3本体制：DSC・MA25・RSI / TOPIX O2出口切替搭載版）
 # ==============================================================================
 import argparse
 import csv
@@ -258,6 +258,46 @@ def get_nikkei_status() -> tuple[str, float]:
     except Exception as e:
         print(f"[Warn] 日経平均取得失敗: {e}")
         return "地合いデータ取得不可", 0.0
+
+def get_topix_exit_regime() -> tuple[bool, str]:
+    """TOPIX連動ETF(1306.T)の『終値 > MA5 > MA25 かつ 終値 < BB+1.5σ』(O2ルール)を判定"""
+    try:
+        raw = yf.download("1306.T", period="3mo", progress=False)
+        df = normalize_ohlcv_df(raw)
+        if df is None or len(df) < 25:
+            return False, "TOPIXデータ取得不可 → 🎯 **通常出口モード（+3%指値利確 / 10日目満期）**"
+
+        cl = df["Close"]
+        c_now = float(cl.iloc[-1])
+        m5_now = float(cl.rolling(5).mean().iloc[-1])
+        m20_now = float(cl.rolling(20).mean().iloc[-1])
+        std20_now = float(cl.rolling(20).std().iloc[-1])
+        m25_now = float(cl.rolling(25).mean().iloc[-1])
+        bb15_now = m20_now + std20_now * 1.5
+
+        is_uptrend = (c_now > m5_now) and (m5_now > m25_now)
+        is_not_overheated = c_now < bb15_now
+
+        if is_uptrend and is_not_overheated:
+            return (
+                True,
+                f"TOPIX適温上昇({c_now:,.1f} > MA5:{m5_now:,.1f} > MA25:{m25_now:,.1f} / BB+1.5σ:{bb15_now:,.1f}未満) "
+                f"→ 🚀 **M4出口モード（5日目引け+0.5%未満撤退 / +2.5%超え高値-1.0%追従）**",
+            )
+        elif is_uptrend and not is_not_overheated:
+            return (
+                False,
+                f"TOPIX過熱警戒({c_now:,.1f} ≧ BB+1.5σ:{bb15_now:,.1f}) "
+                f"→ 🛡️ **通常出口モード（反落警戒のため+3%指値利確 / 10日目満期）**",
+            )
+        return (
+            False,
+            f"TOPIX調整/レンジ({c_now:,.1f} / MA5:{m5_now:,.1f} / MA25:{m25_now:,.1f}) "
+            f"→ 🎯 **通常出口モード（+3%指値利確 / 10日目満期）**",
+        )
+    except Exception as e:
+        print(f"[Warn] TOPIX取得失敗: {e}")
+        return False, "TOPIXデータ取得不可 → 🎯 **通常出口モード（+3%指値利確 / 10日目満期）**"
 
 def get_prime_tickers() -> dict[str, tuple[str, str]]:
     try:
@@ -552,7 +592,11 @@ def calc_indicators(
 # ==============================================================================
 # screen_prod_3strategies.py [Part 4 / 6]
 # ==============================================================================
-def format_trade_guide(ind: dict[str, Any], mode: str = "direct") -> tuple[str, float, float]:
+def format_trade_guide(
+    ind: dict[str, Any],
+    mode: str = "direct",
+    is_m4_mode: bool = False,
+) -> tuple[str, float, float]:
     cl = ind["close"]
 
     if mode == "limit":
@@ -563,6 +607,10 @@ def format_trade_guide(ind: dict[str, Any], mode: str = "direct") -> tuple[str, 
         denom = max(entry - sl, 0.01)
         sl_pct = ((sl - entry) / entry) * 100
         rr = (tp - entry) / denom
+        if is_m4_mode:
+            cut5_p = round_to_tick(entry * 1.005, mode="ceil")
+            trail_p = round_to_tick(entry * 1.025, mode="ceil")
+            return f"\n　┗ 指値({disc:.1f}%):{fmt_price(entry)} / 追従開始(+2.5%):{fmt_price(trail_p)} / 5日撤退:{fmt_price(cut5_p)} / 損切:{fmt_price(sl)}({sl_pct:.1f}%,RR:{rr:.2f})", rr, sl
         return f"\n　┗ 指値({disc:.1f}%):{fmt_price(entry)} / 利確:{fmt_price(tp)} / 損切:{fmt_price(sl)}({sl_pct:.1f}%,RR:{rr:.2f})", rr, sl
     elif mode == "dsc":
         tp = ind["tp_dsc"]
@@ -570,6 +618,9 @@ def format_trade_guide(ind: dict[str, Any], mode: str = "direct") -> tuple[str, 
         denom = max(cl - sl, 0.01)
         sl_pct = ((sl - cl) / cl) * 100
         rr = (tp - cl) / denom
+        if is_m4_mode:
+            cut5_p = round_to_tick(cl * 1.005, mode="ceil")
+            return f"\n　┗ 成行(上限{fmt_price(ind['max_gap_open'])}) / 追従開始(+7%):{fmt_price(tp)} / 5日撤退:{fmt_price(cut5_p)} / 深め損切:{fmt_price(sl)}({sl_pct:.1f}%,RR:{rr:.2f})", rr, sl
         return f"\n　┗ 成行(上限{fmt_price(ind['max_gap_open'])}) / +7%利確:{fmt_price(tp)} / 深め損切:{fmt_price(sl)}({sl_pct:.1f}%,RR:{rr:.2f})", rr, sl
     else:
         tp = ind["tp_direct"]
@@ -577,6 +628,10 @@ def format_trade_guide(ind: dict[str, Any], mode: str = "direct") -> tuple[str, 
         denom = max(cl - sl, 0.01)
         sl_pct = ((sl - cl) / cl) * 100
         rr = (tp - cl) / denom
+        if is_m4_mode:
+            cut5_p = round_to_tick(cl * 1.005, mode="ceil")
+            trail_p = round_to_tick(cl * 1.025, mode="ceil")
+            return f"\n　┗ 成行(上限{fmt_price(ind['max_gap_open'])}) / 追従開始(+2.5%):{fmt_price(trail_p)} / 5日撤退:{fmt_price(cut5_p)} / 損切:{fmt_price(sl)}({sl_pct:.1f}%,RR:{rr:.2f})", rr, sl
         return f"\n　┗ 成行(上限{fmt_price(ind['max_gap_open'])}) / +3%利確:{fmt_price(tp)} / 損切:{fmt_price(sl)}({sl_pct:.1f}%,RR:{rr:.2f})", rr, sl
 
 def check_deep_sell_climax(
@@ -586,6 +641,7 @@ def check_deep_sell_climax(
     tag: str,
     results: dict[str, list[dict[str, Any]]],
     market_stats: dict[str, Any],
+    is_m4_mode: bool = False,
 ) -> bool:
     if not (
         ind["vol_20d"] >= CONFIG["MIN_VOL_SELLCLIMAX"]
@@ -613,7 +669,7 @@ def check_deep_sell_climax(
     kairi = ind["kairi_25"]
     slope = ind["ma25_slope"]
 
-    guide, rr, sl = format_trade_guide(ind, "dsc")
+    guide, rr, sl = format_trade_guide(ind, "dsc", is_m4_mode=is_m4_mode)
     ind_copy = dict(ind)
     ind_copy["used_sl"] = sl
     text = f"・{label}：{fmt_price(cl)}円({ind['unit_cost_man']:.1f}万/代{ind['turnover_oku']:.0f}億) (乖離{kairi:.1f}% / 傾き{slope:.2f}%{m_info}){tag}{guide}"
@@ -621,7 +677,12 @@ def check_deep_sell_climax(
     return True
 
 def check_core_pullback_strategies(
-    ind: dict[str, Any], label: str, tag: str, vol_sort: float, results: dict[str, list[dict[str, Any]]]
+    ind: dict[str, Any],
+    label: str,
+    tag: str,
+    vol_sort: float,
+    results: dict[str, list[dict[str, Any]]],
+    is_m4_mode: bool = False,
 ) -> None:
     cl = ind["close"]
     min_rr_limit = CONFIG["MIN_RR_LIMIT"]
@@ -640,7 +701,7 @@ def check_core_pullback_strategies(
         and ind["ma25_slope_5d"] >= -0.1
         and ma25 > ind["ma75_now"]
     ):
-        guide, rr, sl = format_trade_guide(ind, "limit")
+        guide, rr, sl = format_trade_guide(ind, "limit", is_m4_mode=is_m4_mode)
         if rr >= min_rr_limit:
             ind_copy = dict(ind)
             ind_copy["used_sl"] = sl
@@ -656,7 +717,7 @@ def check_core_pullback_strategies(
         and cl > ind["open"]
         and ind["is_rebound_bar"]
     ):
-        guide, rr, sl = format_trade_guide(ind, "direct")
+        guide, rr, sl = format_trade_guide(ind, "direct", is_m4_mode=is_m4_mode)
         if rr >= min_rr_direct:
             ind_copy = dict(ind)
             ind_copy["used_sl"] = sl
@@ -675,7 +736,7 @@ def check_core_pullback_strategies(
         and ind["vol_today_ratio"] >= 1.2
         and cl > ind["open"]
     ):
-        guide, rr, sl = format_trade_guide(ind, "limit")
+        guide, rr, sl = format_trade_guide(ind, "limit", is_m4_mode=is_m4_mode)
         if rr >= min_rr_limit:
             ind_copy = dict(ind)
             ind_copy["used_sl"] = sl
@@ -703,6 +764,7 @@ def analyze_stock(
     prev_m: dict[str, float],
     results: dict[str, list[dict[str, Any]]],
     market_stats: dict[str, Any],
+    is_m4_mode: bool = False,
 ) -> None:
     ind = calc_indicators(df, curr_m.get(code), prev_m.get(code))
     if ind is None:
@@ -730,7 +792,7 @@ def analyze_stock(
     tag = f" [{dtc_str}出来高{vol_r:.1f}倍]"
     vol_sort = -vol_r
 
-    hit_dsc = check_deep_sell_climax(df, ind, label, tag, results, market_stats)
+    hit_dsc = check_deep_sell_climax(df, ind, label, tag, results, market_stats, is_m4_mode=is_m4_mode)
     if hit_dsc and not CONFIG["ALLOW_DUPLICATE_SIGNALS"]:
         return
 
@@ -740,7 +802,7 @@ def analyze_stock(
     if dtc is not None and dtc > CONFIG["MAX_DAYS_TO_COVER"]:
         return
 
-    check_core_pullback_strategies(ind, label, tag, vol_sort, results)
+    check_core_pullback_strategies(ind, label, tag, vol_sort, results, is_m4_mode=is_m4_mode)
 # ==============================================================================
 # screen_prod_3strategies.py [Part 5 / 6]
 # ==============================================================================
@@ -790,6 +852,7 @@ def enrich_and_save_csv(
     base_date: datetime.date,
     entry_date: datetime.date,
     exit_10d_date: datetime.date,
+    is_m4_mode: bool = False,
     dry_run: bool = False,
 ) -> dict[str, str]:
     unique_codes = {
@@ -831,6 +894,7 @@ def enrich_and_save_csv(
         "bb": "BBスクイーズ(指値)",
     }
 
+    exit_mode_label = "M4(5日撤退+2.5%追従)" if is_m4_mode else "通常(+3%指値)"
     rows_to_write: list[list[Any]] = []
     for key, items in results.items():
         strat_label = strategy_names.get(key, key)
@@ -870,7 +934,7 @@ def enrich_and_save_csv(
                     fmt_price(ind.get("used_sl", ind["sl_direct"])),
                     round(ind["days_to_cover"], 2) if ind["days_to_cover"] is not None else "",
                     round(ind["vol_today_ratio"], 2),
-                    warn.strip(),
+                    f"{warn.strip()} [{exit_mode_label}]".strip(),
                 ])
 
     if not dry_run and rows_to_write:
@@ -941,7 +1005,7 @@ def send_discord_chunks(messages: list[str], dry_run: bool = False) -> None:
         post_discord_with_retry(buf.strip())
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="日本株スイングスクリーニング（3本体制）")
+    parser = argparse.ArgumentParser(description="日本株スイングスクリーニング（3本体制・TOPIX O2出口切替搭載）")
     parser.add_argument("--dry-run", action="store_true", help="Discord送信・CSV保存を行わずコンソール出力のみ行う")
     args = parser.parse_args()
 
@@ -951,8 +1015,10 @@ def main() -> None:
         return
 
     next_td = get_next_trading_day(today)
+    exit_5d = get_nth_trading_day(next_td, 5)
     exit_10d = get_nth_trading_day(next_td, 10)
     nk_status, _ = get_nikkei_status()
+    is_m4_mode, topix_exit_status = get_topix_exit_regime()
     tickers = get_prime_tickers()
     if not tickers:
         print("銘柄一覧が取得できませんでした。")
@@ -996,7 +1062,7 @@ def main() -> None:
                     if df is None:
                         market_stats["error_count"] += 1
                         continue
-                    analyze_stock(code, tickers[code], df, curr_m, prev_m, results, market_stats)
+                    analyze_stock(code, tickers[code], df, curr_m, prev_m, results, market_stats, is_m4_mode=is_m4_mode)
                 except Exception as e:
                     market_stats["error_count"] += 1
                     if market_stats["error_count"] <= 5:
@@ -1010,7 +1076,7 @@ def main() -> None:
     median_vr = float(np.median(vol_ratios)) if vol_ratios else None
     regime = get_auto_market_regime(next_td, median_vr)
 
-    enrich_and_save_csv(results, today, next_td, exit_10d, dry_run=args.dry_run)
+    enrich_and_save_csv(results, today, next_td, exit_10d, is_m4_mode=is_m4_mode, dry_run=args.dry_run)
 
     raw_dsc = market_stats["raw_dsc_count"]
     pre_panic = market_stats["pre_panic_count"]
@@ -1019,10 +1085,17 @@ def main() -> None:
     err_cnt = market_stats["error_count"]
     rpo_pct = (rpo_cnt / valid_cnt) * 100
 
+    deadline_line = (
+        f"・📅 **手仕舞い期限**：**5日目引け(+0.5%未満撤退): {exit_5d.month}/{exit_5d.day}({WEEKDAY_JP[exit_5d.weekday()]})** / 最終期限(10日目引け): **{exit_10d.month}/{exit_10d.day}({WEEKDAY_JP[exit_10d.weekday()]})**"
+        if is_m4_mode
+        else f"・📅 **手仕舞い期限（10営業日目引け）**：**{exit_10d.month}/{exit_10d.day}({WEEKDAY_JP[exit_10d.weekday()]})**"
+    )
+
     header_lines = [
         f"📊 **【日本株スクリーニング｜3本体制】{next_td.month}/{next_td.day}({WEEKDAY_JP[next_td.weekday()]}) 発注用**",
-        f"・📅 **手仕舞い期限（10営業日目引け）**：**{exit_10d.month}/{exit_10d.day}({WEEKDAY_JP[exit_10d.weekday()]})**",
+        deadline_line,
         f"・{nk_status}",
+        f"・{topix_exit_status}",
         f"・逆PO比率：{rpo_pct:.1f}% ({rpo_cnt}/{valid_cnt}銘柄 / 取得除外:{err_cnt}件) / 暴落予兆：{pre_panic}件 / セリクラ発生：{raw_dsc}件",
     ]
 
@@ -1047,7 +1120,7 @@ def main() -> None:
         blocks.append(format_section("③ RSI押し目（成行）", results["rsi"]))
 
     send_discord_chunks(blocks, dry_run=args.dry_run)
-    print(f"[{today}] スクリーニング完了（有効:{market_stats['valid_count']} / 除外:{err_cnt} / DSC:{len(results['dsc'])} / MA25:{len(results['ma25'])} / RSI:{len(results['rsi'])}）")
+    print(f"[{today}] スクリーニング完了（有効:{market_stats['valid_count']} / 除外:{err_cnt} / DSC:{len(results['dsc'])} / MA25:{len(results['ma25'])} / RSI:{len(results['rsi'])} / M4モード:{is_m4_mode}）")
 
 if __name__ == "__main__":
     main()
