@@ -1,25 +1,22 @@
 # ==============================================================================
-# backtest_1h_rr_compare.py [Part 1 / 5]
-# 直近730日「1時間足」比較検証（決済理由・平均利確日数・10日時間切れ内訳付き）
+# backtest_5m_bb_compare.py [Part 1 / 5]
+# 直近60日「5分足」比較検証（現行BB制限 vs BB常時OFF ＋ 決済内訳付き）
 # ==============================================================================
 import datetime
 import io
 import math
-import os
 import random
 import subprocess
 import sys
 import time
 from typing import Any
 
-for pkg in ("openpyxl", "xlrd", "matplotlib"):
+for pkg in ("openpyxl", "xlrd"):
     try:
         __import__(pkg)
     except ImportError:
         subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", pkg])
 
-import matplotlib
-matplotlib.use("Agg")
 import numpy as np
 import pandas as pd
 import requests
@@ -29,9 +26,9 @@ from bs4 import BeautifulSoup
 BT_CONFIG = {
     "INITIAL_CAPITAL": 3_000_000,
     "MAX_POSITIONS": 3,
-    "DAILY_PERIOD": "3y",
-    "INTRADAY_PERIOD": "730d",
-    "INTRADAY_INTERVAL": "1h",
+    "DAILY_PERIOD": "1y",
+    "INTRADAY_PERIOD": "60d",
+    "INTRADAY_INTERVAL": "5m",
     "MAX_BUDGET": 1_000_000,
     "MIN_TURNOVER_20D": 500_000_000,
     "MIN_VOL_SELLCLIMAX": 500_000,
@@ -39,8 +36,7 @@ BT_CONFIG = {
     "MAX_DAILY_GAIN": 3.5,
     "MAX_DROP_30D_HIGH": -10.0,
     "MIN_RR_LIMIT": 1.35,
-    "MIN_RR_DIRECT_BASE": 1.30,  # 現行閾値
-    "MIN_RR_DIRECT_HIGH": 1.50,  # 引き上げ検証用閾値
+    "MIN_RR_DIRECT": 1.30,
     "MAX_GAP_UP_PCT": 1.5,
     "PANIC_ALERT_COUNT": 8,
     "PRE_PANIC_CRASH_COUNT": 15,
@@ -148,11 +144,11 @@ def get_prime_tickers() -> dict[str, str]:
         print(f"[Error] 銘柄取得失敗: {e}")
         return {}
 # ==============================================================================
-# backtest_1h_rr_compare.py [Part 2 / 5]
+# backtest_5m_bb_compare.py [Part 2 / 5]
 # ==============================================================================
 def fetch_intraday_data(codes: list[str]) -> dict[str, pd.DataFrame]:
     intraday_map: dict[str, pd.DataFrame] = {}
-    chunk_size = 200
+    chunk_size = 150
     for i in range(0, len(codes), chunk_size):
         chunk = codes[i : i + chunk_size]
         try:
@@ -302,7 +298,7 @@ def simulate_trade_outcome_intraday(
         "hold_days": hold_days,
     }
 # ==============================================================================
-# backtest_1h_rr_compare.py [Part 3 / 5]
+# backtest_5m_bb_compare.py [Part 3 / 5]
 # ==============================================================================
 def extract_raw_candidates(
     code: str,
@@ -458,7 +454,7 @@ def extract_raw_candidates(
             if (
                 m75 > m75_prev and m25 > m75 and r_prev <= 42.0 and r_now > r_prev
                 and drop_from_30d >= BT_CONFIG["MAX_DROP_30D_HIGH"]
-                and c_now > o_now and is_rebound and rr_direct >= BT_CONFIG["MIN_RR_DIRECT_BASE"]
+                and c_now > o_now and is_rebound and rr_direct >= BT_CONFIG["MIN_RR_DIRECT"]
             ):
                 candidates.append(("rsi", "direct", c_now, sl_direct, rr_direct))
 
@@ -487,7 +483,7 @@ def extract_raw_candidates(
 
     return raw_signals
 # ==============================================================================
-# backtest_1h_rr_compare.py [Part 4 / 5]
+# backtest_5m_bb_compare.py [Part 4 / 5]
 # ==============================================================================
 def calc_breakdown_metrics(trades: list[dict[str, Any]]) -> dict[str, Any]:
     n = len(trades)
@@ -521,23 +517,22 @@ def run_simulation_intraday(
     pre_panic_by_date: dict[Any, int],
     dsc_count_by_date: dict[Any, int],
     median_vr_map: dict[datetime.date, float],
-    min_rr_direct: float,
+    disable_bb: bool = False,
 ) -> dict[str, Any]:
     if not resolved_signals:
         return {}
 
     filtered_sigs = []
     skipped_by_guard = 0
-    skipped_by_regime_bb = 0
-    skipped_by_rr = 0
+    skipped_by_bb = 0
 
     for s in resolved_signals:
         valid_cands = [
             c for c in s["resolved_candidates"]
-            if not (c["strategy"] == "rsi" and c["rr"] < min_rr_direct)
+            if not (disable_bb and c["strategy"] == "bb")
         ]
         if not valid_cands:
-            skipped_by_rr += 1
+            skipped_by_bb += 1
             continue
 
         chosen = valid_cands[0]
@@ -554,7 +549,7 @@ def run_simulation_intraday(
         if chosen["strategy"] == "bb":
             regime = get_backtest_regime(sig_d, median_vr_map.get(sig_d))
             if regime["restrict_bb"]:
-                skipped_by_regime_bb += 1
+                skipped_by_bb += 1
                 continue
 
         filtered_sigs.append({
@@ -658,9 +653,8 @@ def run_simulation_intraday(
 
     return {
         "executed_count": len(executed_trades),
-        "skipped_by_rr": skipped_by_rr,
+        "skipped_by_bb": skipped_by_bb,
         "skipped_by_guard": skipped_by_guard,
-        "skipped_by_regime_bb": skipped_by_regime_bb,
         "win_rate": win_rate,
         "avg_win": avg_win,
         "avg_loss": avg_loss,
@@ -679,12 +673,12 @@ def print_summary(title: str, res: dict[str, Any]) -> None:
     if not res:
         print("・約定なし")
         return
-    print(f"・実約定数：{res['executed_count']:,}回（RR不足除外：{res['skipped_by_rr']}件 / 予兆回避：{res['skipped_by_guard']}回）")
+    print(f"・実約定数：{res['executed_count']:,}回（BB除外：{res['skipped_by_bb']}件 / 予兆回避：{res['skipped_by_guard']}回）")
     print(f"・全体勝率：{res['win_rate']:.1f}%（平均勝ち:{res['avg_win']:+.2f}% / 平均負け:{res['avg_loss']:+.2f}% / PF:{res['pf']:.2f}）")
     print(f"・最大ドローダウン：{res['max_dd_pct']:.1f}%")
     print(f"・最終資産（税引前）：{res['final_gross']/10000:,.1f}万円（損益: {(res['final_gross']-3000000)/10000:+.1f}万円）")
     print(f"・最終資産（税引後）：{res['final_net']/10000:,.1f}万円")
-    print("\n【戦略別・決済理由＆保有日数内訳（1時間足・取引制限あり・同値約定20%）】")
+    print("\n【戦略別・決済理由＆保有日数内訳（5分足・取引制限あり・同値約定20%）】")
     header = f"  {'戦略':<24} | {'約定':>4} | {'利確率':>6} | {'損切率':>6} | {'10日流':>6} | {'平均利確日':>8} | {'流平均損益':>8} | {'流勝率':>6} | {'合計損益':>8}"
     print(header)
     print("  " + "-" * (len(header) + 12))
@@ -701,7 +695,7 @@ def print_summary(title: str, res: dict[str, Any]) -> None:
         )
     print("=" * 98 + "\n")
 # ==============================================================================
-# backtest_1h_rr_compare.py [Part 5 / 5]
+# backtest_5m_bb_compare.py [Part 5 / 5]
 # ==============================================================================
 def main() -> None:
     t0 = time.time()
@@ -740,7 +734,7 @@ def main() -> None:
             continue
         time.sleep(0.5)
 
-    cutoff_date = datetime.date.today() - datetime.timedelta(days=728)
+    cutoff_date = datetime.date.today() - datetime.timedelta(days=58)
     pre_panic_by_date: dict[Any, int] = {}
     dsc_count_by_date: dict[Any, int] = {}
     vol_ratios_by_date: dict[Any, list[float]] = {}
@@ -759,7 +753,7 @@ def main() -> None:
         raw_signals.extend(sigs)
 
     target_codes = sorted(list({s["ticker"] for s in raw_signals}))
-    print(f"直近730日「1時間足」RR閾値比較（候補: {len(raw_signals)}件 / 対象: {len(target_codes)}銘柄）-> 1時間足取得中...")
+    print(f"直近60日「5分足」BB有無比較（候補: {len(raw_signals)}件 / 対象: {len(target_codes)}銘柄）-> 5分足取得中...")
     intraday_map = fetch_intraday_data(target_codes)
 
     resolved_signals: list[dict[str, Any]] = []
@@ -800,23 +794,23 @@ def main() -> None:
         d: float(np.median(vrs)) for d, vrs in vol_ratios_by_date.items() if vrs
     }
 
-    res_base = run_simulation_intraday(
+    res_with_bb = run_simulation_intraday(
         resolved_signals,
         pre_panic_by_date,
         dsc_count_by_date,
         median_vr_map,
-        BT_CONFIG["MIN_RR_DIRECT_BASE"],
+        disable_bb=False,
     )
-    print_summary(f"現行基準（MIN_RR_DIRECT = {BT_CONFIG['MIN_RR_DIRECT_BASE']:.2f}）", res_base)
+    print_summary("現行基準（BBあり・取引制限時のみ停止）", res_with_bb)
 
-    res_high = run_simulation_intraday(
+    res_no_bb = run_simulation_intraday(
         resolved_signals,
         pre_panic_by_date,
         dsc_count_by_date,
         median_vr_map,
-        BT_CONFIG["MIN_RR_DIRECT_HIGH"],
+        disable_bb=True,
     )
-    print_summary(f"引き上げ検証（MIN_RR_DIRECT = {BT_CONFIG['MIN_RR_DIRECT_HIGH']:.2f}）", res_high)
+    print_summary("BB常時OFF検証（DSC・MA25・RSIの3戦略のみ）", res_no_bb)
     print(f"完了（処理時間: {time.time() - t0:.1f}秒）")
 
 if __name__ == "__main__":
