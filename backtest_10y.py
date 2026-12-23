@@ -1,6 +1,6 @@
 # ==============================================================================
-# backtest_1h_5m_compare.py [Part 1 / 6]
-# 3本体制（DSC・MA25・RSI）1時間足(730日)＆5分足(60日) 約定率＆決済内訳検証
+# backtest_rsi_improve.py [Part 1 / 6]
+# 3本体制「RSI押し目」改善パターン一括比較（1時間足730日 ＆ 5分足60日）
 # ==============================================================================
 import datetime
 import io
@@ -51,19 +51,13 @@ BT_CONFIG = {
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 JPX_BASE = "https://" + ".".join(["www", "jpx", "co", "jp"])
 
-STRATEGY_PRIORITY = {
-    "dsc": 1,
-    "ma25": 2,
-    "rsi": 3,
-    "bb": 4,
-}
-
-STRATEGY_LABELS = {
-    "dsc": "1位:ディープセリクラ(成行)",
-    "ma25": "2位:新MA25押し目(指値)",
-    "rsi": "3位:RSI押し目(成行)",
-    "bb": "4位:BBスクイーズ(指値)",
-}
+RSI_VARIANTS = [
+    ("rsi_base", "現行RSI（成行・RSI<=42・通常陽線）"),
+    ("rsi_lim",  "案A（指値化・RSI<=42・通常陽線）"),
+    ("rsi_vol",  "案B（成行・出来高1.1倍＋強陽線）"),
+    ("rsi_38",   "案C（成行・RSI<=38＋出来高1.1＋強陽線）"),
+    ("rsi_all",  "案D（指値化・RSI<=38＋出来高1.1＋強陽線）"),
+]
 
 def round_to_tse_tick(price: float, mode: str = "floor") -> float:
     if price <= 0:
@@ -102,31 +96,21 @@ def get_backtest_regime(
 ) -> dict[str, Any]:
     m, d = target_date.month, target_date.day
     max_slots = BT_CONFIG["MAX_POSITIONS"]
-    restrict_bb = False
 
     if (m == 12 and 23 <= d <= 25) or (m == 1 and 4 <= d <= 5):
         max_slots = min(max_slots, 2)
-        restrict_bb = True
     elif m == 12 and 26 <= d <= 30:
         max_slots = min(max_slots, 1)
-        restrict_bb = True
     elif (m == 4 and d >= 28) or (m == 5 and d <= 6) or (m == 8 and 11 <= d <= 16):
         max_slots = min(max_slots, 2)
-        restrict_bb = True
 
     if is_major_sq_week(target_date):
         max_slots = min(max_slots, 2)
-        restrict_bb = True
 
     if median_vol_ratio is not None and median_vol_ratio <= 0.75:
         max_slots = min(max_slots, 2)
-        restrict_bb = True
 
-    return {
-        "is_restricted": restrict_bb,
-        "max_slots": max_slots,
-        "restrict_bb": restrict_bb,
-    }
+    return {"max_slots": max_slots}
 
 def extract_clean_ohlcv(data: pd.DataFrame, code: str, chunk_len: int) -> pd.DataFrame | None:
     if data is None or data.empty:
@@ -187,7 +171,7 @@ def get_prime_tickers() -> dict[str, str]:
         print(f"[Error] 銘柄取得失敗: {e}")
         return {}
 # ==============================================================================
-# backtest_1h_5m_compare.py [Part 2 / 6]
+# backtest_rsi_improve.py [Part 2 / 6]
 # ==============================================================================
 def fetch_intraday_data(
     codes: list[str],
@@ -343,7 +327,7 @@ def simulate_trade_outcome_intraday(
         "hold_days": hold_days,
     }
 # ==============================================================================
-# backtest_1h_5m_compare.py [Part 3 / 6]
+# backtest_rsi_improve.py [Part 3 / 6]
 # ==============================================================================
 def extract_raw_candidates(
     code: str,
@@ -371,18 +355,13 @@ def extract_raw_candidates(
     ma25_slope_5d = ((ma25 - ma25_5d_ago) / ma25_5d_ago) * 100
     std20 = close.rolling(20).std()
 
-    bb_upper = ma20 + std20 * 2
     bb_lower = ma20 - std20 * 2
-    bb_width = (bb_upper - bb_lower) / ma20
-
     macd = close.ewm(span=12, adjust=False).mean() - close.ewm(span=26, adjust=False).mean()
-    macd_sig = macd.ewm(span=9, adjust=False).mean()
 
     vol_20d = vol.rolling(20).mean()
     vol_spike_3d = vol.rolling(3).max() / vol_20d.replace(0, float("nan"))
     turnover_20d = (close * vol).rolling(20).mean()
     high_30d = high.rolling(30).max()
-    bb_width_q30 = bb_width.rolling(60).quantile(0.30)
 
     delta = close.diff()
     gain = delta.clip(lower=0).rolling(14).mean()
@@ -422,7 +401,6 @@ def extract_raw_candidates(
 
         m5 = float(ma5.iloc[i])
         m5_prev = float(ma5.iloc[i - 1])
-        m20 = float(ma20.iloc[i])
         m25 = float(ma25.iloc[i])
         m25_prev = float(ma25.iloc[i - 1])
         m75 = float(ma75.iloc[i])
@@ -434,7 +412,7 @@ def extract_raw_candidates(
         is_rebound = (c_now > o_now) or ((c_now - l_now) > (h_now - c_now))
         bar_range = h_now - l_now
         close_pos = ((c_now - l_now) / bar_range) if bar_range > 0 else 0.5
-        is_strong_bull_ma25 = (c_now > o_now) and (close_pos >= 0.60)
+        is_strong_bull = (c_now > o_now) and (close_pos >= 0.60)
 
         if is_rpo and kairi_25 <= -7.0 and v_20 >= BT_CONFIG["MIN_VOL_SELLCLIMAX"]:
             pre_panic_by_date[d_key] = pre_panic_by_date.get(d_key, 0) + 1
@@ -454,8 +432,10 @@ def extract_raw_candidates(
         rr_direct = (tp_direct - c_now) / max(c_now - sl_direct, 0.01)
         rr_dsc = (tp_dsc - c_now) / max(c_now - sl_dsc, 0.01)
 
+        # (base_strat, mode, entry_price, sl, rr)
         candidates: list[tuple[str, str, float, float, float]] = []
 
+        # 1位: DSC
         if (
             v_20 >= BT_CONFIG["MIN_VOL_SELLCLIMAX"]
             and is_rpo
@@ -475,18 +455,18 @@ def extract_raw_candidates(
             r_prev = float(rsi.iloc[i - 1])
             macd_now = float(macd.iloc[i])
             macd_prev = float(macd.iloc[i - 1])
-            macd_sig_now = float(macd_sig.iloc[i])
 
             had_recent_gc = (m5 > m25) and any(
                 float(ma5.iloc[i - d]) <= float(ma25.iloc[i - d]) for d in range(1, 13)
             )
+            # 2位: MA25押し目
             if (
                 had_recent_gc
                 and macd_now > 0
                 and macd_now >= macd_prev
                 and l_now < m25
                 and c_now >= m25
-                and is_strong_bull_ma25
+                and is_strong_bull
                 and is_rebound
                 and float(ma25_slope_5d.iloc[i]) >= -0.1
                 and m25 > m75
@@ -494,27 +474,35 @@ def extract_raw_candidates(
             ):
                 candidates.append(("ma25", "limit", limit_buy, sl_limit, rr_limit))
 
+            # 3位: RSI押し目（5パターンすべて同時判定して保持）
             h30 = float(high_30d.iloc[i])
             drop_from_30d = ((c_now - h30) / h30) * 100 if h30 > 0 else -99.0
-            if (
-                m75 > m75_prev and m25 > m75 and r_prev <= 42.0 and r_now > r_prev
+            base_rsi_trend = (
+                m75 > m75_prev
+                and m25 > m75
+                and r_now > r_prev
                 and drop_from_30d >= BT_CONFIG["MAX_DROP_30D_HIGH"]
-                and c_now > o_now and is_rebound and rr_direct >= BT_CONFIG["MIN_RR_DIRECT"]
-            ):
-                candidates.append(("rsi", "direct", c_now, sl_direct, rr_direct))
-
-            if (
-                float(bb_width.iloc[i]) <= float(bb_width_q30.iloc[i])
-                and macd_now > macd_sig_now and macd_now > macd_prev
-                and 45.0 <= r_now <= 65.0
-                and m25 >= m25_prev * 0.998 and c_now > m20
-                and vol_ratio >= 1.2 and c_now > o_now
-                and rr_limit >= BT_CONFIG["MIN_RR_LIMIT"]
-            ):
-                candidates.append(("bb", "limit", limit_buy, sl_limit, rr_limit))
+                and c_now > o_now
+                and is_rebound
+            )
+            if base_rsi_trend:
+                # 現行RSI
+                if r_prev <= 42.0 and rr_direct >= BT_CONFIG["MIN_RR_DIRECT"]:
+                    candidates.append(("rsi_base", "direct", c_now, sl_direct, rr_direct))
+                # 案A: 指値化
+                if r_prev <= 42.0 and rr_limit >= BT_CONFIG["MIN_RR_LIMIT"]:
+                    candidates.append(("rsi_lim", "limit", limit_buy, sl_limit, rr_limit))
+                # 案B: 成行 ＋ 出来高1.1倍 ＋ 強陽線
+                if r_prev <= 42.0 and vol_ratio >= 1.1 and is_strong_bull and rr_direct >= BT_CONFIG["MIN_RR_DIRECT"]:
+                    candidates.append(("rsi_vol", "direct", c_now, sl_direct, rr_direct))
+                # 案C: 成行 ＋ RSI<=38 ＋ 出来高1.1倍 ＋ 強陽線
+                if r_prev <= 38.0 and vol_ratio >= 1.1 and is_strong_bull and rr_direct >= BT_CONFIG["MIN_RR_DIRECT"]:
+                    candidates.append(("rsi_38", "direct", c_now, sl_direct, rr_direct))
+                # 案D: 指値化 ＋ RSI<=38 ＋ 出来高1.1倍 ＋ 強陽線
+                if r_prev <= 38.0 and vol_ratio >= 1.1 and is_strong_bull and rr_limit >= BT_CONFIG["MIN_RR_LIMIT"]:
+                    candidates.append(("rsi_all", "limit", limit_buy, sl_limit, rr_limit))
 
         if candidates:
-            candidates.sort(key=lambda x: STRATEGY_PRIORITY[x[0]])
             raw_signals.append({
                 "ticker": code,
                 "code": short_code,
@@ -528,103 +516,58 @@ def extract_raw_candidates(
 
     return raw_signals
 # ==============================================================================
-# backtest_1h_5m_compare.py [Part 4 / 6]
+# backtest_rsi_improve.py [Part 4 / 6]
 # ==============================================================================
-def calc_breakdown_metrics(trades: list[dict[str, Any]]) -> dict[str, Any]:
-    n = len(trades)
-    if n == 0:
-        return {
-            "count": 0, "win_rate": 0.0, "pnl": 0.0,
-            "tp_rate": 0.0, "sl_rate": 0.0, "time_rate": 0.0,
-            "avg_tp_days": 0.0, "avg_sl_days": 0.0,
-            "time_avg_ret": 0.0, "time_win_rate": 0.0,
-        }
-    wins = [t for t in trades if t["gross_pnl"] > 0]
-    tp_trades = [t for t in trades if t.get("exit_reason") == "TP"]
-    sl_trades = [t for t in trades if t.get("exit_reason") == "SL"]
-    tm_trades = [t for t in trades if t.get("exit_reason") == "TIME"]
-
-    return {
-        "count": n,
-        "win_rate": (len(wins) / n) * 100,
-        "pnl": sum(t["gross_pnl"] for t in trades),
-        "tp_rate": (len(tp_trades) / n) * 100,
-        "sl_rate": (len(sl_trades) / n) * 100,
-        "time_rate": (len(tm_trades) / n) * 100,
-        "avg_tp_days": (sum(t["hold_days"] for t in tp_trades) / len(tp_trades)) if tp_trades else 0.0,
-        "avg_sl_days": (sum(t["hold_days"] for t in sl_trades) / len(sl_trades)) if sl_trades else 0.0,
-        "time_avg_ret": (sum(t["ret_pct"] for t in tm_trades) / len(tm_trades)) if tm_trades else 0.0,
-        "time_win_rate": (len([t for t in tm_trades if t["ret_pct"] > 0]) / len(tm_trades) * 100) if tm_trades else 0.0,
-    }
-
-def run_simulation_intraday(
+def run_simulation_for_variant(
     raw_signals: list[dict[str, Any]],
     resolved_map: dict[tuple[str, Any, str], dict[str, Any]],
     pre_panic_by_date: dict[Any, int],
     dsc_count_by_date: dict[Any, int],
     median_vr_map: dict[datetime.date, float],
-    disable_bb: bool = True,
+    rsi_variant_key: str,
 ) -> dict[str, Any]:
-    if not raw_signals:
-        return {}
-
-    order_placed_counts: dict[str, int] = {"dsc": 0, "ma25": 0, "rsi": 0, "bb": 0}
-    filled_counts: dict[str, int] = {"dsc": 0, "ma25": 0, "rsi": 0, "bb": 0}
-
+    prio_map = {"dsc": 1, "ma25": 2, rsi_variant_key: 3}
     filtered_sigs = []
-    skipped_by_guard = 0
-    skipped_by_bb = 0
+
+    rsi_placed = 0
+    rsi_filled = 0
 
     for s in raw_signals:
-        valid_raw = [
-            c for c in s["candidates"]
-            if not (disable_bb and c[0] == "bb")
-        ]
-        if not valid_raw:
-            skipped_by_bb += 1
+        valid_cands = [c for c in s["candidates"] if c[0] in prio_map]
+        if not valid_cands:
             continue
-
-        st_key, mode, lb, sl_p, rr_val = valid_raw[0]
+        valid_cands.sort(key=lambda x: prio_map[x[0]])
+        st_key, mode, lb, sl_p, rr_val = valid_cands[0]
 
         if st_key == "dsc":
             if dsc_count_by_date.get(s["signal_date"], 0) < BT_CONFIG["PANIC_ALERT_COUNT"]:
                 continue
         else:
             if pre_panic_by_date.get(s["signal_date"], 0) >= BT_CONFIG["PRE_PANIC_CRASH_COUNT"]:
-                skipped_by_guard += 1
                 continue
 
-        sig_d = s["signal_date"].date()
-        if st_key == "bb":
-            regime = get_backtest_regime(sig_d, median_vr_map.get(sig_d))
-            if regime["restrict_bb"]:
-                skipped_by_bb += 1
-                continue
-
-        order_placed_counts[st_key] += 1
+        if st_key == rsi_variant_key:
+            rsi_placed += 1
 
         outcome = resolved_map.get((s["ticker"], s["signal_date"], st_key))
         if not outcome:
             continue
 
-        filled_counts[st_key] += 1
+        if st_key == rsi_variant_key:
+            rsi_filled += 1
+
         filtered_sigs.append({
             "ticker": s["ticker"],
             "code": s["code"],
-            "name": s["name"],
             "signal_date": s["signal_date"],
             "vol_ratio": s["vol_ratio"],
             "strategy": st_key,
-            "mode": mode,
-            "limit_buy": lb,
-            "sl": sl_p,
-            "rr": rr_val,
             **outcome,
         })
 
     sorted_sigs = sorted(
         filtered_sigs,
-        key=lambda x: (x["entry_date"], STRATEGY_PRIORITY[x["strategy"]], -x["vol_ratio"]),
+        key=lambda x: (x["entry_date"], prio_map[x["strategy"]], -x["vol_ratio"]),
     )
 
     all_dates = sorted(
@@ -641,7 +584,6 @@ def run_simulation_intraday(
 
     active_positions: list[dict[str, Any]] = []
     executed_trades: list[dict[str, Any]] = []
-
     peak_equity = cash
     max_dd_pct = 0.0
 
@@ -691,85 +633,42 @@ def run_simulation_intraday(
         executed_trades.append({**pos, "gross_pnl": gross_pnl})
 
     total_pnl = cash - BT_CONFIG["INITIAL_CAPITAL"]
-    total_tax = max(0.0, total_pnl) * tax_rate
     final_gross = cash
-    final_net = cash - total_tax
+    final_net = cash - max(0.0, total_pnl) * tax_rate
 
     wins = [t for t in executed_trades if t["gross_pnl"] > 0]
     losses = [t for t in executed_trades if t["gross_pnl"] <= 0]
     win_rate = (len(wins) / len(executed_trades)) * 100 if executed_trades else 0.0
-    avg_win = sum(t["ret_pct"] for t in wins) / len(wins) if wins else 0.0
-    avg_loss = sum(t["ret_pct"] for t in losses) / len(losses) if losses else 0.0
+    gp = sum(t["gross_pnl"] for t in wins)
+    gl = abs(sum(t["gross_pnl"] for t in losses))
+    pf = (gp / gl) if gl > 0 else 99.9
 
-    gross_profit_sum = sum(t["gross_pnl"] for t in wins)
-    gross_loss_sum = abs(sum(t["gross_pnl"] for t in losses))
-    pf = (gross_profit_sum / gross_loss_sum) if gross_loss_sum > 0 else 99.9
-
-    by_strategy: dict[str, dict[str, Any]] = {}
-    for k in STRATEGY_PRIORITY.keys():
-        st_trades = [t for t in executed_trades if t["strategy"] == k]
-        metrics = calc_breakdown_metrics(st_trades)
-        metrics["placed"] = order_placed_counts[k]
-        metrics["filled"] = filled_counts[k]
-        metrics["fill_rate"] = (filled_counts[k] / order_placed_counts[k] * 100) if order_placed_counts[k] > 0 else 0.0
-        by_strategy[k] = metrics
-
-    overall_breakdown = calc_breakdown_metrics(executed_trades)
-    total_placed = sum(order_placed_counts.values())
-    total_filled = sum(filled_counts.values())
-    overall_breakdown["placed"] = total_placed
-    overall_breakdown["filled"] = total_filled
-    overall_breakdown["fill_rate"] = (total_filled / total_placed * 100) if total_placed > 0 else 0.0
+    rsi_trades = [t for t in executed_trades if t["strategy"] == rsi_variant_key]
+    rsi_n = len(rsi_trades)
+    rsi_tp = len([t for t in rsi_trades if t["exit_reason"] == "TP"])
+    rsi_sl = len([t for t in rsi_trades if t["exit_reason"] == "SL"])
+    rsi_tm = len([t for t in rsi_trades if t["exit_reason"] == "TIME"])
+    rsi_pnl = sum(t["gross_pnl"] for t in rsi_trades)
 
     return {
-        "executed_count": len(executed_trades),
-        "skipped_by_bb": skipped_by_bb,
-        "skipped_by_guard": skipped_by_guard,
+        "total_trades": len(executed_trades),
         "win_rate": win_rate,
-        "avg_win": avg_win,
-        "avg_loss": avg_loss,
         "pf": pf,
+        "max_dd": max_dd_pct,
         "final_gross": final_gross,
         "final_net": final_net,
-        "max_dd_pct": max_dd_pct,
-        "by_strategy": by_strategy,
-        "overall_breakdown": overall_breakdown,
+        "rsi_placed": rsi_placed,
+        "rsi_filled": rsi_filled,
+        "rsi_adopted": rsi_n,
+        "rsi_tp_rate": (rsi_tp / rsi_n * 100) if rsi_n > 0 else 0.0,
+        "rsi_sl_rate": (rsi_sl / rsi_n * 100) if rsi_n > 0 else 0.0,
+        "rsi_tm_rate": (rsi_tm / rsi_n * 100) if rsi_n > 0 else 0.0,
+        "rsi_pnl": rsi_pnl,
     }
 # ==============================================================================
-# backtest_1h_5m_compare.py [Part 5 / 6]
+# backtest_rsi_improve.py [Part 5 / 6]
 # ==============================================================================
-def print_summary(title: str, tf_label: str, res: dict[str, Any]) -> None:
-    print("=" * 105)
-    print(f"■ {title}")
-    print("=" * 105)
-    if not res:
-        print("・約定なし")
-        return
-    print(f"・実約定数：{res['executed_count']:,}回（BB除外：{res['skipped_by_bb']}件 / 予兆回避：{res['skipped_by_guard']}回）")
-    print(f"・全体勝率：{res['win_rate']:.1f}%（平均勝ち:{res['avg_win']:+.2f}% / 平均負け:{res['avg_loss']:+.2f}% / PF:{res['pf']:.2f}）")
-    print(f"・最大ドローダウン：{res['max_dd_pct']:.1f}%")
-    print(f"・最終資産（税引前）：{res['final_gross']/10000:,.1f}万円（損益: {(res['final_gross']-3000000)/10000:+.1f}万円）")
-    print(f"・最終資産（税引後）：{res['final_net']/10000:,.1f}万円")
-    print(f"\n【戦略別・注文約定率＆決済内訳（{tf_label}・3本体制）】")
-    header = f"  {'戦略':<24} | {'発注数':>5} | {'約定数':>5} | {'約定率':>6} | {'枠採用':>5} | {'利確率':>6} | {'損切率':>6} | {'平均利確日':>8} | {'合計損益':>8}"
-    print(header)
-    print("  " + "-" * (len(header) + 12))
-
-    rows = list(res["by_strategy"].items()) + [("ALL", res["overall_breakdown"])]
-    for k, st in rows:
-        if k == "bb" and st["placed"] == 0:
-            continue
-        label = "全体合計" if k == "ALL" else STRATEGY_LABELS[k]
-        if k == "ALL":
-            print("  " + "-" * (len(header) + 12))
-        print(
-            f"  {label:<24} | {st['placed']:>4}件 | {st['filled']:>4}件 | {st['fill_rate']:>5.1f}% | "
-            f"{st['count']:>4}回 | {st['tp_rate']:>5.1f}% | {st['sl_rate']:>5.1f}% | "
-            f"{st['avg_tp_days']:>6.1f}日 | {st['pnl']/10000:>+6.1f}万"
-        )
-    print("=" * 105 + "\n")
-
-def evaluate_timeframe(
+def evaluate_timeframe_variants(
     tf_label: str,
     period_str: str,
     interval_str: str,
@@ -787,7 +686,7 @@ def evaluate_timeframe(
     sub_signals = [s for s in raw_signals if s["signal_date"].date() >= cutoff_d]
     target_codes = sorted({s["ticker"] for s in sub_signals})
 
-    print(f"直近{days_back}日「{tf_label}」3本体制 約定率集計（候補: {len(sub_signals)}件 / 対象: {len(target_codes)}銘柄）-> {tf_label}取得中...")
+    print(f"直近{days_back}日「{tf_label}」RSI改善パターン一括検証（対象: {len(target_codes)}銘柄）-> データ取得中...")
 
     chunk_sz = 150 if interval_str == "1h" else 50
     intra_map = fetch_intraday_data(target_codes, period_str, interval_str, chunk_size=chunk_sz)
@@ -802,30 +701,54 @@ def evaluate_timeframe(
         if df_d is None or df_i is None:
             continue
         for st_key, mode, lb, sl_p, _ in s["candidates"]:
-            if st_key == "bb":
-                continue
             outcome = simulate_trade_outcome_intraday(
                 df_d, df_i, s["sig_idx"], st_key, mode, s["c_now"], lb, sl_p, rng
             )
             if outcome:
                 resolved_map[(ticker, s["signal_date"], st_key)] = outcome
 
-    res = run_simulation_intraday(
-        sub_signals,
-        resolved_map,
-        pre_panic_by_date,
-        dsc_count_by_date,
-        median_vr_map,
-        disable_bb=True,
-    )
-    print_summary(
-        f"{tf_label}({days_back}日)：3本体制（DSC・MA25・RSI）注文約定率＆決済内訳",
-        tf_label,
-        res,
-    )
+    print("=" * 124)
+    print(f"■ {tf_label}({days_back}日)：RSI押し目 改善パターン比較（3本体制：DSC・MA25・RSI）")
+    print("=" * 124)
+    print("【全体ポートフォリオ成績（初期300万円・税引前/後）】")
+    h1 = f"  {'パターン':<32} | {'総約定':>5} | {'全体勝率':>7} | {'PF':>5} | {'最大DD':>6} | {'税引前資産':>9} | {'総損益':>8} | {'税引後資産':>9}"
+    print(h1)
+    print("  " + "-" * (len(h1) + 12))
+
+    variant_results: list[tuple[str, dict[str, Any]]] = []
+    for v_key, v_label in RSI_VARIANTS:
+        res = run_simulation_for_variant(
+            sub_signals,
+            resolved_map,
+            pre_panic_by_date,
+            dsc_count_by_date,
+            median_vr_map,
+            v_key,
+        )
+        variant_results.append((v_label, res))
+        pnl_man = (res["final_gross"] - 3_000_000) / 10000
+        print(
+            f"  {v_label:<26} | {res['total_trades']:>4}回 | {res['win_rate']:>6.1f}% | "
+            f"{res['pf']:>5.2f} | {res['max_dd']:>5.1f}% | {res['final_gross']/10000:>7.1f}万 | "
+            f"{pnl_man:>+6.1f}万 | {res['final_net']/10000:>7.1f}万"
+        )
+
+    print("\n【RSI戦略単体の内訳比較】")
+    h2 = f"  {'パターン':<32} | {'RSI発注':>6} | {'RSI採用':>6} | {'利確率':>6} | {'損切率':>6} | {'10日満期':>7} | {'RSI単体損益':>9}"
+    print(h2)
+    print("  " + "-" * (len(h2) + 12))
+
+    for v_label, res in variant_results:
+        print(
+            f"  {v_label:<26} | {res['rsi_placed']:>5}件 | {res['rsi_adopted']:>5}回 | "
+            f"{res['rsi_tp_rate']:>5.1f}% | {res['rsi_sl_rate']:>5.1f}% | "
+            f"{res['rsi_tm_rate']:>6.1f}% | {res['rsi_pnl']/10000:>+7.1f}万"
+        )
+
+    print("=" * 124)
     print(f"完了（処理時間: {time.time() - t_sub:.1f}秒）\n")
 # ==============================================================================
-# backtest_1h_5m_compare.py [Part 6 / 6]
+# backtest_rsi_improve.py [Part 6 / 6]
 # ==============================================================================
 def main() -> None:
     t0 = time.time()
@@ -883,7 +806,7 @@ def main() -> None:
     }
 
     # 1) 1時間足（直近730日）
-    evaluate_timeframe(
+    evaluate_timeframe_variants(
         "1時間足",
         "730d",
         "1h",
@@ -896,7 +819,7 @@ def main() -> None:
     )
 
     # 2) 5分足（直近60日）
-    evaluate_timeframe(
+    evaluate_timeframe_variants(
         "5分足",
         "60d",
         "5m",
