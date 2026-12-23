@@ -483,7 +483,7 @@ def extract_raw_candidates(
 
     return raw_signals
 # ==============================================================================
-# backtest_1h_bb_compare.py [Part 4 / 5]
+# backtest_1h_bb_compare.py [Part 4 / 5]（戦略別の注文発生数・約定率集計付き）
 # ==============================================================================
 def calc_breakdown_metrics(trades: list[dict[str, Any]]) -> dict[str, Any]:
     n = len(trades)
@@ -513,52 +513,68 @@ def calc_breakdown_metrics(trades: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 def run_simulation_intraday(
-    resolved_signals: list[dict[str, Any]],
+    raw_signals: list[dict[str, Any]],
+    resolved_map: dict[tuple[str, Any, str], dict[str, Any]],
     pre_panic_by_date: dict[Any, int],
     dsc_count_by_date: dict[Any, int],
     median_vr_map: dict[datetime.date, float],
-    disable_bb: bool = False,
+    disable_bb: bool = True,
 ) -> dict[str, Any]:
-    if not resolved_signals:
+    if not raw_signals:
         return {}
+
+    order_placed_counts: dict[str, int] = {"dsc": 0, "ma25": 0, "rsi": 0, "bb": 0}
+    filled_counts: dict[str, int] = {"dsc": 0, "ma25": 0, "rsi": 0, "bb": 0}
 
     filtered_sigs = []
     skipped_by_guard = 0
     skipped_by_bb = 0
 
-    for s in resolved_signals:
-        valid_cands = [
-            c for c in s["resolved_candidates"]
-            if not (disable_bb and c["strategy"] == "bb")
+    for s in raw_signals:
+        valid_raw = [
+            c for c in s["candidates"]
+            if not (disable_bb and c[0] == "bb")
         ]
-        if not valid_cands:
+        if not valid_raw:
             skipped_by_bb += 1
             continue
 
-        chosen = valid_cands[0]
+        st_key, mode, lb, sl_p, rr_val = valid_raw[0]
 
-        if chosen["strategy"] == "dsc":
+        if st_key == "dsc":
             if dsc_count_by_date.get(s["signal_date"], 0) < BT_CONFIG["PANIC_ALERT_COUNT"]:
                 continue
-        if chosen["strategy"] != "dsc":
+        else:
             if pre_panic_by_date.get(s["signal_date"], 0) >= BT_CONFIG["PRE_PANIC_CRASH_COUNT"]:
                 skipped_by_guard += 1
                 continue
 
         sig_d = s["signal_date"].date()
-        if chosen["strategy"] == "bb":
+        if st_key == "bb":
             regime = get_backtest_regime(sig_d, median_vr_map.get(sig_d))
             if regime["restrict_bb"]:
                 skipped_by_bb += 1
                 continue
 
+        order_placed_counts[st_key] += 1
+
+        outcome = resolved_map.get((s["ticker"], s["signal_date"], st_key))
+        if not outcome:
+            continue
+
+        filled_counts[st_key] += 1
         filtered_sigs.append({
             "ticker": s["ticker"],
             "code": s["code"],
             "name": s["name"],
             "signal_date": s["signal_date"],
             "vol_ratio": s["vol_ratio"],
-            **chosen,
+            "strategy": st_key,
+            "mode": mode,
+            "limit_buy": lb,
+            "sl": sl_p,
+            "rr": rr_val,
+            **outcome,
         })
 
     sorted_sigs = sorted(
@@ -647,9 +663,18 @@ def run_simulation_intraday(
     by_strategy: dict[str, dict[str, Any]] = {}
     for k in STRATEGY_PRIORITY.keys():
         st_trades = [t for t in executed_trades if t["strategy"] == k]
-        by_strategy[k] = calc_breakdown_metrics(st_trades)
+        metrics = calc_breakdown_metrics(st_trades)
+        metrics["placed"] = order_placed_counts[k]
+        metrics["filled"] = filled_counts[k]
+        metrics["fill_rate"] = (filled_counts[k] / order_placed_counts[k] * 100) if order_placed_counts[k] > 0 else 0.0
+        by_strategy[k] = metrics
 
     overall_breakdown = calc_breakdown_metrics(executed_trades)
+    total_placed = sum(order_placed_counts.values())
+    total_filled = sum(filled_counts.values())
+    overall_breakdown["placed"] = total_placed
+    overall_breakdown["filled"] = total_filled
+    overall_breakdown["fill_rate"] = (total_filled / total_placed * 100) if total_placed > 0 else 0.0
 
     return {
         "executed_count": len(executed_trades),
@@ -667,9 +692,9 @@ def run_simulation_intraday(
     }
 
 def print_summary(title: str, res: dict[str, Any]) -> None:
-    print("=" * 98)
+    print("=" * 105)
     print(f"■ {title}")
-    print("=" * 98)
+    print("=" * 105)
     if not res:
         print("・約定なし")
         return
@@ -678,22 +703,24 @@ def print_summary(title: str, res: dict[str, Any]) -> None:
     print(f"・最大ドローダウン：{res['max_dd_pct']:.1f}%")
     print(f"・最終資産（税引前）：{res['final_gross']/10000:,.1f}万円（損益: {(res['final_gross']-3000000)/10000:+.1f}万円）")
     print(f"・最終資産（税引後）：{res['final_net']/10000:,.1f}万円")
-    print("\n【戦略別・決済理由＆保有日数内訳（1時間足・取引制限あり・同値約定20%）】")
-    header = f"  {'戦略':<24} | {'約定':>4} | {'利確率':>6} | {'損切率':>6} | {'10日流':>6} | {'平均利確日':>8} | {'流平均損益':>8} | {'流勝率':>6} | {'合計損益':>8}"
+    print("\n【戦略別・注文約定率＆決済内訳（1時間足・3本体制）】")
+    header = f"  {'戦略':<24} | {'発注数':>5} | {'約定数':>5} | {'約定率':>6} | {'枠採用':>5} | {'利確率':>6} | {'損切率':>6} | {'平均利確日':>8} | {'合計損益':>8}"
     print(header)
     print("  " + "-" * (len(header) + 12))
 
     rows = list(res["by_strategy"].items()) + [("ALL", res["overall_breakdown"])]
     for k, st in rows:
+        if k == "bb" and st["placed"] == 0:
+            continue
         label = "全体合計" if k == "ALL" else STRATEGY_LABELS[k]
         if k == "ALL":
             print("  " + "-" * (len(header) + 12))
         print(
-            f"  {label:<24} | {st['count']:>3}回 | {st['tp_rate']:>5.1f}% | {st['sl_rate']:>5.1f}% | "
-            f"{st['time_rate']:>5.1f}% | {st['avg_tp_days']:>6.1f}日 | {st['time_avg_ret']:>+7.2f}% | "
-            f"{st['time_win_rate']:>5.1f}% | {st['pnl']/10000:>+6.1f}万"
+            f"  {label:<24} | {st['placed']:>4}件 | {st['filled']:>4}件 | {st['fill_rate']:>5.1f}% | "
+            f"{st['count']:>4}回 | {st['tp_rate']:>5.1f}% | {st['sl_rate']:>5.1f}% | "
+            f"{st['avg_tp_days']:>6.1f}日 | {st['pnl']/10000:>+6.1f}万"
         )
-    print("=" * 98 + "\n")
+    print("=" * 105 + "\n")
 # ==============================================================================
 # backtest_1h_bb_compare.py [Part 5 / 5]
 # ==============================================================================
@@ -753,12 +780,11 @@ def main() -> None:
         raw_signals.extend(sigs)
 
     target_codes = sorted(list({s["ticker"] for s in raw_signals}))
-    print(f"直近730日「1時間足」BB有無比較（候補: {len(raw_signals)}件 / 対象: {len(target_codes)}銘柄）-> 1時間足取得中...")
+    print(f"直近730日「1時間足」3本体制 約定率集計（候補: {len(raw_signals)}件 / 対象: {len(target_codes)}銘柄）-> 1時間足取得中...")
     intraday_map = fetch_intraday_data(target_codes)
 
-    resolved_signals: list[dict[str, Any]] = []
+    resolved_map: dict[tuple[str, Any, str], dict[str, Any]] = {}
     for s in raw_signals:
-        res_cands = []
         for st_key, mode, lb, sl_p, rr_val in s["candidates"]:
             outcome = simulate_trade_outcome_intraday(
                 daily_map[s["ticker"]],
@@ -772,45 +798,21 @@ def main() -> None:
                 rng,
             )
             if outcome:
-                res_cands.append({
-                    "strategy": st_key,
-                    "mode": mode,
-                    "limit_buy": lb,
-                    "sl": sl_p,
-                    "rr": rr_val,
-                    **outcome,
-                })
-        if res_cands:
-            resolved_signals.append({
-                "ticker": s["ticker"],
-                "code": s["code"],
-                "name": s["name"],
-                "signal_date": s["signal_date"],
-                "vol_ratio": s["vol_ratio"],
-                "resolved_candidates": res_cands,
-            })
+                resolved_map[(s["ticker"], s["signal_date"], st_key)] = outcome
 
     median_vr_map = {
         d: float(np.median(vrs)) for d, vrs in vol_ratios_by_date.items() if vrs
     }
 
-    res_with_bb = run_simulation_intraday(
-        resolved_signals,
-        pre_panic_by_date,
-        dsc_count_by_date,
-        median_vr_map,
-        disable_bb=False,
-    )
-    print_summary("1時間足(730日)：現行基準（BBあり・取引制限時のみ停止）", res_with_bb)
-
-    res_no_bb = run_simulation_intraday(
-        resolved_signals,
+    res_3st = run_simulation_intraday(
+        raw_signals,
+        resolved_map,
         pre_panic_by_date,
         dsc_count_by_date,
         median_vr_map,
         disable_bb=True,
     )
-    print_summary("1時間足(730日)：BB常時OFF検証（DSC・MA25・RSIの3戦略のみ）", res_no_bb)
+    print_summary("1時間足(730日)：3本体制（DSC・MA25・RSI）注文約定率＆決済内訳", res_3st)
     print(f"完了（処理時間: {time.time() - t0:.1f}秒）")
 
 if __name__ == "__main__":
