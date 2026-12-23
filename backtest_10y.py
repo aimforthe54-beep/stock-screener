@@ -1,6 +1,6 @@
 # ==============================================================================
-# backtest_exit_strategies.py [Part 1 / 5]
-# 3本体制「出口戦略（タイムストップ・含み損撤退・建値SL・トレーリング）」一括比較
+# backtest_exit_mix.py [Part 1 / 5]
+# 3本体制「出口戦略 E4・E5・E6 組み合わせ比較」（1時間足730日 ＆ 5分足60日）
 # ==============================================================================
 import datetime
 import io
@@ -52,15 +52,12 @@ HEADERS = {"User-Agent": "Mozilla/5.0"}
 JPX_BASE = "https://" + ".".join(["www", "jpx", "co", "jp"])
 
 EXIT_VARIANTS = [
-    ("exit_base",      "0. 現行ベース（+3%利確 / 10日満期）"),
-    ("exit_ts5",       "E1. タイムストップ短縮（5営業日満期）"),
-    ("exit_ts7",       "E2. タイムストップ短縮（7営業日満期）"),
-    ("exit_cut5_loss", "E3. 5日目引け含み損撤退（0%未満即切）"),
-    ("exit_cut5_flat", "E4. 5日目引け停滞撤退（+0.5%未満切）"),
-    ("exit_be15",      "E5. 建値SL移動（+1.5%到達でSL=買値）"),
-    ("exit_trail25",   "E6. トレーリング（+2.5%超え高値-1.0%）"),
-    ("exit_trail30",   "E7. トレーリング（+3.0%超え高値-1.0%）"),
-    ("exit_combo",     "E8. 複合（5日目含み損撤退＋+1.5%建値SL）"),
+    ("exit_base",   "0. 現行ベース（+3%利確 / 10日満期）"),
+    ("mix_456",     "M1. 4+5+6全部（5日+0.5%切/+1.5%建値/+2.5%追従）"),
+    ("mix_456_mod", "M2. 4+5+6緩め（5日0%切/+2.0%建値/+2.5%幅1.2%）"),
+    ("mix_45",      "M3. 4+5のみ（5日+0.5%切＋+1.5%建値SL / +3%利確）"),
+    ("mix_46",      "M4. 4+6のみ（5日+0.5%切＋+2.5%追従 / 建値SLなし）"),
+    ("mix_56",      "M5. 5+6のみ（+1.5%建値SL＋+2.5%追従 / 10日満期）"),
 ]
 
 def round_to_tse_tick(price: float, mode: str = "floor") -> float:
@@ -175,7 +172,7 @@ def get_prime_tickers() -> dict[str, str]:
         print(f"[Error] 銘柄取得失敗: {e}")
         return {}
 # ==============================================================================
-# backtest_exit_strategies.py [Part 2 / 5]
+# backtest_exit_mix.py [Part 2 / 5]
 # ==============================================================================
 def fetch_intraday_data(
     codes: list[str],
@@ -221,7 +218,6 @@ def resolve_all_exits_for_signal(
     sl: float,
     rng: random.Random,
 ) -> dict[str, dict[str, Any]] | None:
-    """同一の約定価格・約定時刻から、9種類の出口ルールそれぞれの決済結果を算出"""
     if df_intra is None or df_intra.empty:
         return None
 
@@ -287,12 +283,10 @@ def resolve_all_exits_for_signal(
     if after_entry.empty:
         return None
 
-    # 営業日インデックス（約定日を1日目とする）
     entry_d = entry_time.date()
     unique_days = sorted({ts.date() for ts in after_entry.index})
     day_num_map = {d: idx + 1 for idx, d in enumerate(unique_days)}
 
-    # 各営業日の最後のバーのタイムスタンプを特定
     last_ts_of_day: dict[datetime.date, pd.Timestamp] = {}
     for ts in after_entry.index:
         last_ts_of_day[ts.date()] = ts
@@ -305,13 +299,17 @@ def resolve_all_exits_for_signal(
         trail_active = False
         highest_since_entry = actual_entry
 
-        # トレーリング系は固定上限TPを外す（DSCは+7%優先または同様追従）
-        is_trail = exit_key in ("exit_trail25", "exit_trail30")
-        trail_trigger_pct = 0.025 if exit_key == "exit_trail25" else 0.030
-        if strategy == "dsc" and is_trail:
-            trail_trigger_pct = 0.070
+        use_cut5 = exit_key in ("mix_456", "mix_456_mod", "mix_45", "mix_46")
+        cut5_thresh = 1.000 if exit_key == "mix_456_mod" else 1.005
 
-        max_days = 5 if exit_key == "exit_ts5" else (7 if exit_key == "exit_ts7" else BT_CONFIG["MAX_HOLD_DAYS"])
+        use_be = exit_key in ("mix_456", "mix_456_mod", "mix_45", "mix_56")
+        be_trigger = 1.020 if exit_key == "mix_456_mod" else 1.015
+
+        is_trail = exit_key in ("mix_456", "mix_456_mod", "mix_46", "mix_56")
+        trail_trigger_pct = 0.070 if (strategy == "dsc" and is_trail) else 0.025
+        trail_drop_mult = 0.988 if exit_key == "mix_456_mod" else 0.990
+
+        max_days = BT_CONFIG["MAX_HOLD_DAYS"]
 
         exit_price = None
         exit_date = None
@@ -328,7 +326,6 @@ def resolve_all_exits_for_signal(
             b_low = float(bar["Low"])
             b_close = float(bar["Close"])
 
-            # ギャップ判定（約定バーより後のバー）
             if ts > entry_time:
                 if b_open <= cur_sl:
                     exit_price, exit_date, exit_reason = b_open, pd.Timestamp(b_date), "SL"
@@ -337,46 +334,35 @@ def resolve_all_exits_for_signal(
                     exit_price, exit_date, exit_reason = b_open, pd.Timestamp(b_date), "TP"
                     break
 
-            # ザラ場ストップ判定（保守的に損切り優先）
             if b_low <= cur_sl:
                 exit_price, exit_date, exit_reason = cur_sl, pd.Timestamp(b_date), ("TRAIL" if trail_active else "SL")
                 break
 
-            # 固定利確判定（非トレーリング時）
             if (not is_trail) and b_high >= cur_tp:
                 exit_price, exit_date, exit_reason = cur_tp, pd.Timestamp(b_date), "TP"
                 break
 
-            # 建値SL移動判定（E5, E8）
-            if exit_key in ("exit_be15", "exit_combo"):
-                if b_high >= actual_entry * 1.015:
-                    cur_sl = max(cur_sl, round_to_tse_tick(actual_entry, mode="ceil"))
+            if use_be and b_high >= actual_entry * be_trigger:
+                cur_sl = max(cur_sl, round_to_tse_tick(actual_entry, mode="ceil"))
 
-            # トレーリングストップ更新（E6, E7）
             if is_trail:
                 if b_high > highest_since_entry:
                     highest_since_entry = b_high
                 if highest_since_entry >= actual_entry * (1.0 + trail_trigger_pct):
                     trail_active = True
-                    new_trail_sl = round_to_tse_tick(highest_since_entry * 0.990, mode="floor")
+                    new_trail_sl = round_to_tse_tick(highest_since_entry * trail_drop_mult, mode="floor")
                     cur_sl = max(cur_sl, new_trail_sl)
 
-            # 5営業日目引けの早期撤退判定（E3, E4, E8）
-            if day_n == 5 and ts == last_ts_of_day.get(b_date):
-                if exit_key in ("exit_cut5_loss", "exit_combo") and b_close < actual_entry:
-                    exit_price, exit_date, exit_reason = b_close, pd.Timestamp(b_date), "EARLY5"
-                    break
-                if exit_key == "exit_cut5_flat" and b_close < actual_entry * 1.005:
+            if use_cut5 and day_n == 5 and ts == last_ts_of_day.get(b_date):
+                if b_close < actual_entry * cut5_thresh:
                     exit_price, exit_date, exit_reason = b_close, pd.Timestamp(b_date), "EARLY5"
                     break
 
-            # 最終営業日（max_days日目）引け強制決済
             if day_n == max_days and ts == last_ts_of_day.get(b_date):
                 exit_price, exit_date, exit_reason = b_close, pd.Timestamp(b_date), "TIME"
                 break
 
         if exit_price is None:
-            # 念のため最終バーで決済
             valid_bars = after_entry[after_entry.index.date <= unique_days[min(max_days - 1, len(unique_days) - 1)]]
             last_bar = valid_bars.iloc[-1] if not valid_bars.empty else after_entry.iloc[-1]
             exit_price = float(last_bar["Close"])
@@ -394,7 +380,7 @@ def resolve_all_exits_for_signal(
 
     return outcomes
 # ==============================================================================
-# backtest_exit_strategies.py [Part 3 / 5]
+# backtest_exit_mix.py [Part 3 / 5]
 # ==============================================================================
 def extract_raw_candidates(
     code: str,
@@ -501,7 +487,6 @@ def extract_raw_candidates(
 
         candidates: list[tuple[str, str, float, float, float]] = []
 
-        # 1位: DSC
         if (
             v_20 >= BT_CONFIG["MIN_VOL_SELLCLIMAX"]
             and is_rpo
@@ -525,7 +510,6 @@ def extract_raw_candidates(
             had_recent_gc = (m5 > m25) and any(
                 float(ma5.iloc[i - d]) <= float(ma25.iloc[i - d]) for d in range(1, 13)
             )
-            # 2位: MA25押し目
             if (
                 had_recent_gc
                 and macd_now > 0
@@ -540,7 +524,6 @@ def extract_raw_candidates(
             ):
                 candidates.append(("ma25", "limit", limit_buy, sl_limit, rr_limit))
 
-            # 3位: RSI押し目
             h30 = float(high_30d.iloc[i])
             drop_from_30d = ((c_now - h30) / h30) * 100 if h30 > 0 else -99.0
             if (
@@ -569,7 +552,7 @@ def extract_raw_candidates(
 
     return raw_signals
 # ==============================================================================
-# backtest_exit_strategies.py [Part 4 / 5]
+# backtest_exit_mix.py [Part 4 / 5]
 # ==============================================================================
 def run_simulation_for_exit(
     raw_signals: list[dict[str, Any]],
@@ -716,7 +699,7 @@ def run_simulation_for_exit(
         "rsi_str": strat_summary["rsi"],
     }
 # ==============================================================================
-# backtest_exit_strategies.py [Part 5 / 5]
+# backtest_exit_mix.py [Part 5 / 5]
 # ==============================================================================
 def evaluate_timeframe_exits(
     tf_label: str,
@@ -736,7 +719,7 @@ def evaluate_timeframe_exits(
     sub_signals = [s for s in raw_signals if s["signal_date"].date() >= cutoff_d]
     target_codes = sorted({s["ticker"] for s in sub_signals})
 
-    print(f"直近{days_back}日「{tf_label}」出口戦略一括検証（対象: {len(target_codes)}銘柄）-> データ取得中...")
+    print(f"直近{days_back}日「{tf_label}」出口M1〜M5一括検証（対象: {len(target_codes)}銘柄）-> データ取得中...")
 
     chunk_sz = 150 if interval_str == "1h" else 50
     intra_map = fetch_intraday_data(target_codes, period_str, interval_str, chunk_size=chunk_sz)
@@ -757,11 +740,11 @@ def evaluate_timeframe_exits(
             if exit_dict:
                 resolved_map[(ticker, s["signal_date"], st_key)] = exit_dict
 
-    print("=" * 126)
-    print(f"■ {tf_label}({days_back}日)：出口戦略（エグジット最適化）比較（3本体制：DSC・MA25・RSI）")
-    print("=" * 126)
+    print("=" * 134)
+    print(f"■ {tf_label}({days_back}日)：出口戦略（E4・E5・E6 組み合わせ比較）（3本体制：DSC・MA25・RSI）")
+    print("=" * 134)
     print("【全体ポートフォリオ成績（初期300万円・税引前/後）】")
-    h1 = f"  {'パターン':<36} | {'総約定':>5} | {'全体勝率':>7} | {'PF':>5} | {'最大DD':>6} | {'税引前資産':>9} | {'総損益':>8} | {'税引後資産':>9}"
+    h1 = f"  {'パターン':<44} | {'総約定':>5} | {'全体勝率':>7} | {'PF':>5} | {'最大DD':>6} | {'税引前資産':>9} | {'総損益':>8} | {'税引後資産':>9}"
     print(h1)
     print("  " + "-" * (len(h1) + 12))
 
@@ -778,22 +761,22 @@ def evaluate_timeframe_exits(
         variant_results.append((e_label, res))
         pnl_man = (res["final_gross"] - 3_000_000) / 10000
         print(
-            f"  {e_label:<36} | {res['total_trades']:>4}回 | {res['win_rate']:>6.1f}% | "
+            f"  {e_label:<44} | {res['total_trades']:>4}回 | {res['win_rate']:>6.1f}% | "
             f"{res['pf']:>5.2f} | {res['max_dd']:>5.1f}% | {res['final_gross']/10000:>7.1f}万 | "
             f"{pnl_man:>+6.1f}万 | {res['final_net']/10000:>7.1f}万"
         )
 
     print("\n【決済理由の内訳 ＆ 戦略別単体損益】")
-    h2 = f"  {'パターン':<36} | {'利確/追従':>8} | {'損切率':>6} | {'5日撤退':>7} | {'満期率':>6} | {'DSC損益':>12} | {'MA25損益':>12} | {'RSI損益':>12}"
+    h2 = f"  {'パターン':<44} | {'利確/追従':>8} | {'損切率':>6} | {'5日撤退':>7} | {'満期率':>6} | {'DSC損益':>12} | {'MA25損益':>12} | {'RSI損益':>12}"
     print(h2)
     print("  " + "-" * (len(h2) + 8))
     for e_label, res in variant_results:
         print(
-            f"  {e_label:<36} | {res['tp_rate']:>7.1f}% | {res['sl_rate']:>5.1f}% | "
+            f"  {e_label:<44} | {res['tp_rate']:>7.1f}% | {res['sl_rate']:>5.1f}% | "
             f"{res['e5_rate']:>6.1f}% | {res['tm_rate']:>5.1f}% | "
             f"{res['dsc_str']:>12} | {res['ma25_str']:>12} | {res['rsi_str']:>12}"
         )
-    print("=" * 126)
+    print("=" * 134)
     print(f"完了（処理時間: {time.time() - t_sub:.1f}秒）\n")
 
 def main() -> None:
