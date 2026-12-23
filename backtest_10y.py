@@ -1,6 +1,6 @@
 # ==============================================================================
-# backtest_rsi_improve.py [Part 1 / 6]
-# 3本体制「RSI押し目」改善パターン一括比較（1時間足730日 ＆ 5分足60日）
+# backtest_rsi_middle.py [Part 1 / 6]
+# 3本体制「RSI押し目」中間案一括比較（1時間足730日 ＆ 5分足60日）
 # ==============================================================================
 import datetime
 import io
@@ -52,11 +52,11 @@ HEADERS = {"User-Agent": "Mozilla/5.0"}
 JPX_BASE = "https://" + ".".join(["www", "jpx", "co", "jp"])
 
 RSI_VARIANTS = [
-    ("rsi_base", "現行RSI（成行・RSI<=42・通常陽線）"),
-    ("rsi_lim",  "案A（指値化・RSI<=42・通常陽線）"),
-    ("rsi_vol",  "案B（成行・出来高1.1倍＋強陽線）"),
-    ("rsi_38",   "案C（成行・RSI<=38＋出来高1.1＋強陽線）"),
-    ("rsi_all",  "案D（指値化・RSI<=38＋出来高1.1＋強陽線）"),
+    ("rsi_base",   "現行RSI（RSI<=42・通常陽線）"),
+    ("rsi_40",     "中間1（RSI<=40・通常陽線）"),
+    ("rsi_bull",   "中間2（RSI<=42・強い陽線）"),
+    ("rsi_40bull", "中間3（RSI<=40・強い陽線）"),
+    ("rsi_40vol",  "中間4（RSI<=40・出来高1.0倍以上）"),
 ]
 
 def round_to_tse_tick(price: float, mode: str = "floor") -> float:
@@ -171,7 +171,7 @@ def get_prime_tickers() -> dict[str, str]:
         print(f"[Error] 銘柄取得失敗: {e}")
         return {}
 # ==============================================================================
-# backtest_rsi_improve.py [Part 2 / 6]
+# backtest_rsi_middle.py [Part 2 / 6]
 # ==============================================================================
 def fetch_intraday_data(
     codes: list[str],
@@ -327,7 +327,7 @@ def simulate_trade_outcome_intraday(
         "hold_days": hold_days,
     }
 # ==============================================================================
-# backtest_rsi_improve.py [Part 3 / 6]
+# backtest_rsi_middle.py [Part 3 / 6]
 # ==============================================================================
 def extract_raw_candidates(
     code: str,
@@ -432,7 +432,6 @@ def extract_raw_candidates(
         rr_direct = (tp_direct - c_now) / max(c_now - sl_direct, 0.01)
         rr_dsc = (tp_dsc - c_now) / max(c_now - sl_dsc, 0.01)
 
-        # (base_strat, mode, entry_price, sl, rr)
         candidates: list[tuple[str, str, float, float, float]] = []
 
         # 1位: DSC
@@ -474,7 +473,7 @@ def extract_raw_candidates(
             ):
                 candidates.append(("ma25", "limit", limit_buy, sl_limit, rr_limit))
 
-            # 3位: RSI押し目（5パターンすべて同時判定して保持）
+            # 3位: RSI押し目（中間4パターン＋現行を比較）
             h30 = float(high_30d.iloc[i])
             drop_from_30d = ((c_now - h30) / h30) * 100 if h30 > 0 else -99.0
             base_rsi_trend = (
@@ -484,23 +483,24 @@ def extract_raw_candidates(
                 and drop_from_30d >= BT_CONFIG["MAX_DROP_30D_HIGH"]
                 and c_now > o_now
                 and is_rebound
+                and rr_direct >= BT_CONFIG["MIN_RR_DIRECT"]
             )
             if base_rsi_trend:
                 # 現行RSI
-                if r_prev <= 42.0 and rr_direct >= BT_CONFIG["MIN_RR_DIRECT"]:
+                if r_prev <= 42.0:
                     candidates.append(("rsi_base", "direct", c_now, sl_direct, rr_direct))
-                # 案A: 指値化
-                if r_prev <= 42.0 and rr_limit >= BT_CONFIG["MIN_RR_LIMIT"]:
-                    candidates.append(("rsi_lim", "limit", limit_buy, sl_limit, rr_limit))
-                # 案B: 成行 ＋ 出来高1.1倍 ＋ 強陽線
-                if r_prev <= 42.0 and vol_ratio >= 1.1 and is_strong_bull and rr_direct >= BT_CONFIG["MIN_RR_DIRECT"]:
-                    candidates.append(("rsi_vol", "direct", c_now, sl_direct, rr_direct))
-                # 案C: 成行 ＋ RSI<=38 ＋ 出来高1.1倍 ＋ 強陽線
-                if r_prev <= 38.0 and vol_ratio >= 1.1 and is_strong_bull and rr_direct >= BT_CONFIG["MIN_RR_DIRECT"]:
-                    candidates.append(("rsi_38", "direct", c_now, sl_direct, rr_direct))
-                # 案D: 指値化 ＋ RSI<=38 ＋ 出来高1.1倍 ＋ 強陽線
-                if r_prev <= 38.0 and vol_ratio >= 1.1 and is_strong_bull and rr_limit >= BT_CONFIG["MIN_RR_LIMIT"]:
-                    candidates.append(("rsi_all", "limit", limit_buy, sl_limit, rr_limit))
+                # 中間1: RSI<=40
+                if r_prev <= 40.0:
+                    candidates.append(("rsi_40", "direct", c_now, sl_direct, rr_direct))
+                # 中間2: RSI<=42 ＋ 強い陽線
+                if r_prev <= 42.0 and is_strong_bull:
+                    candidates.append(("rsi_bull", "direct", c_now, sl_direct, rr_direct))
+                # 中間3: RSI<=40 ＋ 強い陽線
+                if r_prev <= 40.0 and is_strong_bull:
+                    candidates.append(("rsi_40bull", "direct", c_now, sl_direct, rr_direct))
+                # 中間4: RSI<=40 ＋ 出来高1.0倍以上
+                if r_prev <= 40.0 and vol_ratio >= 1.0:
+                    candidates.append(("rsi_40vol", "direct", c_now, sl_direct, rr_direct))
 
         if candidates:
             raw_signals.append({
@@ -516,7 +516,7 @@ def extract_raw_candidates(
 
     return raw_signals
 # ==============================================================================
-# backtest_rsi_improve.py [Part 4 / 6]
+# backtest_rsi_middle.py [Part 4 / 6]
 # ==============================================================================
 def run_simulation_for_variant(
     raw_signals: list[dict[str, Any]],
@@ -666,7 +666,7 @@ def run_simulation_for_variant(
         "rsi_pnl": rsi_pnl,
     }
 # ==============================================================================
-# backtest_rsi_improve.py [Part 5 / 6]
+# backtest_rsi_middle.py [Part 5 / 6]
 # ==============================================================================
 def evaluate_timeframe_variants(
     tf_label: str,
@@ -686,7 +686,7 @@ def evaluate_timeframe_variants(
     sub_signals = [s for s in raw_signals if s["signal_date"].date() >= cutoff_d]
     target_codes = sorted({s["ticker"] for s in sub_signals})
 
-    print(f"直近{days_back}日「{tf_label}」RSI改善パターン一括検証（対象: {len(target_codes)}銘柄）-> データ取得中...")
+    print(f"直近{days_back}日「{tf_label}」RSI中間案一括検証（対象: {len(target_codes)}銘柄）-> データ取得中...")
 
     chunk_sz = 150 if interval_str == "1h" else 50
     intra_map = fetch_intraday_data(target_codes, period_str, interval_str, chunk_size=chunk_sz)
@@ -708,7 +708,7 @@ def evaluate_timeframe_variants(
                 resolved_map[(ticker, s["signal_date"], st_key)] = outcome
 
     print("=" * 124)
-    print(f"■ {tf_label}({days_back}日)：RSI押し目 改善パターン比較（3本体制：DSC・MA25・RSI）")
+    print(f"■ {tf_label}({days_back}日)：RSI押し目 中間案比較（3本体制：DSC・MA25・RSI）")
     print("=" * 124)
     print("【全体ポートフォリオ成績（初期300万円・税引前/後）】")
     h1 = f"  {'パターン':<32} | {'総約定':>5} | {'全体勝率':>7} | {'PF':>5} | {'最大DD':>6} | {'税引前資産':>9} | {'総損益':>8} | {'税引後資産':>9}"
@@ -748,7 +748,7 @@ def evaluate_timeframe_variants(
     print("=" * 124)
     print(f"完了（処理時間: {time.time() - t_sub:.1f}秒）\n")
 # ==============================================================================
-# backtest_rsi_improve.py [Part 6 / 6]
+# backtest_rsi_middle.py [Part 6 / 6]
 # ==============================================================================
 def main() -> None:
     t0 = time.time()
