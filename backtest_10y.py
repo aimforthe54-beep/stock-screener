@@ -668,3 +668,101 @@ def run_simulation_for_ma25_target(
         "b_pnl": b_pnl,
     }
 
+# ==============================================================================
+# backtest_ma25_target.py [Part 6 / 6]
+# ==============================================================================
+def evaluate_timeframe_target(
+    tf_label: str,
+    period_str: str,
+    interval_str: str,
+    days_back: int,
+    daily_map: dict[str, pd.DataFrame],
+    raw_signals: list[dict[str, Any]],
+    pre_panic_by_date: dict[Any, int],
+    dsc_count_by_date: dict[Any, int],
+    median_vr_map: dict[datetime.date, float],
+    idx_regime_map: dict[datetime.date, dict[str, bool]],
+) -> None:
+    t_sub = time.time()
+    cutoff_d = datetime.date.today() - datetime.timedelta(days=days_back)
+    sub_signals = [s for s in raw_signals if s["signal_date"].date() >= cutoff_d]
+    target_codes = sorted({s["ticker"] for s in sub_signals})
+
+    print(f"直近{days_back}日「{tf_label}」MA25手前利確・追従検証（対象: {len(target_codes)}銘柄）-> データ取得中...")
+    intra_map = fetch_intraday_data(target_codes, period_str, interval_str, chunk_size=(150 if interval_str == "1h" else 50))
+    rng = random.Random(BT_CONFIG["RANDOM_SEED"])
+    resolved_map: dict[tuple[str, Any, str], dict[str, dict[str, Any]]] = {}
+
+    for s in sub_signals:
+        df_d, df_i = daily_map.get(s["ticker"]), intra_map.get(s["ticker"])
+        if df_d is None or df_i is None:
+            continue
+        is_m4_day = idx_regime_map.get(s["signal_date"].date(), {}).get("o2_m4", False)
+        for st_key, mode, lb, sl_p, _ in s["candidates"]:
+            var_dict = resolve_all_target_variants(
+                df_d, df_i, s["sig_idx"], st_key, mode, s["c_now"], s["ma25_now"], lb, sl_p, is_m4_day, rng
+            )
+            if var_dict:
+                resolved_map[(s["ticker"], s["signal_date"], st_key)] = var_dict
+
+    print("=" * 146)
+    print(f"■ {tf_label}({days_back}日)：終値 < MA25 時の「MA25手前利確・追従化」比較検証（3本体制）")
+    print("=" * 146)
+
+    variant_results = [
+        (v_label, run_simulation_for_ma25_target(sub_signals, resolved_map, pre_panic_by_date, dsc_count_by_date, median_vr_map, v_key))
+        for v_key, v_label in TARGET_VARIANTS
+    ]
+
+    h1 = f"  {'利確・追従パターン':<58} | {'総約定':>5} | {'全体勝率':>7} | {'全体PF':>6} | {'最大DD':>6} | {'税引前資産':>9} | {'総損益':>8} | {'税引後資産':>9}"
+    print("【全体ポートフォリオ成績（初期300万円・税引前/後）】\n" + h1 + "\n  " + "-" * (len(h1) + 12))
+    for v_label, res in variant_results:
+        pnl_man = (res["final_gross"] - 3_000_000) / 10000
+        print(
+            f"  {v_label:<58} | {res['total_trades']:>4}回 | {res['win_rate']:>6.1f}% | "
+            f"{res['pf']:>6.2f} | {res['max_dd']:>5.1f}% | {res['final_gross']/10000:>7.1f}万 | "
+            f"{pnl_man:>+6.1f}万 | {res['final_net']/10000:>7.1f}万"
+        )
+
+    h2 = f"  {'利確・追従パターン':<58} | {'MA25割れ回数':>10} | {'割れ勝率':>8} | {'割れPF':>8} | {'割れ損益':>9} | {'①DSC':>12} | {'③RSI':>12}"
+    print("\n【終値 < MA25 銘柄のみの成績変化 ＆ 戦略別損益】\n" + h2 + "\n  " + "-" * (len(h2) + 10))
+    for v_label, res in variant_results:
+        print(
+            f"  {v_label:<58} | {res['b_cnt']:>8}回 | {res['b_wr']:>7.1f}% | {res['b_pf']:>8.2f} | "
+            f"{res['b_pnl']:>+7.1f}万 | {res['dsc_str']:>12} | {res['rsi_str']:>12}"
+        )
+    print("=" * 146 + f"\n完了（処理時間: {time.time() - t_sub:.1f}秒）\n")
+
+def main() -> None:
+    t_start = time.time()
+    tickers = get_prime_tickers()
+    codes = list(tickers.keys())
+    idx_regime_map = fetch_index_regimes(BT_CONFIG["DAILY_PERIOD"])
+    daily_map: dict[str, pd.DataFrame] = {}
+
+    for i in range(0, len(codes), BT_CONFIG["CHUNK_SIZE"]):
+        chunk = codes[i : i + BT_CONFIG["CHUNK_SIZE"]]
+        try:
+            data = yf.download(chunk, period=BT_CONFIG["DAILY_PERIOD"], interval="1d", group_by="ticker", threads=True, progress=False)
+            if data is not None and not data.empty:
+                for code in chunk:
+                    df = extract_clean_ohlcv(data, code, len(chunk))
+                    if df is not None and len(df) >= 100:
+                        daily_map[code] = df
+        except Exception:
+            continue
+        time.sleep(0.3)
+
+    pre_panic_by_date, dsc_count_by_date, vol_ratios_by_date, raw_signals = {}, {}, {}, []
+    cutoff_730 = datetime.date.today() - datetime.timedelta(days=735)
+    for code, df in daily_map.items():
+        raw_signals.extend(extract_raw_candidates(code, tickers.get(code, ""), df, pre_panic_by_date, dsc_count_by_date, vol_ratios_by_date, cutoff_730))
+
+    median_vr_map = {d: float(np.median(vrs)) for d, vrs in vol_ratios_by_date.items() if vrs}
+    evaluate_timeframe_target("1時間足", "730d", "1h", 730, daily_map, raw_signals, pre_panic_by_date, dsc_count_by_date, median_vr_map, idx_regime_map)
+    evaluate_timeframe_target("5分足", "60d", "5m", 60, daily_map, raw_signals, pre_panic_by_date, dsc_count_by_date, median_vr_map, idx_regime_map)
+    print(f"全工程完了（合計処理時間: {time.time() - t_start:.1f}秒）")
+
+if __name__ == "__main__":
+    main()
+
