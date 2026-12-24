@@ -1,6 +1,6 @@
 # ==============================================================================
-# backtest_all3_e4.py [Part 1 / 6]
-# 全3戦略対象「E4（傾き<-0.10%:MA25手前 / 緩い:+4.5%利確）」適用比較検証
+# backtest_rsi_pure_intent.py [Part 1 / 6]
+# ③RSI押し目限定「右肩下がり＝早売り(min(+3%,MA25手前)) / 右肩上がり＝上値伸ばし」検証
 # ==============================================================================
 import datetime
 import io
@@ -52,11 +52,11 @@ BT_CONFIG = {
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 JPX_BASE = "https://" + ".".join(["www", "jpx", "co", "jp"])
 
-ALL3_VARIANTS = [
-    ("base",      "0. 現行ベース（O2出口：通常+3% / DSC+7% / M4追従）"),
-    ("all3_e4",   "A1. 全3戦略にE4適用（①DSC・②MA25・③RSIすべて）"),
-    ("no_dsc_e4", "A2. ①DSCは現行(+7%)維持 ／ ②MA25・③RSIの両方にE4適用"),
-    ("rsi_e4",    "A3. ③RSIのみE4適用（前回トップ・比較用）"),
+PURE_VARIANTS = [
+    ("base",   "0. 現行ベース（O2出口：通常+3% / DSC+7% / M4追従）"),
+    ("p1_40",  "P1. ③RSIのみ：右肩下がり=早売り / 右肩上がり(>=0%)=+4.0%伸ばし"),
+    ("p2_45",  "P2. ③RSIのみ：右肩下がり=早売り / 右肩上がり(>=0%)=+4.5%伸ばし"),
+    ("p3_tr",  "P3. ③RSIのみ：右肩下がり=早売り / 右肩上がり(>=0%)=強制M4追従"),
 ]
 
 def is_valid_tse_code(val: str) -> bool:
@@ -114,8 +114,9 @@ def get_backtest_regime(
         max_slots = min(max_slots, 2)
 
     return {"max_slots": max_slots}
+
 # ==============================================================================
-# backtest_all3_e4.py [Part 2 / 6]
+# backtest_rsi_pure_intent.py [Part 2 / 6]
 # ==============================================================================
 def extract_clean_ohlcv(data: pd.DataFrame, code: str, chunk_len: int) -> pd.DataFrame | None:
     if data is None or data.empty:
@@ -232,10 +233,11 @@ def fetch_intraday_data(
             continue
         time.sleep(0.4)
     return intraday_map
+
 # ==============================================================================
-# backtest_all3_e4.py [Part 3 / 6]
+# backtest_rsi_pure_intent.py [Part 3 / 6]
 # ==============================================================================
-def resolve_base_and_e4_outcomes(
+def resolve_rsi_pure_variants(
     df_daily: pd.DataFrame,
     df_intra: pd.DataFrame | None,
     sig_idx: int,
@@ -310,25 +312,41 @@ def resolve_base_and_e4_outcomes(
     last_ts_of_day = {ts.date(): ts for ts in after_entry.index}
     max_days = BT_CONFIG["MAX_HOLD_DAYS"]
 
-    ma25_near_tp = max(
-        round_to_tse_tick(ma25_now * 0.998, mode="floor"),
-        round_to_tse_tick(actual_entry * 1.010, mode="ceil"),
-    )
+    # 早売り目標：終値 < MA25 の場合のみ min(+3%, MA25手前) に切り下げ（最低+1.0%）
+    if c_now < ma25_now:
+        capped_ma25 = max(
+            round_to_tse_tick(ma25_now * 0.998, mode="floor"),
+            round_to_tse_tick(actual_entry * 1.010, mode="ceil"),
+        )
+        early_tp = min(base_tp, capped_ma25)
+    else:
+        early_tp = base_tp
 
     outcomes: dict[str, dict[str, Any]] = {}
 
-    for mode_key in ("base", "e4"):
+    for v_key, _ in PURE_VARIANTS:
         cur_sl = base_sl
         cur_tp = base_tp
         use_trail = is_m4_day
         trail_trig_price = actual_entry * (1.070 if strategy == "dsc" else 1.025)
 
-        if mode_key == "e4":
-            use_trail = False
-            if ma25_slope < -0.10:
-                cur_tp = ma25_near_tp
+        # ★ ③RSI押し目のみ出口を出し分け（①DSC・②MA25は一切不変）
+        if strategy == "rsi" and v_key != "base":
+            if ma25_slope < 0.0:
+                # 右肩下がり（傾き < 0%）：早めに利確する
+                use_trail = False
+                cur_tp = early_tp
             else:
-                cur_tp = round_to_tse_tick(actual_entry * 1.045, mode="ceil")
+                # 右肩上がり（傾き >= 0%）：利益を伸ばす
+                if v_key == "p1_40":
+                    use_trail = False
+                    cur_tp = round_to_tse_tick(actual_entry * 1.040, mode="ceil")
+                elif v_key == "p2_45":
+                    use_trail = False
+                    cur_tp = round_to_tse_tick(actual_entry * 1.045, mode="ceil")
+                elif v_key == "p3_tr":
+                    use_trail = True
+                    trail_trig_price = actual_entry * 1.025
 
         trail_active = False
         highest = actual_entry
@@ -379,7 +397,7 @@ def resolve_base_and_e4_outcomes(
         exit_d = exit_date.date()
         hold_days = max(1, len([d for d in df_daily.index.date if entry_d <= d <= exit_d]))
 
-        outcomes[mode_key] = {
+        outcomes[v_key] = {
             "entry_date": pd.Timestamp(entry_d),
             "exit_date": exit_date,
             "entry_price": actual_entry,
@@ -389,8 +407,9 @@ def resolve_base_and_e4_outcomes(
         }
 
     return outcomes
+
 # ==============================================================================
-# backtest_all3_e4.py [Part 4 / 6]
+# backtest_rsi_pure_intent.py [Part 4 / 6]
 # ==============================================================================
 def extract_raw_candidates(
     code: str,
@@ -528,65 +547,50 @@ def extract_raw_candidates(
             })
 
     return raw_signals
+
 # ==============================================================================
-# backtest_all3_e4.py [Part 5 / 6]
+# backtest_rsi_pure_intent.py [Part 5 / 6]
 # ==============================================================================
-def run_pure_fixed_all3_comparison(
+def run_pure_rsi_fixed_comparison(
     raw_signals: list[dict[str, Any]],
     resolved_map: dict[tuple[str, Any, str], dict[str, dict[str, Any]]],
     pre_panic_by_date: dict[Any, int],
-    dsc_count_by_date: dict[Any, int],
 ) -> None:
-    """エントリーを100%完全固定した状態での全シグナル単体集計"""
+    """エントリー完全固定での ③RSI押し目全シグナル単体比較"""
     prio_map = {"dsc": 1, "ma25": 2, "rsi": 3}
-    items = []
+    rsi_items = []
 
     for s in raw_signals:
         valid_cands = sorted([c for c in s["candidates"] if c[0] in prio_map], key=lambda x: prio_map[x[0]])
         if not valid_cands:
             continue
-        st_key = valid_cands[0][0]
-        if st_key == "dsc":
-            if dsc_count_by_date.get(s["signal_date"], 0) < BT_CONFIG["PANIC_ALERT_COUNT"]:
-                continue
-        else:
-            if pre_panic_by_date.get(s["signal_date"], 0) >= BT_CONFIG["PRE_PANIC_CRASH_COUNT"]:
-                continue
-
-        out_pair = resolved_map.get((s["ticker"], s["signal_date"], st_key))
-        if not out_pair:
+        if valid_cands[0][0] != "rsi":
             continue
-        items.append((st_key, out_pair))
+        if pre_panic_by_date.get(s["signal_date"], 0) >= BT_CONFIG["PRE_PANIC_CRASH_COUNT"]:
+            continue
+        var_dict = resolved_map.get((s["ticker"], s["signal_date"], "rsi"))
+        if not var_dict:
+            continue
+        rsi_items.append(var_dict)
 
-    print(f"【純粋比較①：エントリー完全固定・全シグナル単体集計（全戦略合計：同一 {len(items)}件）】")
-    h = f"  {'適用パターン':<54} | {'件数':>5} | {'勝率':>6} | {'PF':>5} | {'平均損益':>8} | {'平均保有':>7}"
+    print(f"【純粋比較①：エントリー完全固定・③RSI全シグナル単体集計（同一 {len(rsi_items)}件）】")
+    h = f"  {'適用パターン':<60} | {'件数':>5} | {'勝率':>6} | {'PF':>5} | {'平均損益':>8} | {'平均保有':>7}"
     print(h + "\n  " + "-" * (len(h) + 8))
 
-    for v_key, v_label in ALL3_VARIANTS:
-        chosen_list = []
-        for st_key, out_pair in items:
-            use_e4 = False
-            if v_key == "all3_e4":
-                use_e4 = True
-            elif v_key == "no_dsc_e4" and st_key in ("ma25", "rsi"):
-                use_e4 = True
-            elif v_key == "rsi_e4" and st_key == "rsi":
-                use_e4 = True
-            chosen_list.append(out_pair["e4"] if use_e4 else out_pair["base"])
-
-        rets = [c["ret_pct"] for c in chosen_list]
-        days = [c["hold_days"] for c in chosen_list]
+    for v_key, v_label in PURE_VARIANTS:
+        rets = [vd[v_key]["ret_pct"] for vd in rsi_items]
+        days = [vd[v_key]["hold_days"] for vd in rsi_items]
         wins = [r for r in rets if r > 0]
         losses = [r for r in rets if r <= 0]
         wr = (len(wins) / len(rets) * 100) if rets else 0.0
         pf = (sum(wins) / abs(sum(losses))) if sum(losses) < 0 else 99.9
         print(
-            f"  {v_label:<54} | {len(rets):>4}件 | {wr:>5.1f}% | {pf:>5.2f} | "
+            f"  {v_label:<60} | {len(rets):>4}件 | {wr:>5.1f}% | {pf:>5.2f} | "
             f"{np.mean(rets):>+7.2f}% | {np.mean(days):>5.1f}日"
         )
-    print("-" * 146 + "\n")
+    print("-" * 150 + "\n")
 
-def run_simulation_for_all3(
+def run_simulation_for_pure_rsi(
     raw_signals: list[dict[str, Any]],
     resolved_map: dict[tuple[str, Any, str], dict[str, dict[str, Any]]],
     pre_panic_by_date: dict[Any, int],
@@ -610,19 +614,9 @@ def run_simulation_for_all3(
             if pre_panic_by_date.get(s["signal_date"], 0) >= BT_CONFIG["PRE_PANIC_CRASH_COUNT"]:
                 continue
 
-        out_pair = resolved_map.get((s["ticker"], s["signal_date"], st_key))
-        if not out_pair:
+        var_dict = resolved_map.get((s["ticker"], s["signal_date"], st_key))
+        if not var_dict or variant_key not in var_dict:
             continue
-
-        use_e4 = False
-        if variant_key == "all3_e4":
-            use_e4 = True
-        elif variant_key == "no_dsc_e4" and st_key in ("ma25", "rsi"):
-            use_e4 = True
-        elif variant_key == "rsi_e4" and st_key == "rsi":
-            use_e4 = True
-
-        chosen = out_pair["e4"] if use_e4 else out_pair["base"]
 
         filtered_sigs.append({
             "ticker": s["ticker"],
@@ -630,7 +624,7 @@ def run_simulation_for_all3(
             "signal_date": s["signal_date"],
             "vol_ratio": s["vol_ratio"],
             "strategy": st_key,
-            **chosen,
+            **var_dict[variant_key],
         })
 
     sorted_sigs = sorted(filtered_sigs, key=lambda x: (x["entry_date"], prio_map[x["strategy"]], -x["vol_ratio"]))
@@ -691,6 +685,9 @@ def run_simulation_for_all3(
     gp, gl = sum(t["gross_pnl"] for t in wins), abs(sum(t["gross_pnl"] for t in losses))
     avg_hold = float(np.mean([t["hold_days"] for t in executed_trades])) if executed_trades else 0.0
 
+    rsi_trades = [t for t in executed_trades if t["strategy"] == "rsi"]
+    rsi_hold = float(np.mean([t["hold_days"] for t in rsi_trades])) if rsi_trades else 0.0
+
     strat_summary = {
         st: f"{sum(t['gross_pnl'] for t in executed_trades if t['strategy'] == st)/10000:>+6.1f}万({len([t for t in executed_trades if t['strategy'] == st]):>3})"
         for st in ("dsc", "ma25", "rsi")
@@ -699,6 +696,7 @@ def run_simulation_for_all3(
     return {
         "total_trades": len(executed_trades),
         "avg_hold": avg_hold,
+        "rsi_hold": rsi_hold,
         "win_rate": (len(wins) / len(executed_trades)) * 100 if executed_trades else 0.0,
         "pf": (gp / gl) if gl > 0 else 99.9,
         "max_dd": max_dd_pct,
@@ -708,10 +706,11 @@ def run_simulation_for_all3(
         "ma25_str": strat_summary["ma25"],
         "rsi_str": strat_summary["rsi"],
     }
+
 # ==============================================================================
-# backtest_all3_e4.py [Part 6 / 6]
+# backtest_rsi_pure_intent.py [Part 6 / 6]
 # ==============================================================================
-def evaluate_timeframe_all3(
+def evaluate_timeframe_pure(
     tf_label: str,
     period_str: str,
     interval_str: str,
@@ -728,7 +727,7 @@ def evaluate_timeframe_all3(
     sub_signals = [s for s in raw_signals if s["signal_date"].date() >= cutoff_d]
     target_codes = sorted({s["ticker"] for s in sub_signals})
 
-    print(f"直近{days_back}日「{tf_label}」全3戦略E4適用比較検証（対象: {len(target_codes)}銘柄）-> データ取得中...")
+    print(f"直近{days_back}日「{tf_label}」③RSI限定・早売り＆伸ばし検証（対象: {len(target_codes)}銘柄）-> データ取得中...")
     intra_map = fetch_intraday_data(target_codes, period_str, interval_str, chunk_size=(150 if interval_str == "1h" else 50))
     rng = random.Random(BT_CONFIG["RANDOM_SEED"])
     resolved_map: dict[tuple[str, Any, str], dict[str, dict[str, Any]]] = {}
@@ -739,31 +738,31 @@ def evaluate_timeframe_all3(
             continue
         is_m4_day = idx_regime_map.get(s["signal_date"].date(), {}).get("o2_m4", False)
         for st_key, mode, lb, sl_p, _ in s["candidates"]:
-            out_pair = resolve_base_and_e4_outcomes(
+            var_dict = resolve_rsi_pure_variants(
                 df_d, df_i, s["sig_idx"], st_key, mode, s["c_now"], s["ma25_now"], s["ma25_slope"], lb, sl_p, is_m4_day, rng
             )
-            if out_pair:
-                resolved_map[(s["ticker"], s["signal_date"], st_key)] = out_pair
+            if var_dict:
+                resolved_map[(s["ticker"], s["signal_date"], st_key)] = var_dict
 
     print("=" * 154)
-    print(f"■ {tf_label}({days_back}日)：全3戦略への「E4（傾き<-0.10%:MA25手前 / 緩い:+4.5%利確）」適用比較検証")
+    print(f"■ {tf_label}({days_back}日)：③RSI押し目限定「右肩下がり=早売り / 右肩上がり=伸ばし」検証")
     print("=" * 154)
 
-    run_pure_fixed_all3_comparison(sub_signals, resolved_map, pre_panic_by_date, dsc_count_by_date)
+    run_pure_rsi_fixed_comparison(sub_signals, resolved_map, pre_panic_by_date)
 
     variant_results = [
-        (v_label, run_simulation_for_all3(sub_signals, resolved_map, pre_panic_by_date, dsc_count_by_date, median_vr_map, v_key))
-        for v_key, v_label in ALL3_VARIANTS
+        (v_label, run_simulation_for_pure_rsi(sub_signals, resolved_map, pre_panic_by_date, dsc_count_by_date, median_vr_map, v_key))
+        for v_key, v_label in PURE_VARIANTS
     ]
 
-    h1 = f"  {'適用パターン（最大3枠・複利）':<54} | {'総約定':>5} | {'平均保有':>6} | {'勝率':>6} | {'PF':>5} | {'最大DD':>6} | {'税引前資産':>9} | {'総損益':>8} | {'①DSC':>12} | {'②MA25':>12} | {'③RSI':>12}"
-    print("【純粋比較②：3枠ポートフォリオ通算成績（戦略別損益・平均保有日数付き）】\n" + h1 + "\n  " + "-" * (len(h1) + 14))
+    h1 = f"  {'適用パターン（最大3枠・複利）':<60} | {'総約定':>5} | {'全体/RSI保有':>11} | {'勝率':>6} | {'PF':>5} | {'最大DD':>6} | {'税引前資産':>9} | {'総損益':>8} | {'③RSI':>12}"
+    print("【純粋比較②：3枠ポートフォリオ通算成績（①DSC・②MA25は不変）】\n" + h1 + "\n  " + "-" * (len(h1) + 14))
     for v_label, res in variant_results:
         pnl_man = (res["final_gross"] - 3_000_000) / 10000
         print(
-            f"  {v_label:<54} | {res['total_trades']:>4}回 | {res['avg_hold']:>4.1f}日 | {res['win_rate']:>5.1f}% | "
+            f"  {v_label:<60} | {res['total_trades']:>4}回 | {res['avg_hold']:>4.1f}/{res['rsi_hold']:>4.1f}日 | {res['win_rate']:>5.1f}% | "
             f"{res['pf']:>5.2f} | {res['max_dd']:>5.1f}% | {res['final_gross']/10000:>7.1f}万 | "
-            f"{pnl_man:>+6.1f}万 | {res['dsc_str']:>12} | {res['ma25_str']:>12} | {res['rsi_str']:>12}"
+            f"{pnl_man:>+6.1f}万 | {res['rsi_str']:>12}"
         )
     print("=" * 154 + f"\n完了（処理時間: {time.time() - t_sub:.1f}秒）\n")
 
@@ -793,9 +792,10 @@ def main() -> None:
         raw_signals.extend(extract_raw_candidates(code, tickers.get(code, ""), df, pre_panic_by_date, dsc_count_by_date, vol_ratios_by_date, cutoff_730))
 
     median_vr_map = {d: float(np.median(vrs)) for d, vrs in vol_ratios_by_date.items() if vrs}
-    evaluate_timeframe_all3("1時間足", "730d", "1h", 730, daily_map, raw_signals, pre_panic_by_date, dsc_count_by_date, median_vr_map, idx_regime_map)
-    evaluate_timeframe_all3("5分足", "60d", "5m", 60, daily_map, raw_signals, pre_panic_by_date, dsc_count_by_date, median_vr_map, idx_regime_map)
+    evaluate_timeframe_pure("1時間足", "730d", "1h", 730, daily_map, raw_signals, pre_panic_by_date, dsc_count_by_date, median_vr_map, idx_regime_map)
+    evaluate_timeframe_pure("5分足", "60d", "5m", 60, daily_map, raw_signals, pre_panic_by_date, dsc_count_by_date, median_vr_map, idx_regime_map)
     print(f"全工程完了（合計処理時間: {time.time() - t_start:.1f}秒）")
 
 if __name__ == "__main__":
     main()
+
