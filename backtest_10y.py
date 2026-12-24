@@ -1,6 +1,6 @@
 # ==============================================================================
-# diagnose_ma25_breakout.py [Part 1 / 6]
-# 3本体制「終値 < MA25 銘柄のMA25突破率 vs MA25傾き分布診断＆ハイブリッド出口検証」
+# backtest_ma25_extension.py [Part 1 / 6]
+# 3本体制「傾ききつい＝MA25付近利確 ／ 傾き緩い＝上値(+4%〜+5%/追従)狙い」検証
 # ==============================================================================
 import datetime
 import io
@@ -52,12 +52,12 @@ BT_CONFIG = {
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 JPX_BASE = "https://" + ".".join(["www", "jpx", "co", "jp"])
 
-HYBRID_VARIANTS = [
-    ("base",         "0. 現行ベース（傾きに関わらず O2出口：+3% / M4追従）"),
-    ("ma25_all",     "H1. 終値<MA25は一律でMA25手前(0.998倍)利確"),
-    ("hyb_s005",     "H2. ハイブリッド（傾き < -0.05% だけMA25手前利確 / 緩ければ伸ばす）"),
-    ("hyb_s010",     "H3. ハイブリッド（傾き < -0.10% だけMA25手前利確 / 緩ければ伸ばす）"),
-    ("hyb_s5_030",   "H4. ハイブリッド（5日傾き < -0.30% だけMA25手前利確 / 緩ければ伸ばす）"),
+EXT_VARIANTS = [
+    ("base",      "0. 現行ベース（O2出口：通常+3% / M4追従+2.5%）"),
+    ("ext_005_4", "E1. 傾き<-0.05%:MA25手前利確 / 緩い(>=-0.05%):+4.0%利確"),
+    ("ext_005_5", "E2. 傾き<-0.05%:MA25手前利確 / 緩い(>=-0.05%):+5.0%利確"),
+    ("ext_005_t", "E3. 傾き<-0.05%:MA25手前利確 / 緩い(>=-0.05%):強制M4追従"),
+    ("ext_010_45","E4. 傾き<-0.10%:MA25手前利確 / 緩い(>=-0.10%):+4.5%利確"),
 ]
 
 def is_valid_tse_code(val: str) -> bool:
@@ -116,8 +116,9 @@ def get_backtest_regime(
 
     return {"max_slots": max_slots}
 
+
 # ==============================================================================
-# diagnose_ma25_breakout.py [Part 2 / 6]
+# backtest_ma25_extension.py [Part 2 / 6]
 # ==============================================================================
 def extract_clean_ohlcv(data: pd.DataFrame, code: str, chunk_len: int) -> pd.DataFrame | None:
     if data is None or data.empty:
@@ -235,10 +236,11 @@ def fetch_intraday_data(
         time.sleep(0.4)
     return intraday_map
 
+
 # ==============================================================================
-# diagnose_ma25_breakout.py [Part 3 / 6]
+# backtest_ma25_extension.py [Part 3 / 6]
 # ==============================================================================
-def resolve_base_and_ma25cap(
+def resolve_extension_variants(
     df_daily: pd.DataFrame,
     df_intra: pd.DataFrame | None,
     sig_idx: int,
@@ -246,6 +248,7 @@ def resolve_base_and_ma25cap(
     mode: str,
     c_now: float,
     ma25_now: float,
+    ma25_slope: float,
     limit_buy: float,
     sl: float,
     is_m4_day: bool,
@@ -312,21 +315,39 @@ def resolve_base_and_ma25cap(
     max_days = BT_CONFIG["MAX_HOLD_DAYS"]
 
     is_below_ma25 = (c_now < ma25_now)
-    ma25_target_raw = ma25_now * 0.998
+    ma25_near_tp = max(
+        round_to_tse_tick(ma25_now * 0.998, mode="floor"),
+        round_to_tse_tick(actual_entry * 1.010, mode="ceil"),
+    )
 
     outcomes: dict[str, dict[str, Any]] = {}
 
-    for mode_key in ("base", "ma25_cap"):
+    for v_key, _ in EXT_VARIANTS:
         cur_sl = base_sl
         cur_tp = base_tp
         use_trail = is_m4_day
         trail_trig_price = actual_entry * (1.070 if strategy == "dsc" else 1.025)
 
-        if mode_key == "ma25_cap" and is_below_ma25:
-            use_trail = False
-            min_tp = round_to_tse_tick(actual_entry * 1.010, mode="ceil")
-            capped = round_to_tse_tick(ma25_target_raw, mode="floor")
-            cur_tp = min(base_tp, max(capped, min_tp))
+        if is_below_ma25 and v_key != "base":
+            thresh = -0.10 if v_key == "ext_010_45" else -0.05
+            if ma25_slope < thresh:
+                # 傾きが大きい（きつい下向き）→ MA25付近で指値利確
+                use_trail = False
+                cur_tp = ma25_near_tp
+            else:
+                # 傾きが小さい（緩い・上向き）→ どんどん上を狙う
+                if v_key == "ext_005_4":
+                    use_trail = False
+                    cur_tp = round_to_tse_tick(actual_entry * 1.040, mode="ceil")
+                elif v_key == "ext_005_5":
+                    use_trail = False
+                    cur_tp = round_to_tse_tick(actual_entry * 1.050, mode="ceil")
+                elif v_key == "ext_010_45":
+                    use_trail = False
+                    cur_tp = round_to_tse_tick(actual_entry * 1.045, mode="ceil")
+                elif v_key == "ext_005_t":
+                    use_trail = True
+                    trail_trig_price = actual_entry * 1.025
 
         trail_active = False
         highest = actual_entry
@@ -338,9 +359,6 @@ def resolve_base_and_ma25cap(
             if day_n > max_days:
                 break
             b_open, b_high, b_low, b_close = float(bar["Open"]), float(bar["High"]), float(bar["Low"]), float(bar["Close"])
-
-            if b_high > highest:
-                highest = b_high
 
             if ts > entry_time:
                 if b_open <= cur_sl:
@@ -358,6 +376,8 @@ def resolve_base_and_ma25cap(
                 break
 
             if use_trail:
+                if b_high > highest:
+                    highest = b_high
                 if highest >= trail_trig_price:
                     trail_active = True
                     cur_sl = max(cur_sl, round_to_tse_tick(highest * 0.990, mode="floor"))
@@ -375,20 +395,19 @@ def resolve_base_and_ma25cap(
             exit_price = float(last_bar["Close"])
             exit_date = pd.Timestamp((valid_bars.index[-1] if not valid_bars.empty else after_entry.index[-1]).date())
 
-        outcomes[mode_key] = {
+        outcomes[v_key] = {
             "entry_date": pd.Timestamp(entry_time.date()),
             "exit_date": exit_date,
             "entry_price": actual_entry,
-            "highest_price": highest,
             "ret_pct": ((exit_price - actual_entry) / actual_entry) * 100,
             "exit_reason": exit_reason,
-            "broke_ma25": (highest > ma25_now),
         }
 
     return outcomes
 
+
 # ==============================================================================
-# diagnose_ma25_breakout.py [Part 4 / 6]
+# backtest_ma25_extension.py [Part 4 / 6]
 # ==============================================================================
 def extract_raw_candidates(
     code: str,
@@ -520,19 +539,18 @@ def extract_raw_candidates(
                 "sig_idx": i,
                 "c_now": c_now,
                 "ma25_now": m25,
-                "kairi_25": kairi_25,
                 "ma25_slope": ma25_slope,
-                "ma25_slope_5d": ma25_s5,
                 "vol_ratio": vol_ratio,
                 "candidates": candidates,
             })
 
     return raw_signals
 
+
 # ==============================================================================
-# diagnose_ma25_breakout.py [Part 5 / 6]
+# backtest_ma25_extension.py [Part 5 / 6]
 # ==============================================================================
-def run_simulation_for_hybrid(
+def run_simulation_for_ext(
     raw_signals: list[dict[str, Any]],
     resolved_map: dict[tuple[str, Any, str], dict[str, dict[str, Any]]],
     pre_panic_by_date: dict[Any, int],
@@ -556,23 +574,9 @@ def run_simulation_for_hybrid(
             if pre_panic_by_date.get(s["signal_date"], 0) >= BT_CONFIG["PRE_PANIC_CRASH_COUNT"]:
                 continue
 
-        out_pair = resolved_map.get((s["ticker"], s["signal_date"], st_key))
-        if not out_pair:
+        var_dict = resolved_map.get((s["ticker"], s["signal_date"], st_key))
+        if not var_dict or variant_key not in var_dict:
             continue
-
-        is_below = (s["c_now"] < s["ma25_now"])
-        use_cap = False
-        if is_below:
-            if variant_key == "ma25_all":
-                use_cap = True
-            elif variant_key == "hyb_s005" and s["ma25_slope"] < -0.05:
-                use_cap = True
-            elif variant_key == "hyb_s010" and s["ma25_slope"] < -0.10:
-                use_cap = True
-            elif variant_key == "hyb_s5_030" and s["ma25_slope_5d"] < -0.30:
-                use_cap = True
-
-        chosen = out_pair["ma25_cap"] if use_cap else out_pair["base"]
 
         filtered_sigs.append({
             "ticker": s["ticker"],
@@ -580,11 +584,8 @@ def run_simulation_for_hybrid(
             "signal_date": s["signal_date"],
             "vol_ratio": s["vol_ratio"],
             "strategy": st_key,
-            "is_below_ma25": is_below,
-            "kairi_25": s["kairi_25"],
-            "ma25_slope": s["ma25_slope"],
-            "ma25_slope_5d": s["ma25_slope_5d"],
-            **chosen,
+            "is_below_ma25": (s["c_now"] < s["ma25_now"]),
+            **var_dict[variant_key],
         })
 
     sorted_sigs = sorted(filtered_sigs, key=lambda x: (x["entry_date"], prio_map[x["strategy"]], -x["vol_ratio"]))
@@ -644,6 +645,20 @@ def run_simulation_for_hybrid(
     losses = [t for t in executed_trades if t["gross_pnl"] <= 0]
     gp, gl = sum(t["gross_pnl"] for t in wins), abs(sum(t["gross_pnl"] for t in losses))
 
+    below_trades = [t for t in executed_trades if t["is_below_ma25"]]
+    b_w = [t for t in below_trades if t["gross_pnl"] > 0]
+    b_l = [t for t in below_trades if t["gross_pnl"] <= 0]
+    b_wr = (len(b_w) / len(below_trades) * 100) if below_trades else 0.0
+    b_gp = sum(t["gross_pnl"] for t in b_w)
+    b_gl = abs(sum(t["gross_pnl"] for t in b_l))
+    b_pf = (b_gp / b_gl) if b_gl > 0 else 99.9
+    b_pnl = sum(t["gross_pnl"] for t in below_trades) / 10000
+
+    strat_summary = {
+        st: f"{sum(t['gross_pnl'] for t in executed_trades if t['strategy'] == st)/10000:>+6.1f}万({len([t for t in executed_trades if t['strategy'] == st]):>3})"
+        for st in ("dsc", "ma25", "rsi")
+    }
+
     return {
         "total_trades": len(executed_trades),
         "win_rate": (len(wins) / len(executed_trades)) * 100 if executed_trades else 0.0,
@@ -651,57 +666,20 @@ def run_simulation_for_hybrid(
         "max_dd": max_dd_pct,
         "final_gross": cash,
         "final_net": cash - max(0.0, total_pnl) * tax_rate,
-        "executed_trades": executed_trades,
+        "dsc_str": strat_summary["dsc"],
+        "ma25_str": strat_summary["ma25"],
+        "rsi_str": strat_summary["rsi"],
+        "b_cnt": len(below_trades),
+        "b_wr": b_wr,
+        "b_pf": b_pf,
+        "b_pnl": b_pnl,
     }
 
-def print_ma25_slope_diagnosis(executed_trades: list[dict[str, Any]]) -> None:
-    below = [t for t in executed_trades if t["is_below_ma25"]]
-    broke = [t for t in below if t["broke_ma25"]]
-    failed = [t for t in below if not t["broke_ma25"]]
-
-    print("【診断①：終値 < MA25 エントリー銘柄の「MA25突破 vs 頭打ち」傾き比較】")
-    for lbl, grp in [
-        ("MA25を突破したグループ（高値 > MA25）", broke),
-        ("MA25を超えられなかったグループ（頭打ち）", failed),
-    ]:
-        if not grp:
-            print(f"  ・{lbl:<36} | 0件")
-            continue
-        s1_mean = float(np.mean([t["ma25_slope"] for t in grp]))
-        s1_med = float(np.median([t["ma25_slope"] for t in grp]))
-        s5_mean = float(np.mean([t["ma25_slope_5d"] for t in grp]))
-        k25_mean = float(np.mean([t["kairi_25"] for t in grp]))
-        wr = len([t for t in grp if t["gross_pnl"] > 0]) / len(grp) * 100
-        avg_ret = float(np.mean([t["ret_pct"] for t in grp]))
-        print(
-            f"  ・{lbl:<36} | {len(grp):>3}件 | 勝率:{wr:>5.1f}% | 平均損益:{avg_ret:>+5.2f}% | "
-            f"MA25前日比(平均/中央):{s1_mean:>+6.3f}%/{s1_med:>+6.3f}% | 5日比:{s5_mean:>+6.2f}% | 25MA乖離:{k25_mean:>+5.1f}%"
-        )
-
-    print("\n【診断②：MA25傾き（前日比）の区間別・MA25突破率＆勝率分布】")
-    bins = [
-        ("1. 上向き〜横ばい (傾き >= 0.00%)", lambda t: t["ma25_slope"] >= 0.0),
-        ("2. ごく浅い下向き (-0.05% <= 傾き < 0.00%)", lambda t: -0.05 <= t["ma25_slope"] < 0.0),
-        ("3. 緩やかな下向き (-0.15% <= 傾き < -0.05%)", lambda t: -0.15 <= t["ma25_slope"] < -0.05),
-        ("4. きつい下向き   (傾き < -0.15%)", lambda t: t["ma25_slope"] < -0.15),
-    ]
-    for b_lbl, fn in bins:
-        sub = [t for t in below if fn(t)]
-        if not sub:
-            print(f"  ・{b_lbl:<42} |   0件")
-            continue
-        brk_rate = len([t for t in sub if t["broke_ma25"]]) / len(sub) * 100
-        wr = len([t for t in sub if t["gross_pnl"] > 0]) / len(sub) * 100
-        avg_r = float(np.mean([t["ret_pct"] for t in sub]))
-        print(
-            f"  ・{b_lbl:<42} | {len(sub):>3}件 | MA25突破率:{brk_rate:>5.1f}% | 現行勝率:{wr:>5.1f}% | 平均リターン:{avg_r:>+5.2f}%"
-        )
-    print("-" * 144)
 
 # ==============================================================================
-# diagnose_ma25_breakout.py [Part 6 / 6]
+# backtest_ma25_extension.py [Part 6 / 6]
 # ==============================================================================
-def evaluate_timeframe_diagnosis(
+def evaluate_timeframe_ext(
     tf_label: str,
     period_str: str,
     interval_str: str,
@@ -718,7 +696,7 @@ def evaluate_timeframe_diagnosis(
     sub_signals = [s for s in raw_signals if s["signal_date"].date() >= cutoff_d]
     target_codes = sorted({s["ticker"] for s in sub_signals})
 
-    print(f"直近{days_back}日「{tf_label}」MA25突破率＆傾き偏り診断（対象: {len(target_codes)}銘柄）-> データ取得中...")
+    print(f"直近{days_back}日「{tf_label}」MA25傾き別・上値伸ばし検証（対象: {len(target_codes)}銘柄）-> データ取得中...")
     intra_map = fetch_intraday_data(target_codes, period_str, interval_str, chunk_size=(150 if interval_str == "1h" else 50))
     rng = random.Random(BT_CONFIG["RANDOM_SEED"])
     resolved_map: dict[tuple[str, Any, str], dict[str, dict[str, Any]]] = {}
@@ -729,33 +707,39 @@ def evaluate_timeframe_diagnosis(
             continue
         is_m4_day = idx_regime_map.get(s["signal_date"].date(), {}).get("o2_m4", False)
         for st_key, mode, lb, sl_p, _ in s["candidates"]:
-            out_pair = resolve_base_and_ma25cap(
-                df_d, df_i, s["sig_idx"], st_key, mode, s["c_now"], s["ma25_now"], lb, sl_p, is_m4_day, rng
+            var_dict = resolve_extension_variants(
+                df_d, df_i, s["sig_idx"], st_key, mode, s["c_now"], s["ma25_now"], s["ma25_slope"], lb, sl_p, is_m4_day, rng
             )
-            if out_pair:
-                resolved_map[(s["ticker"], s["signal_date"], st_key)] = out_pair
+            if var_dict:
+                resolved_map[(s["ticker"], s["signal_date"], st_key)] = var_dict
 
-    print("=" * 144)
-    print(f"■ {tf_label}({days_back}日)：終値 < MA25 銘柄の「MA25突破 vs 傾き偏り」診断 ＆ ハイブリッド出口検証")
-    print("=" * 144)
+    print("=" * 146)
+    print(f"■ {tf_label}({days_back}日)：終値 < MA25 時の「傾ききつい＝MA25手前 ／ 傾き緩い＝上値伸ばし」比較検証")
+    print("=" * 146)
 
     variant_results = [
-        (v_label, run_simulation_for_hybrid(sub_signals, resolved_map, pre_panic_by_date, dsc_count_by_date, median_vr_map, v_key))
-        for v_key, v_label in HYBRID_VARIANTS
+        (v_label, run_simulation_for_ext(sub_signals, resolved_map, pre_panic_by_date, dsc_count_by_date, median_vr_map, v_key))
+        for v_key, v_label in EXT_VARIANTS
     ]
 
-    print_ma25_slope_diagnosis(variant_results[0][1]["executed_trades"])
-
-    h1 = f"  {'出口ハイブリッドパターン':<64} | {'総約定':>5} | {'全体勝率':>7} | {'全体PF':>6} | {'最大DD':>6} | {'税引前資産':>9} | {'総損益':>8} | {'税引後資産':>9}"
-    print("【ハイブリッド出口シミュレーション（傾きに応じて利確目標を出し分け）】\n" + h1 + "\n  " + "-" * (len(h1) + 12))
+    h1 = f"  {'利確・上値伸ばしパターン':<58} | {'総約定':>5} | {'全体勝率':>7} | {'全体PF':>6} | {'最大DD':>6} | {'税引前資産':>9} | {'総損益':>8} | {'税引後資産':>9}"
+    print("【全体ポートフォリオ成績（初期300万円・税引前/後）】\n" + h1 + "\n  " + "-" * (len(h1) + 12))
     for v_label, res in variant_results:
         pnl_man = (res["final_gross"] - 3_000_000) / 10000
         print(
-            f"  {v_label:<64} | {res['total_trades']:>4}回 | {res['win_rate']:>6.1f}% | "
+            f"  {v_label:<58} | {res['total_trades']:>4}回 | {res['win_rate']:>6.1f}% | "
             f"{res['pf']:>6.2f} | {res['max_dd']:>5.1f}% | {res['final_gross']/10000:>7.1f}万 | "
             f"{pnl_man:>+6.1f}万 | {res['final_net']/10000:>7.1f}万"
         )
-    print("=" * 144 + f"\n完了（処理時間: {time.time() - t_sub:.1f}秒）\n")
+
+    h2 = f"  {'利確・上値伸ばしパターン':<58} | {'MA25割れ回数':>10} | {'割れ勝率':>8} | {'割れPF':>8} | {'割れ損益':>9} | {'①DSC':>12} | {'③RSI':>12}"
+    print("\n【終値 < MA25 銘柄のみの成績変化 ＆ 戦略別損益】\n" + h2 + "\n  " + "-" * (len(h2) + 10))
+    for v_label, res in variant_results:
+        print(
+            f"  {v_label:<58} | {res['b_cnt']:>8}回 | {res['b_wr']:>7.1f}% | {res['b_pf']:>8.2f} | "
+            f"{res['b_pnl']:>+7.1f}万 | {res['dsc_str']:>12} | {res['rsi_str']:>12}"
+        )
+    print("=" * 146 + f"\n完了（処理時間: {time.time() - t_sub:.1f}秒）\n")
 
 def main() -> None:
     t_start = time.time()
@@ -783,9 +767,11 @@ def main() -> None:
         raw_signals.extend(extract_raw_candidates(code, tickers.get(code, ""), df, pre_panic_by_date, dsc_count_by_date, vol_ratios_by_date, cutoff_730))
 
     median_vr_map = {d: float(np.median(vrs)) for d, vrs in vol_ratios_by_date.items() if vrs}
-    evaluate_timeframe_diagnosis("1時間足", "730d", "1h", 730, daily_map, raw_signals, pre_panic_by_date, dsc_count_by_date, median_vr_map, idx_regime_map)
-    evaluate_timeframe_diagnosis("5分足", "60d", "5m", 60, daily_map, raw_signals, pre_panic_by_date, dsc_count_by_date, median_vr_map, idx_regime_map)
+    evaluate_timeframe_ext("1時間足", "730d", "1h", 730, daily_map, raw_signals, pre_panic_by_date, dsc_count_by_date, median_vr_map, idx_regime_map)
+    evaluate_timeframe_ext("5分足", "60d", "5m", 60, daily_map, raw_signals, pre_panic_by_date, dsc_count_by_date, median_vr_map, idx_regime_map)
     print(f"全工程完了（合計処理時間: {time.time() - t_start:.1f}秒）")
 
 if __name__ == "__main__":
     main()
+
+
