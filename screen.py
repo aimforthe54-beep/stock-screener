@@ -743,6 +743,178 @@ def check_core_pullback_strategies(
             text = f"・{label}：{fmt_price(cl)}円({ind['unit_cost_man']:.1f}万/代{ind['turnover_oku']:.0f}億) (RSI:{ind['rsi_now']:.1f}){tag}{guide}"
             matched.append(("bb", {"sort": vol_sort, "code": ind["code"], "text": text, "ind": ind_copy, "sub_tags": []}))
 
+# ==============================================================================
+# screen_prod_3strategies.py [Part 4 / 6]
+# ==============================================================================
+def format_trade_guide(
+    ind: dict[str, Any],
+    mode: str = "direct",
+    is_m4_mode: bool = False,
+) -> tuple[str, float, float]:
+    cl = ind["close"]
+
+    if mode == "limit":
+        entry = ind["limit_buy"]
+        disc = ind["limit_disc_pct"]
+        tp = ind["tp_from_limit"]
+        sl = ind["sl_limit"]
+        denom = max(entry - sl, 0.01)
+        sl_pct = ((sl - entry) / entry) * 100
+        rr = (tp - entry) / denom
+        if is_m4_mode:
+            cut5_p = round_to_tick(entry * 1.005, mode="ceil")
+            trail_p = round_to_tick(entry * 1.025, mode="ceil")
+            trail_sl = round_to_tick(trail_p * 0.990, mode="floor")
+            return (
+                f"\n　┗ 指値({disc:.1f}%):{fmt_price(entry)} / 🔔アラート:{fmt_price(trail_p)}(鳴ったら逆指値{fmt_price(trail_sl)}へ) / "
+                f"5日撤退:{fmt_price(cut5_p)} / 損切:{fmt_price(sl)}({sl_pct:.1f}%,RR:{rr:.2f})",
+                rr,
+                sl,
+            )
+        return f"\n　┗ 指値({disc:.1f}%):{fmt_price(entry)} / 🎯指値利確:{fmt_price(tp)} / 損切:{fmt_price(sl)}({sl_pct:.1f}%,RR:{rr:.2f})", rr, sl
+    elif mode == "dsc":
+        tp = ind["tp_dsc"]
+        sl = ind["sl_dsc"]
+        denom = max(cl - sl, 0.01)
+        sl_pct = ((sl - cl) / cl) * 100
+        rr = (tp - cl) / denom
+        if is_m4_mode:
+            cut5_p = round_to_tick(cl * 1.005, mode="ceil")
+            trail_sl = round_to_tick(tp * 0.990, mode="floor")
+            return (
+                f"\n　┗ 成行(上限{fmt_price(ind['max_gap_open'])}) / 🔔アラート:{fmt_price(tp)}(鳴ったら逆指値{fmt_price(trail_sl)}へ) / "
+                f"5日撤退:{fmt_price(cut5_p)} / 深め損切:{fmt_price(sl)}({sl_pct:.1f}%,RR:{rr:.2f})",
+                rr,
+                sl,
+            )
+        return f"\n　┗ 成行(上限{fmt_price(ind['max_gap_open'])}) / 🎯+7%指値利確:{fmt_price(tp)} / 深め損切:{fmt_price(sl)}({sl_pct:.1f}%,RR:{rr:.2f})", rr, sl
+    else:
+        tp = ind["tp_direct"]
+        sl = ind["sl_direct"]
+        denom = max(cl - sl, 0.01)
+        sl_pct = ((sl - cl) / cl) * 100
+        rr = (tp - cl) / denom
+        if is_m4_mode:
+            cut5_p = round_to_tick(cl * 1.005, mode="ceil")
+            trail_p = round_to_tick(cl * 1.025, mode="ceil")
+            trail_sl = round_to_tick(trail_p * 0.990, mode="floor")
+            return (
+                f"\n　┗ 成行(上限{fmt_price(ind['max_gap_open'])}) / 🔔アラート:{fmt_price(trail_p)}(鳴ったら逆指値{fmt_price(trail_sl)}へ) / "
+                f"5日撤退:{fmt_price(cut5_p)} / 損切:{fmt_price(sl)}({sl_pct:.1f}%,RR:{rr:.2f})",
+                rr,
+                sl,
+            )
+        return f"\n　┗ 成行(上限{fmt_price(ind['max_gap_open'])}) / 🎯+3%指値利確:{fmt_price(tp)} / 損切:{fmt_price(sl)}({sl_pct:.1f}%,RR:{rr:.2f})", rr, sl
+
+def check_deep_sell_climax(
+    df: pd.DataFrame,
+    ind: dict[str, Any],
+    label: str,
+    tag: str,
+    results: dict[str, list[dict[str, Any]]],
+    market_stats: dict[str, Any],
+    is_m4_mode: bool = False,
+) -> bool:
+    if not (
+        ind["vol_20d"] >= CONFIG["MIN_VOL_SELLCLIMAX"]
+        and is_perfect_order(df, reverse=True)
+        and ind["low"] <= ind["bb_lower_now"]
+        and ind["vol_spike_3d"] >= 1.8
+        and ind["is_rebound_bar"]
+        and ind["ma25_slope"] <= -0.5
+        and ind["kairi_25"] <= -15.0
+    ):
+        return False
+
+    market_stats["raw_dsc_count"] += 1
+
+    dtc = ind["days_to_cover"]
+    if dtc is not None:
+        is_light = dtc <= CONFIG["MAX_DAYS_TO_COVER"]
+        is_washed_out = (dtc <= 5.0) and (ind["vol_spike_3d"] >= 2.5)
+        if not (is_light or is_washed_out):
+            return False
+
+    b_chg = ind["buy_change_pct"]
+    m_info = f" / 買残{b_chg:.1f}%" if b_chg is not None else ""
+    cl = ind["close"]
+    kairi = ind["kairi_25"]
+    slope = ind["ma25_slope"]
+
+    guide, rr, sl = format_trade_guide(ind, "dsc", is_m4_mode=is_m4_mode)
+    ind_copy = dict(ind)
+    ind_copy["used_sl"] = sl
+    text = f"・{label}：{fmt_price(cl)}円({ind['unit_cost_man']:.1f}万/代{ind['turnover_oku']:.0f}億) (乖離{kairi:.1f}% / 傾き{slope:.2f}%{m_info}){tag}{guide}"
+    results["dsc"].append({"sort": kairi, "code": ind["code"], "text": text, "ind": ind_copy, "sub_tags": []})
+    return True
+
+def check_core_pullback_strategies(
+    ind: dict[str, Any],
+    label: str,
+    tag: str,
+    vol_sort: float,
+    results: dict[str, list[dict[str, Any]]],
+    is_m4_mode: bool = False,
+) -> None:
+    cl = ind["close"]
+    min_rr_limit = CONFIG["MIN_RR_LIMIT"]
+    min_rr_direct = CONFIG["MIN_RR_DIRECT"]
+    matched: list[tuple[str, dict[str, Any]]] = []
+
+    ma25 = ind["ma25_now"]
+    if (
+        ind["had_recent_gc"]
+        and ind["macd_now"] > 0
+        and ind["macd_now"] >= ind["macd_prev"]
+        and ind["low"] < ma25
+        and cl >= ma25
+        and ind["is_strong_bull"]
+        and ind["is_rebound_bar"]
+        and ind["ma25_slope_5d"] >= -0.1
+        and ma25 > ind["ma75_now"]
+    ):
+        guide, rr, sl = format_trade_guide(ind, "limit", is_m4_mode=is_m4_mode)
+        if rr >= min_rr_limit:
+            ind_copy = dict(ind)
+            ind_copy["used_sl"] = sl
+            text = f"・{label}：{fmt_price(cl)}円({ind['unit_cost_man']:.1f}万/代{ind['turnover_oku']:.0f}億) (MA25:{fmt_price(ma25)}){tag}{guide}"
+            matched.append(("ma25", {"sort": vol_sort, "code": ind["code"], "text": text, "ind": ind_copy, "sub_tags": []}))
+
+    if (
+        ind["ma75_now"] > ind["ma75_prev"]
+        and ind["ma25_now"] > ind["ma75_now"]
+        and ind["rsi_prev"] <= 42.0
+        and ind["rsi_now"] > ind["rsi_prev"]
+        and ind["drop_from_30d"] >= CONFIG["MAX_DROP_30D_HIGH"]
+        and cl > ind["open"]
+        and ind["is_rebound_bar"]
+    ):
+        guide, rr, sl = format_trade_guide(ind, "direct", is_m4_mode=is_m4_mode)
+        if rr >= min_rr_direct:
+            ind_copy = dict(ind)
+            ind_copy["used_sl"] = sl
+            text = f"・{label}：{fmt_price(cl)}円({ind['unit_cost_man']:.1f}万/代{ind['turnover_oku']:.0f}億) (RSI:{ind['rsi_prev']:.1f}→{ind['rsi_now']:.1f}){tag}{guide}"
+            matched.append(("rsi", {"sort": vol_sort, "code": ind["code"], "text": text, "ind": ind_copy, "sub_tags": []}))
+
+    if (
+        CONFIG.get("ENABLE_BB", False)
+        and pd.notna(ind["bb_width_q30"])
+        and ind["bb_width_now"] <= ind["bb_width_q30"]
+        and ind["macd_now"] > ind["macd_sig_now"]
+        and ind["macd_now"] > ind["macd_prev"]
+        and 45.0 <= ind["rsi_now"] <= 65.0
+        and ind["ma25_now"] >= ind["ma25_prev"] * 0.998
+        and cl > ind["ma20_now"]
+        and ind["vol_today_ratio"] >= 1.2
+        and cl > ind["open"]
+    ):
+        guide, rr, sl = format_trade_guide(ind, "limit", is_m4_mode=is_m4_mode)
+        if rr >= min_rr_limit:
+            ind_copy = dict(ind)
+            ind_copy["used_sl"] = sl
+            text = f"・{label}：{fmt_price(cl)}円({ind['unit_cost_man']:.1f}万/代{ind['turnover_oku']:.0f}億) (RSI:{ind['rsi_now']:.1f}){tag}{guide}"
+            matched.append(("bb", {"sort": vol_sort, "code": ind["code"], "text": text, "ind": ind_copy, "sub_tags": []}))
+
     if not matched:
         return
 
@@ -803,6 +975,8 @@ def analyze_stock(
         return
 
     check_core_pullback_strategies(ind, label, tag, vol_sort, results, is_m4_mode=is_m4_mode)
+
+
 # ==============================================================================
 # screen_prod_3strategies.py [Part 5 / 6]
 # ==============================================================================
