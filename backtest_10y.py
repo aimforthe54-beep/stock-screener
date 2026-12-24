@@ -1,6 +1,6 @@
 # ==============================================================================
-# backtest_ma25_extension.py [Part 1 / 6]
-# 3本体制「傾ききつい＝MA25付近利確 ／ 傾き緩い＝上値(+4%〜+5%/追従)狙い」検証
+# backtest_rsi_ma25_ext_fixed.py [Part 1 / 6]
+# ③RSI押し目（終値 < MA25）限定「傾き別：MA25付近利確 vs 上値伸ばし」純粋比較検証
 # ==============================================================================
 import datetime
 import io
@@ -54,10 +54,10 @@ JPX_BASE = "https://" + ".".join(["www", "jpx", "co", "jp"])
 
 EXT_VARIANTS = [
     ("base",      "0. 現行ベース（O2出口：通常+3% / M4追従+2.5%）"),
-    ("ext_005_4", "E1. 傾き<-0.05%:MA25手前利確 / 緩い(>=-0.05%):+4.0%利確"),
-    ("ext_005_5", "E2. 傾き<-0.05%:MA25手前利確 / 緩い(>=-0.05%):+5.0%利確"),
-    ("ext_005_t", "E3. 傾き<-0.05%:MA25手前利確 / 緩い(>=-0.05%):強制M4追従"),
-    ("ext_010_45","E4. 傾き<-0.10%:MA25手前利確 / 緩い(>=-0.10%):+4.5%利確"),
+    ("ext_005_4", "E1. ③RSI 傾き<-0.05%:MA25手前 / 緩い(>=-0.05%):+4.0%利確"),
+    ("ext_005_5", "E2. ③RSI 傾き<-0.05%:MA25手前 / 緩い(>=-0.05%):+5.0%利確"),
+    ("ext_005_t", "E3. ③RSI 傾き<-0.05%:MA25手前 / 緩い(>=-0.05%):強制M4追従"),
+    ("ext_010_45","E4. ③RSI 傾き<-0.10%:MA25手前 / 緩い(>=-0.10%):+4.5%利確"),
 ]
 
 def is_valid_tse_code(val: str) -> bool:
@@ -116,9 +116,8 @@ def get_backtest_regime(
 
     return {"max_slots": max_slots}
 
-
 # ==============================================================================
-# backtest_ma25_extension.py [Part 2 / 6]
+# backtest_rsi_ma25_ext_fixed.py [Part 2 / 6]
 # ==============================================================================
 def extract_clean_ohlcv(data: pd.DataFrame, code: str, chunk_len: int) -> pd.DataFrame | None:
     if data is None or data.empty:
@@ -236,11 +235,10 @@ def fetch_intraday_data(
         time.sleep(0.4)
     return intraday_map
 
-
 # ==============================================================================
-# backtest_ma25_extension.py [Part 3 / 6]
+# backtest_rsi_ma25_ext_fixed.py [Part 3 / 6]
 # ==============================================================================
-def resolve_extension_variants(
+def resolve_rsi_extension_variants(
     df_daily: pd.DataFrame,
     df_intra: pd.DataFrame | None,
     sig_idx: int,
@@ -314,7 +312,8 @@ def resolve_extension_variants(
     last_ts_of_day = {ts.date(): ts for ts in after_entry.index}
     max_days = BT_CONFIG["MAX_HOLD_DAYS"]
 
-    is_below_ma25 = (c_now < ma25_now)
+    # ★ 対象は「③RSI押し目」かつ「終値 < MA25」のみに厳密限定
+    is_target_rsi_below = (strategy == "rsi") and (c_now < ma25_now)
     ma25_near_tp = max(
         round_to_tse_tick(ma25_now * 0.998, mode="floor"),
         round_to_tse_tick(actual_entry * 1.010, mode="ceil"),
@@ -328,14 +327,14 @@ def resolve_extension_variants(
         use_trail = is_m4_day
         trail_trig_price = actual_entry * (1.070 if strategy == "dsc" else 1.025)
 
-        if is_below_ma25 and v_key != "base":
+        if is_target_rsi_below and v_key != "base":
             thresh = -0.10 if v_key == "ext_010_45" else -0.05
             if ma25_slope < thresh:
-                # 傾きが大きい（きつい下向き）→ MA25付近で指値利確
+                # 傾きがきつい（下向きが大きい）→ MA25付近で指値利確
                 use_trail = False
                 cur_tp = ma25_near_tp
             else:
-                # 傾きが小さい（緩い・上向き）→ どんどん上を狙う
+                # 傾きが緩い（横ばい〜上向き）→ どんどん上を狙う
                 if v_key == "ext_005_4":
                     use_trail = False
                     cur_tp = round_to_tse_tick(actual_entry * 1.040, mode="ceil")
@@ -405,9 +404,8 @@ def resolve_extension_variants(
 
     return outcomes
 
-
 # ==============================================================================
-# backtest_ma25_extension.py [Part 4 / 6]
+# backtest_rsi_ma25_ext_fixed.py [Part 4 / 6]
 # ==============================================================================
 def extract_raw_candidates(
     code: str,
@@ -546,10 +544,53 @@ def extract_raw_candidates(
 
     return raw_signals
 
+# ==============================================================================
+# backtest_rsi_ma25_ext_fixed.py [Part 5 / 6]
+# ==============================================================================
+def run_pure_fixed_entry_comparison(
+    raw_signals: list[dict[str, Any]],
+    resolved_map: dict[tuple[str, Any, str], dict[str, dict[str, Any]]],
+    pre_panic_by_date: dict[Any, int],
+) -> None:
+    """エントリーを100%完全固定した状態での ③RSI(終値 < MA25) 単体純粋比較"""
+    prio_map = {"dsc": 1, "ma25": 2, "rsi": 3}
+    target_items = []
 
-# ==============================================================================
-# backtest_ma25_extension.py [Part 5 / 6]
-# ==============================================================================
+    for s in raw_signals:
+        valid_cands = sorted([c for c in s["candidates"] if c[0] in prio_map], key=lambda x: prio_map[x[0]])
+        if not valid_cands:
+            continue
+        st_key = valid_cands[0][0]
+        if st_key != "rsi" or s["c_now"] >= s["ma25_now"]:
+            continue
+        if pre_panic_by_date.get(s["signal_date"], 0) >= BT_CONFIG["PRE_PANIC_CRASH_COUNT"]:
+            continue
+        var_dict = resolved_map.get((s["ticker"], s["signal_date"], "rsi"))
+        if not var_dict:
+            continue
+        target_items.append((s, var_dict))
+
+    print(f"【純粋比較①：エントリー完全固定・全シグナル単体集計（③RSI かつ 終値<MA25：同一 {len(target_items)}件）】")
+    h = f"  {'利確・上値伸ばしパターン':<58} | {'件数':>5} | {'勝率':>6} | {'PF':>5} | {'平均リターン':>9} | {'平均勝ち':>7} | {'平均負け':>7}"
+    print(h + "\n  " + "-" * (len(h) + 10))
+
+    for v_key, v_label in EXT_VARIANTS:
+        rets = [vd[v_key]["ret_pct"] for _, vd in target_items]
+        wins = [r for r in rets if r > 0]
+        losses = [r for r in rets if r <= 0]
+        wr = (len(wins) / len(rets) * 100) if rets else 0.0
+        gp = sum(wins)
+        gl = abs(sum(losses))
+        pf = (gp / gl) if gl > 0 else 99.9
+        avg_r = float(np.mean(rets)) if rets else 0.0
+        avg_w = float(np.mean(wins)) if wins else 0.0
+        avg_l = float(np.mean(losses)) if losses else 0.0
+        print(
+            f"  {v_label:<58} | {len(rets):>4}件 | {wr:>5.1f}% | {pf:>5.2f} | "
+            f"{avg_r:>+8.2f}% | {avg_w:>+6.2f}% | {avg_l:>+6.2f}%"
+        )
+    print("-" * 146 + "\n")
+
 def run_simulation_for_ext(
     raw_signals: list[dict[str, Any]],
     resolved_map: dict[tuple[str, Any, str], dict[str, dict[str, Any]]],
@@ -584,7 +625,7 @@ def run_simulation_for_ext(
             "signal_date": s["signal_date"],
             "vol_ratio": s["vol_ratio"],
             "strategy": st_key,
-            "is_below_ma25": (s["c_now"] < s["ma25_now"]),
+            "is_target": (st_key == "rsi") and (s["c_now"] < s["ma25_now"]),
             **var_dict[variant_key],
         })
 
@@ -645,15 +686,6 @@ def run_simulation_for_ext(
     losses = [t for t in executed_trades if t["gross_pnl"] <= 0]
     gp, gl = sum(t["gross_pnl"] for t in wins), abs(sum(t["gross_pnl"] for t in losses))
 
-    below_trades = [t for t in executed_trades if t["is_below_ma25"]]
-    b_w = [t for t in below_trades if t["gross_pnl"] > 0]
-    b_l = [t for t in below_trades if t["gross_pnl"] <= 0]
-    b_wr = (len(b_w) / len(below_trades) * 100) if below_trades else 0.0
-    b_gp = sum(t["gross_pnl"] for t in b_w)
-    b_gl = abs(sum(t["gross_pnl"] for t in b_l))
-    b_pf = (b_gp / b_gl) if b_gl > 0 else 99.9
-    b_pnl = sum(t["gross_pnl"] for t in below_trades) / 10000
-
     strat_summary = {
         st: f"{sum(t['gross_pnl'] for t in executed_trades if t['strategy'] == st)/10000:>+6.1f}万({len([t for t in executed_trades if t['strategy'] == st]):>3})"
         for st in ("dsc", "ma25", "rsi")
@@ -669,15 +701,10 @@ def run_simulation_for_ext(
         "dsc_str": strat_summary["dsc"],
         "ma25_str": strat_summary["ma25"],
         "rsi_str": strat_summary["rsi"],
-        "b_cnt": len(below_trades),
-        "b_wr": b_wr,
-        "b_pf": b_pf,
-        "b_pnl": b_pnl,
     }
 
-
 # ==============================================================================
-# backtest_ma25_extension.py [Part 6 / 6]
+# backtest_rsi_ma25_ext_fixed.py [Part 6 / 6]
 # ==============================================================================
 def evaluate_timeframe_ext(
     tf_label: str,
@@ -696,7 +723,7 @@ def evaluate_timeframe_ext(
     sub_signals = [s for s in raw_signals if s["signal_date"].date() >= cutoff_d]
     target_codes = sorted({s["ticker"] for s in sub_signals})
 
-    print(f"直近{days_back}日「{tf_label}」MA25傾き別・上値伸ばし検証（対象: {len(target_codes)}銘柄）-> データ取得中...")
+    print(f"直近{days_back}日「{tf_label}」③RSI限定・傾き別上値伸ばし検証（対象: {len(target_codes)}銘柄）-> データ取得中...")
     intra_map = fetch_intraday_data(target_codes, period_str, interval_str, chunk_size=(150 if interval_str == "1h" else 50))
     rng = random.Random(BT_CONFIG["RANDOM_SEED"])
     resolved_map: dict[tuple[str, Any, str], dict[str, dict[str, Any]]] = {}
@@ -707,37 +734,31 @@ def evaluate_timeframe_ext(
             continue
         is_m4_day = idx_regime_map.get(s["signal_date"].date(), {}).get("o2_m4", False)
         for st_key, mode, lb, sl_p, _ in s["candidates"]:
-            var_dict = resolve_extension_variants(
+            var_dict = resolve_rsi_extension_variants(
                 df_d, df_i, s["sig_idx"], st_key, mode, s["c_now"], s["ma25_now"], s["ma25_slope"], lb, sl_p, is_m4_day, rng
             )
             if var_dict:
                 resolved_map[(s["ticker"], s["signal_date"], st_key)] = var_dict
 
     print("=" * 146)
-    print(f"■ {tf_label}({days_back}日)：終値 < MA25 時の「傾ききつい＝MA25手前 ／ 傾き緩い＝上値伸ばし」比較検証")
+    print(f"■ {tf_label}({days_back}日)：③RSI押し目（終値 < MA25）限定「傾き別・上値伸ばし」比較検証")
     print("=" * 146)
+
+    run_pure_fixed_entry_comparison(sub_signals, resolved_map, pre_panic_by_date)
 
     variant_results = [
         (v_label, run_simulation_for_ext(sub_signals, resolved_map, pre_panic_by_date, dsc_count_by_date, median_vr_map, v_key))
         for v_key, v_label in EXT_VARIANTS
     ]
 
-    h1 = f"  {'利確・上値伸ばしパターン':<58} | {'総約定':>5} | {'全体勝率':>7} | {'全体PF':>6} | {'最大DD':>6} | {'税引前資産':>9} | {'総損益':>8} | {'税引後資産':>9}"
-    print("【全体ポートフォリオ成績（初期300万円・税引前/後）】\n" + h1 + "\n  " + "-" * (len(h1) + 12))
+    h1 = f"  {'ポートフォリオ全体成績（最大3枠・複利）':<58} | {'総約定':>5} | {'全体勝率':>7} | {'全体PF':>6} | {'最大DD':>6} | {'税引前資産':>9} | {'総損益':>8} | {'①DSC':>12} | {'③RSI':>12}"
+    print("【純粋比較②：3枠ポートフォリオ通算成績（①DSC・②MA25は現行維持）】\n" + h1 + "\n  " + "-" * (len(h1) + 12))
     for v_label, res in variant_results:
         pnl_man = (res["final_gross"] - 3_000_000) / 10000
         print(
             f"  {v_label:<58} | {res['total_trades']:>4}回 | {res['win_rate']:>6.1f}% | "
             f"{res['pf']:>6.2f} | {res['max_dd']:>5.1f}% | {res['final_gross']/10000:>7.1f}万 | "
-            f"{pnl_man:>+6.1f}万 | {res['final_net']/10000:>7.1f}万"
-        )
-
-    h2 = f"  {'利確・上値伸ばしパターン':<58} | {'MA25割れ回数':>10} | {'割れ勝率':>8} | {'割れPF':>8} | {'割れ損益':>9} | {'①DSC':>12} | {'③RSI':>12}"
-    print("\n【終値 < MA25 銘柄のみの成績変化 ＆ 戦略別損益】\n" + h2 + "\n  " + "-" * (len(h2) + 10))
-    for v_label, res in variant_results:
-        print(
-            f"  {v_label:<58} | {res['b_cnt']:>8}回 | {res['b_wr']:>7.1f}% | {res['b_pf']:>8.2f} | "
-            f"{res['b_pnl']:>+7.1f}万 | {res['dsc_str']:>12} | {res['rsi_str']:>12}"
+            f"{pnl_man:>+6.1f}万 | {res['dsc_str']:>12} | {res['rsi_str']:>12}"
         )
     print("=" * 146 + f"\n完了（処理時間: {time.time() - t_sub:.1f}秒）\n")
 
@@ -773,5 +794,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
 
