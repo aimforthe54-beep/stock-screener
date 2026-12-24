@@ -1,6 +1,6 @@
 # ==============================================================================
-# backtest_rsi_upgrade.py [Part 1 / 6]
-# 現行3本体制「③RSI押し目 質向上（RSI深さ・出来高裏付け・強い陽線）」比較検証
+# backtest_rsi_period.py [Part 1 / 6]
+# 現行3本体制「③RSI押し目 RSI期間（14・9・5）× しきい値」比較検証
 # ==============================================================================
 import datetime
 import io
@@ -52,14 +52,12 @@ BT_CONFIG = {
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 JPX_BASE = "https://" + ".".join(["www", "jpx", "co", "jp"])
 
-RSI_UPGRADE_VARIANTS = [
-    ("base",    "0. 現行ベース（前日RSI<=42 / 出来高制限なし / 通常陽線）"),
-    ("rsi_38",  "R-A1. ③RSI「前日RSI <= 38.0」に変更（売られすぎ厳選・中）"),
-    ("rsi_35",  "R-A2. ③RSI「前日RSI <= 35.0」に変更（売られすぎ厳選・深）"),
-    ("vol_08",  "R-B1. ③RSI「当日出来高 >= 0.8倍」追加（薄商いダマシ除外）"),
-    ("vol_10",  "R-B2. ③RSI「当日出来高 >= 1.0倍」追加（出来高増加反発限定）"),
-    ("bull_60", "R-C.  ③RSI「強い陽線（高値圏60%以上）」追加（上ヒゲ除外）"),
-    ("v08_b60", "R-BC. ③RSI「出来高 >= 0.8倍 ＆ 強い陽線」併用"),
+RSI_PERIOD_VARIANTS = [
+    ("base",    "0. 現行ベース：RSI(14) 前日<=42.0 & 当日>前日"),
+    ("r9_38",   "P9-1. 短期RSI(9)：前日<=38.0 & 当日>前日"),
+    ("r9_35",   "P9-2. 短期RSI(9)：前日<=35.0 & 当日>前日"),
+    ("r5_30",   "P5-1. 超短期RSI(5)：前日<=30.0 & 当日>前日"),
+    ("r5_25",   "P5-2. 超短期RSI(5)：前日<=25.0 & 当日>前日"),
 ]
 
 def is_valid_tse_code(val: str) -> bool:
@@ -117,9 +115,8 @@ def get_backtest_regime(
         max_slots = min(max_slots, 2)
 
     return {"max_slots": max_slots}
-
 # ==============================================================================
-# backtest_rsi_upgrade.py [Part 2 / 6]
+# backtest_rsi_period.py [Part 2 / 6]
 # ==============================================================================
 def extract_clean_ohlcv(data: pd.DataFrame, code: str, chunk_len: int) -> pd.DataFrame | None:
     if data is None or data.empty:
@@ -236,9 +233,8 @@ def fetch_intraday_data(
             continue
         time.sleep(0.4)
     return intraday_map
-
 # ==============================================================================
-# backtest_rsi_upgrade.py [Part 3 / 6]
+# backtest_rsi_period.py [Part 3 / 6]
 # ==============================================================================
 def simulate_trade_outcome_intraday(
     df_daily: pd.DataFrame,
@@ -361,10 +357,15 @@ def simulate_trade_outcome_intraday(
         "ret_pct": ((exit_price - actual_entry) / actual_entry) * 100,
         "exit_reason": exit_reason,
     }
+# ==============================================================================
+# backtest_rsi_period.py [Part 4 / 6]
+# ==============================================================================
+def calc_rsi_series(close: pd.Series, period: int) -> pd.Series:
+    delta = close.diff()
+    gain = delta.clip(lower=0).rolling(period).mean()
+    loss = (-delta.clip(upper=0)).rolling(period).mean()
+    return 100 - (100 / (1 + (gain / loss.replace(0, float("nan")))))
 
-# ==============================================================================
-# backtest_rsi_upgrade.py [Part 4 / 6]
-# ==============================================================================
 def extract_raw_candidates(
     code: str,
     name: str,
@@ -394,10 +395,9 @@ def extract_raw_candidates(
     turnover_20d = (close * vol).rolling(20).mean()
     high_30d = high.rolling(30).max()
 
-    delta = close.diff()
-    gain = delta.clip(lower=0).rolling(14).mean()
-    loss = (-delta.clip(upper=0)).rolling(14).mean()
-    rsi = 100 - (100 / (1 + (gain / loss.replace(0, float("nan")))))
+    rsi14 = calc_rsi_series(close, 14)
+    rsi9 = calc_rsi_series(close, 9)
+    rsi5 = calc_rsi_series(close, 5)
 
     tr = pd.concat([high - low, (high - close.shift(1)).abs(), (low - close.shift(1)).abs()], axis=1).max(axis=1)
     atr14, recent_low_3d = tr.rolling(14).mean(), low.rolling(3).min()
@@ -464,8 +464,13 @@ def extract_raw_candidates(
 
         daily_gain = ((c_now - c_prev) / c_prev) * 100 if c_prev > 0 else 0.0
         kairi_5 = ((c_now - m5) / m5) * 100 if m5 > 0 else 99.0
+        r14_now, r14_prev = float(rsi14.iloc[i]), float(rsi14.iloc[i - 1])
+        r9_now, r9_prev = float(rsi9.iloc[i]), float(rsi9.iloc[i - 1])
+        r5_now, r5_prev = float(rsi5.iloc[i]), float(rsi5.iloc[i - 1])
+
+        rsi_variants_hit: set[str] = set()
+
         if daily_gain < BT_CONFIG["MAX_DAILY_GAIN"] and kairi_5 < BT_CONFIG["MAX_KAIRI_5MA"]:
-            r_now, r_prev = float(rsi.iloc[i]), float(rsi.iloc[i - 1])
             macd_now, macd_prev = float(macd.iloc[i]), float(macd.iloc[i - 1])
 
             had_recent_gc = (m5 > m25) and any(float(ma5.iloc[i - d]) <= float(ma25.iloc[i - d]) for d in range(1, 13))
@@ -479,12 +484,25 @@ def extract_raw_candidates(
 
             h30 = float(high_30d.iloc[i])
             drop_from_30d = ((c_now - h30) / h30) * 100 if h30 > 0 else -99.0
-            if (
-                m75 > m75_prev and m25 > m75 and r_prev <= 42.0 and r_now > r_prev
+            common_rsi_ok = (
+                m75 > m75_prev and m25 > m75
                 and drop_from_30d >= BT_CONFIG["MAX_DROP_30D_HIGH"]
                 and c_now > o_now and is_rebound and rr_direct >= BT_CONFIG["MIN_RR_DIRECT"]
-            ):
-                candidates.append(("rsi", "direct", c_now, sl_direct, rr_direct))
+            )
+            if common_rsi_ok:
+                if r14_prev <= 42.0 and r14_now > r14_prev:
+                    rsi_variants_hit.add("base")
+                if r9_prev <= 38.0 and r9_now > r9_prev:
+                    rsi_variants_hit.add("r9_38")
+                if r9_prev <= 35.0 and r9_now > r9_prev:
+                    rsi_variants_hit.add("r9_35")
+                if r5_prev <= 30.0 and r5_now > r5_prev:
+                    rsi_variants_hit.add("r5_30")
+                if r5_prev <= 25.0 and r5_now > r5_prev:
+                    rsi_variants_hit.add("r5_25")
+
+                if rsi_variants_hit:
+                    candidates.append(("rsi", "direct", c_now, sl_direct, rr_direct))
 
         if candidates:
             raw_signals.append({
@@ -495,17 +513,15 @@ def extract_raw_candidates(
                 "sig_idx": i,
                 "c_now": c_now,
                 "vol_ratio": vol_ratio,
-                "rsi_prev": float(rsi.iloc[i - 1]),
-                "is_strong_bull": is_strong_bull,
+                "rsi_variants_hit": rsi_variants_hit,
                 "candidates": candidates,
             })
 
     return raw_signals
-
 # ==============================================================================
-# backtest_rsi_upgrade.py [Part 5 / 6]
+# backtest_rsi_period.py [Part 5 / 6]
 # ==============================================================================
-def run_simulation_for_rsi_upgrade(
+def run_simulation_for_rsi_period(
     raw_signals: list[dict[str, Any]],
     resolved_map: dict[tuple[str, Any, str], dict[str, Any]],
     pre_panic_by_date: dict[Any, int],
@@ -520,19 +536,8 @@ def run_simulation_for_rsi_upgrade(
         valid_cands = []
         for c in s["candidates"]:
             st = c[0]
-            if st == "rsi":
-                if variant_key == "rsi_38" and s["rsi_prev"] > 38.0:
-                    continue
-                if variant_key == "rsi_35" and s["rsi_prev"] > 35.0:
-                    continue
-                if variant_key == "vol_08" and s["vol_ratio"] < 0.8:
-                    continue
-                if variant_key == "vol_10" and s["vol_ratio"] < 1.0:
-                    continue
-                if variant_key == "bull_60" and not s["is_strong_bull"]:
-                    continue
-                if variant_key == "v08_b60" and (s["vol_ratio"] < 0.8 or not s["is_strong_bull"]):
-                    continue
+            if st == "rsi" and variant_key not in s["rsi_variants_hit"]:
+                continue
             valid_cands.append(c)
 
         if not valid_cands:
@@ -649,11 +654,10 @@ def run_simulation_for_rsi_upgrade(
         "rsi_rr": rsi_rr,
         "rsi_pnl": rsi_pnl,
     }
-
 # ==============================================================================
-# backtest_rsi_upgrade.py [Part 6 / 6]
+# backtest_rsi_period.py [Part 6 / 6]
 # ==============================================================================
-def evaluate_timeframe_rsi_upgrade(
+def evaluate_timeframe_rsi_period(
     tf_label: str,
     period_str: str,
     interval_str: str,
@@ -670,7 +674,7 @@ def evaluate_timeframe_rsi_upgrade(
     sub_signals = [s for s in raw_signals if s["signal_date"].date() >= cutoff_d]
     target_codes = sorted({s["ticker"] for s in sub_signals})
 
-    print(f"直近{days_back}日「{tf_label}」③RSI質向上（RSI深さ・出来高・強陽線）比較検証（対象: {len(target_codes)}銘柄）-> データ取得中...")
+    print(f"直近{days_back}日「{tf_label}」③RSI期間（14・9・5）比較検証（対象: {len(target_codes)}銘柄）-> データ取得中...")
     intra_map = fetch_intraday_data(target_codes, period_str, interval_str, chunk_size=(150 if interval_str == "1h" else 50))
     rng = random.Random(BT_CONFIG["RANDOM_SEED"])
     resolved_map: dict[tuple[str, Any, str], dict[str, Any]] = {}
@@ -686,29 +690,29 @@ def evaluate_timeframe_rsi_upgrade(
                 resolved_map[(s["ticker"], s["signal_date"], st_key)] = outcome
 
     print("=" * 150)
-    print(f"■ {tf_label}({days_back}日)：③RSI押し目 質向上（RSI深さ・出来高・強陽線）比較検証（3本体制・TOPIX O2出口切替）")
+    print(f"■ {tf_label}({days_back}日)：③RSI押し目 RSI期間（14日・9日・5日）× しきい値 比較検証")
     print("=" * 150)
 
     variant_results = [
-        (v_label, run_simulation_for_rsi_upgrade(sub_signals, resolved_map, pre_panic_by_date, dsc_count_by_date, median_vr_map, v_key))
-        for v_key, v_label in RSI_UPGRADE_VARIANTS
+        (v_label, run_simulation_for_rsi_period(sub_signals, resolved_map, pre_panic_by_date, dsc_count_by_date, median_vr_map, v_key))
+        for v_key, v_label in RSI_PERIOD_VARIANTS
     ]
 
-    h1 = f"  {'③RSI 質向上フィルター案':<58} | {'総約定':>5} | {'全体勝率':>7} | {'全体PF':>6} | {'最大DD':>6} | {'税引前資産':>9} | {'総損益':>8} | {'税引後資産':>9}"
+    h1 = f"  {'RSI期間 × しきい値パターン':<52} | {'総約定':>5} | {'全体勝率':>7} | {'全体PF':>6} | {'最大DD':>6} | {'税引前資産':>9} | {'総損益':>8} | {'税引後資産':>9}"
     print("【全体ポートフォリオ成績（初期300万円・税引前/後）】\n" + h1 + "\n  " + "-" * (len(h1) + 12))
     for v_label, res in variant_results:
         pnl_man = (res["final_gross"] - 3_000_000) / 10000
         print(
-            f"  {v_label:<58} | {res['total_trades']:>4}回 | {res['win_rate']:>6.1f}% | "
+            f"  {v_label:<52} | {res['total_trades']:>4}回 | {res['win_rate']:>6.1f}% | "
             f"{res['pf']:>6.2f} | {res['max_dd']:>5.1f}% | {res['final_gross']/10000:>7.1f}万 | "
             f"{pnl_man:>+6.1f}万 | {res['final_net']/10000:>7.1f}万"
         )
 
-    h2 = f"  {'③RSI 質向上フィルター案':<58} | {'③RSI回数':>8} | {'③RSI勝率':>8} | {'③RSI PF':>8} | {'③RSI RR':>8} | {'③RSI損益':>9} | {'①DSC':>12} | {'②MA25':>12}"
+    h2 = f"  {'RSI期間 × しきい値パターン':<52} | {'③RSI回数':>8} | {'③RSI勝率':>8} | {'③RSI PF':>8} | {'③RSI RR':>8} | {'③RSI損益':>9} | {'①DSC':>12} | {'②MA25':>12}"
     print("\n【③RSI単体の成績変化 ＆ 戦略別損益】\n" + h2 + "\n  " + "-" * (len(h2) + 10))
     for v_label, res in variant_results:
         print(
-            f"  {v_label:<58} | {res['rsi_cnt']:>6}回 | {res['rsi_wr']:>7.1f}% | {res['rsi_pf']:>8.2f} | "
+            f"  {v_label:<52} | {res['rsi_cnt']:>6}回 | {res['rsi_wr']:>7.1f}% | {res['rsi_pf']:>8.2f} | "
             f"{res['rsi_rr']:>8.2f} | {res['rsi_pnl']:>+7.1f}万 | {res['dsc_str']:>12} | {res['ma25_str']:>12}"
         )
     print("=" * 150 + f"\n完了（処理時間: {time.time() - t_sub:.1f}秒）\n")
@@ -739,8 +743,8 @@ def main() -> None:
         raw_signals.extend(extract_raw_candidates(code, tickers.get(code, ""), df, pre_panic_by_date, dsc_count_by_date, vol_ratios_by_date, cutoff_730))
 
     median_vr_map = {d: float(np.median(vrs)) for d, vrs in vol_ratios_by_date.items() if vrs}
-    evaluate_timeframe_rsi_upgrade("1時間足", "730d", "1h", 730, daily_map, raw_signals, pre_panic_by_date, dsc_count_by_date, median_vr_map, idx_regime_map)
-    evaluate_timeframe_rsi_upgrade("5分足", "60d", "5m", 60, daily_map, raw_signals, pre_panic_by_date, dsc_count_by_date, median_vr_map, idx_regime_map)
+    evaluate_timeframe_rsi_period("1時間足", "730d", "1h", 730, daily_map, raw_signals, pre_panic_by_date, dsc_count_by_date, median_vr_map, idx_regime_map)
+    evaluate_timeframe_rsi_period("5分足", "60d", "5m", 60, daily_map, raw_signals, pre_panic_by_date, dsc_count_by_date, median_vr_map, idx_regime_map)
     print(f"全工程完了（合計処理時間: {time.time() - t_start:.1f}秒）")
 
 if __name__ == "__main__":
