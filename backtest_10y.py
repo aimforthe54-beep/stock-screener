@@ -1,6 +1,6 @@
 # ==============================================================================
-# backtest_prod.py [1 / 6]
-# 本番 screen.py 完全準拠・5分足(60d) / 1時間足(730d) 切替＆優先順位比較対応版
+# backtest_prod.py [1 / 5]
+# 本番 screen.py 完全準拠・1時間足(730d) / 5分足(60d) 約定率＆優先順位比較対応版
 # ==============================================================================
 import datetime
 import io
@@ -12,16 +12,12 @@ import sys
 import time
 from typing import Any
 
-for pkg in ("openpyxl", "xlrd", "matplotlib"):
+for pkg in ("openpyxl", "xlrd"):
     try:
         __import__(pkg)
     except ImportError:
         subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", pkg])
 
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.dates as mdates
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import requests
@@ -30,8 +26,8 @@ from bs4 import BeautifulSoup
 
 logging.getLogger("yfinance").setLevel(logging.CRITICAL)
 
-# ★ここを "5m" または "1h" に切り替えるだけで両方のバックテストができます
-TIMEFRAME_MODE = "5m"
+# ★ここを "1h" または "5m" に切り替えるだけで両方のバックテストができます
+TIMEFRAME_MODE = "1h"
 
 BT_CONFIG = {
     "INITIAL_CAPITAL": 3_000_000,
@@ -59,7 +55,6 @@ BT_CONFIG = {
     "EXACT_TOUCH_FILL_PROB": 0.20,
 }
 
-WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 JPX_BASE = "https://" + "www." + "jpx.co.jp"
 
@@ -141,7 +136,7 @@ def get_backtest_regime(
         "max_slots": max_slots,
     }
 # ==============================================================================
-# backtest_prod.py [2 / 6]
+# backtest_prod.py [2 / 5]
 # データ正規化・TOPIX M4判定マップ・銘柄取得・日中足(5m/1h)取得
 # ==============================================================================
 def normalize_ohlcv_df(raw_df: pd.DataFrame) -> pd.DataFrame | None:
@@ -264,7 +259,7 @@ def fetch_intraday_data(codes: list[str]) -> dict[str, pd.DataFrame]:
         time.sleep(0.5)
     return intraday_map
 # ==============================================================================
-# backtest_prod.py [3 / 6]
+# backtest_prod.py [3 / 5]
 # 日中足(5m/1h)による厳密約定（指値・成行・逆指値ブレイク）・M4出口シミュレーション
 # ==============================================================================
 def simulate_trade_outcome_intraday(
@@ -422,7 +417,7 @@ def simulate_trade_outcome_intraday(
         "ret_pct": ret_pct,
     }
 # ==============================================================================
-# backtest_prod.py [4a / 6]
+# backtest_prod.py [4a / 5]
 # 本番 screen.py 完全準拠・5戦略（4戦略＋汎用三角保ち合いブレイク）シグナル抽出（前半）
 # ==============================================================================
 def extract_raw_candidates(
@@ -677,8 +672,8 @@ def extract_raw_candidates(
     return raw_signals
 
 # ==============================================================================
-# backtest_prod.py [5 / 6]
-# ポートフォリオ運用シミュレーション（優先順位比較対応版）
+# backtest_prod.py [5a / 5]
+# ポートフォリオ運用シミュレーション・サマリー表示
 # ==============================================================================
 def run_portfolio_simulation(
     all_signals: list[dict[str, Any]],
@@ -723,22 +718,16 @@ def run_portfolio_simulation(
 
     active_positions: list[dict[str, Any]] = []
     executed_trades: list[dict[str, Any]] = []
-    daily_history: list[dict[str, Any]] = []
 
     peak_equity = cash
     max_dd_pct = 0.0
 
     for current_date in all_dates:
         remaining: list[dict[str, Any]] = []
-        day_pnl = {"dsc": 0.0, "ma25": 0.0, "ma5": 0.0, "rsi": 0.0, "squeeze": 0.0}
-        day_buys: list[str] = []
-
         for pos in active_positions:
             if pos["exit_date"] <= current_date:
                 gross_pnl = pos["invested"] * (pos["ret_pct"] / 100.0)
                 cash += pos["invested"] + gross_pnl
-                st = pos["strategy"]
-                day_pnl[st] += gross_pnl / 10000.0
                 executed_trades.append({**pos, "gross_pnl": gross_pnl})
             else:
                 remaining.append(pos)
@@ -764,7 +753,6 @@ def run_portfolio_simulation(
                 if lots >= 1:
                     invested = lots * unit_cost
                     cash -= invested
-                    day_buys.append(sig["strategy"])
                     active_positions.append({**sig, "lots": lots, "invested": invested})
 
         current_equity = cash + sum(p["invested"] for p in active_positions)
@@ -773,18 +761,6 @@ def run_portfolio_simulation(
         dd = ((current_equity - peak_equity) / peak_equity) * 100
         if dd < max_dd_pct:
             max_dd_pct = dd
-
-        daily_history.append({
-            "date": current_date,
-            "equity_man": current_equity / 10000.0,
-            "dd_pct": dd,
-            "pnl_dsc": day_pnl["dsc"],
-            "pnl_ma25": day_pnl["ma25"],
-            "pnl_ma5": day_pnl["ma5"],
-            "pnl_rsi": day_pnl["rsi"],
-            "pnl_squeeze": day_pnl["squeeze"],
-            "buys": day_buys,
-        })
 
     for pos in active_positions:
         gross_pnl = pos["invested"] * (pos["ret_pct"] / 100.0)
@@ -827,113 +803,7 @@ def run_portfolio_simulation(
         "final_net": final_net,
         "max_dd_pct": max_dd_pct,
         "by_strategy": by_strategy,
-        "history": daily_history,
     }
-# ==============================================================================
-# backtest_prod.py [6a / 6]
-# グラフ出力・サマリー表示
-# ==============================================================================
-def save_and_send_chart(
-    res_fixed: dict[str, Any],
-    res_prod: dict[str, Any],
-    filename: str | None = None,
-) -> None:
-    if filename is None:
-        filename = f"backtest_prod_{TIMEFRAME_MODE}.png"
-    if not res_fixed.get("history") or not res_prod.get("history"):
-        return
-
-    df_f = pd.DataFrame(res_fixed["history"]).set_index("date")
-    df_p = pd.DataFrame(res_prod["history"]).set_index("date")
-
-    fig, (ax1, ax2, ax3) = plt.subplots(
-        3, 1, figsize=(14, 10), sharex=True, gridspec_kw={"height_ratios": [3, 1.3, 2.2]}
-    )
-
-    colors = {
-        "dsc": "#d62728",
-        "ma25": "#1f77b4",
-        "ma5": "#9467bd",
-        "rsi": "#2ca02c",
-        "squeeze": "#ff7f0e",
-    }
-    labels = {
-        "dsc": "1:DSC",
-        "ma25": "2:MA25",
-        "ma5": "3:MA5",
-        "rsi": "4:RSI",
-        "squeeze": "5:SQUEEZE",
-    }
-
-    ax1.plot(df_f.index, df_f["equity_man"], label="Fixed Exit (+3% / 10d)", color="#888888", linestyle="--", linewidth=1.4)
-    ax1.plot(df_p.index, df_p["equity_man"], label="Prod (Dynamic TOPIX M4 Exit)", color="#111111", linewidth=2.0)
-    ax1.axhline(BT_CONFIG["INITIAL_CAPITAL"] / 10000.0, color="black", linestyle=":", linewidth=1.0, alpha=0.5)
-
-    for st_key in ("dsc", "ma25", "ma5", "rsi", "squeeze"):
-        buy_dates = [dt for dt, row in df_p.iterrows() if st_key in row["buys"]]
-        if buy_dates:
-            buy_vals = [df_p.loc[dt, "equity_man"] for dt in buy_dates]
-            ax1.scatter(
-                buy_dates, buy_vals, color=colors[st_key], marker="^", s=45, zorder=5,
-                label=f"Buy {labels[st_key]}"
-            )
-
-    tf_lbl = f"{TIMEFRAME_MODE.upper()} / {BT_CONFIG['LOOKBACK_DAYS']}d"
-    ax1.set_title(f"Production screen.py Backtest ({tf_lbl} / 5-Strategy + Squeeze + TOPIX M4 Exit)", fontsize=13, fontweight="bold")
-    ax1.set_ylabel("Equity (10k JPY)", fontsize=10)
-    ax1.grid(True, linestyle="--", alpha=0.4)
-    ax1.legend(loc="upper left", ncol=4, fontsize=8.5)
-
-    ax2.fill_between(df_f.index, df_f["dd_pct"], 0, color="#888888", alpha=0.2, label="Fixed Exit DD (%)")
-    ax2.plot(df_p.index, df_p["dd_pct"], color="#d62728", linewidth=1.3, label="Prod M4 Exit DD (%)")
-    ax2.set_ylabel("DD (%)", fontsize=10)
-    ax2.grid(True, linestyle="--", alpha=0.4)
-    ax2.legend(loc="lower left", fontsize=8.5)
-
-    bar_w = 0.8 if TIMEFRAME_MODE == "5m" else 1.2
-    pos_bottom = np.zeros(len(df_p))
-    neg_bottom = np.zeros(len(df_p))
-    for st_key in ("dsc", "ma25", "ma5", "rsi", "squeeze"):
-        vals = df_p[f"pnl_{st_key}"].values
-        pos_vals = np.where(vals > 0, vals, 0.0)
-        neg_vals = np.where(vals < 0, vals, 0.0)
-        ax3.bar(df_p.index, pos_vals, bottom=pos_bottom, color=colors[st_key], width=bar_w, alpha=0.85, label=f"PnL {labels[st_key]}")
-        ax3.bar(df_p.index, neg_vals, bottom=neg_bottom, color=colors[st_key], width=bar_w, alpha=0.85)
-        pos_bottom += pos_vals
-        neg_bottom += neg_vals
-
-    ax3.axhline(0, color="black", linewidth=0.9)
-    ax3.set_ylabel("Daily Realized PnL (10k JPY)", fontsize=10)
-    ax3.set_xlabel("Date", fontsize=10)
-    ax3.grid(True, linestyle="--", alpha=0.4)
-    ax3.legend(loc="upper left", ncol=5, fontsize=8.5)
-
-    date_fmt = "%m-%d" if TIMEFRAME_MODE == "5m" else "%Y-%m"
-    ax3.xaxis.set_major_formatter(mdates.DateFormatter(date_fmt))
-    fig.autofmt_xdate()
-    plt.tight_layout()
-    plt.savefig(filename, dpi=150)
-    plt.close(fig)
-    print(f"グラフ画像を保存しました: {filename}")
-
-    if WEBHOOK_URL:
-        try:
-            summary_msg = (
-                f"📈 **本番 `screen.py`（5戦略・三角保ち合い追加）{tf_lbl} バックテスト結果**\n"
-                f"・比較（通常固定出口のみ）：PF {res_fixed['pf']:.2f} / 勝率 {res_fixed['win_rate']:.1f}% / MDD {res_fixed['max_dd_pct']:.1f}% / 最終 {res_fixed['final_gross']/10000:,.1f}万円\n"
-                f"・本番（TOPIX連動M4出口）：**PF {res_prod['pf']:.2f} / 勝率 {res_prod['win_rate']:.1f}% / MDD {res_prod['max_dd_pct']:.1f}% / 最終 {res_prod['final_gross']/10000:,.1f}万円**"
-            )
-            with open(filename, "rb") as f:
-                res = requests.post(
-                    WEBHOOK_URL,
-                    data={"content": summary_msg},
-                    files={"file": (filename, f, "image/png")},
-                    timeout=25,
-                )
-                res.raise_for_status()
-            print("Discordにグラフ画像を送信しました")
-        except Exception as e:
-            print(f"[Warn] Discord画像送信失敗: {e}")
 
 def print_summary(title: str, res: dict[str, Any]) -> None:
     print("=" * 74)
@@ -952,10 +822,9 @@ def print_summary(title: str, res: dict[str, Any]) -> None:
         print(f"  - {STRATEGY_LABELS[k]:<26}：約定 {st['count']:>4}回 / 勝率 {st['win_rate']:>5.1f}% / 損益 {st['pnl']/10000:>+7.1f}万円")
     print("=" * 74)
     print("")
-
 # ==============================================================================
-# backtest_prod.py [6b / 6]
-# メイン実行・優先順位比較
+# backtest_prod.py [5b / 5]
+# メイン実行・約定率レポート・優先順位比較
 # ==============================================================================
 def main() -> None:
     tf_lbl = f"{TIMEFRAME_MODE}({BT_CONFIG['LOOKBACK_DAYS']}d)"
@@ -1031,6 +900,9 @@ def main() -> None:
     sim_signals_prod: list[dict[str, Any]] = []
     sim_signals_fixed: list[dict[str, Any]] = []
 
+    sig_total_by_st = {k: 0 for k in STRATEGY_PRIORITY.keys()}
+    filled_by_st = {k: 0 for k in STRATEGY_PRIORITY.keys()}
+
     for s in raw_signals:
         code = s["ticker"]
         df_d = daily_map.get(code)
@@ -1040,6 +912,7 @@ def main() -> None:
 
         sig_d = s["signal_date"].date()
         is_m4 = topix_m4_map.get(sig_d, False)
+        sig_total_by_st[s["strategy"]] += 1
 
         out_prod = simulate_trade_outcome_intraday(
             df_daily=df_d,
@@ -1054,6 +927,7 @@ def main() -> None:
             rng=rng_prod,
         )
         if out_prod is not None:
+            filled_by_st[s["strategy"]] += 1
             sim_signals_prod.append({**s, **out_prod})
 
         out_fixed = simulate_trade_outcome_intraday(
@@ -1087,6 +961,18 @@ def main() -> None:
     print_summary(f"比較ベース({tf_lbl})：通常固定出口のみ（+3% / DSC+7% / 10日満期）", res_fixed)
     print_summary(f"本番環境準拠({tf_lbl})：5戦略体制（三角保ち合い追加） ＋ TOPIX連動M4出口", res_prod)
 
+    print("=" * 74)
+    print(f"■ 【戦略別 約定率レポート({tf_lbl})】シグナル発生数 vs 翌日約定数")
+    print("=" * 74)
+    for k in STRATEGY_PRIORITY.keys():
+        tot = sig_total_by_st[k]
+        fil = filled_by_st[k]
+        fill_rate = (fil / tot * 100) if tot > 0 else 0.0
+        print(
+            f"  - {STRATEGY_LABELS[k]:<26}：シグナル {tot:>4}件 → 約定 {fil:>4}件 （約定率: {fill_rate:>5.1f}%）"
+        )
+    print("=" * 74 + "\n")
+
     priority_patterns = {
         "パターンA：現行（5位：最後）": {"dsc": 1, "ma25": 2, "ma5": 3, "rsi": 4, "squeeze": 5},
         "パターンB：2位（暴落DSCの次・押し目より上）": {"dsc": 1, "squeeze": 2, "ma25": 3, "ma5": 4, "rsi": 5},
@@ -1113,8 +999,5 @@ def main() -> None:
             )
     print("=" * 84 + "\n")
 
-    save_and_send_chart(res_fixed, res_prod)
-
 if __name__ == "__main__":
     main()
-
