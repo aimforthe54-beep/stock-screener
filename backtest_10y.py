@@ -681,3 +681,5 @@ def run_detailed_sim(
             for st in ("dsc", "ma25", "ma5", "rsi")
         },
     }
+if __name__ == "__main__":
+    main()
