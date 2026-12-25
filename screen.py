@@ -118,7 +118,7 @@ def fmt_price(price: float) -> str:
     return f"{price:,.0f}"
 
 def fetch_today_market_events(target_date: datetime.date) -> tuple[list[str], bool]:
-    keywords = ("FOMC", "日銀", "金融政策決定会合", "米雇用統計", "消費者物価指数", "CPI")
+    keywords = ("FOMC", "日銀", "金融政策決定会合", "米雇用統計", "消費者物価指数", "CPI", "非農業部門雇用者数")
     detected: list[str] = []
     check_dates = [target_date, target_date + datetime.timedelta(days=1)]
     fetch_ok = False
@@ -127,18 +127,51 @@ def fetch_today_market_events(target_date: datetime.date) -> tuple[list[str], bo
         detected.append("手動指定イベント")
         fetch_ok = True
 
-    for dt in check_dates:
-        try:
-            url = "https://" + "info.finance.yahoo.co.jp" + f"/fx/marketcalendar/?d={dt.strftime('%Y%m%d')}"
-            res = requests.get(url, headers=HEADERS, timeout=12)
-            if res.status_code == 200:
+    browser_headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "ja,en-US;q=0.9,en;q=0.8",
+        "Referer": "https://" + "www." + "https://google.com",
+    }
+
+    # 1. みんかぶFX 経済指標カレンダー
+    try:
+        mk_url = "https://" + "fx.minkabu.jp" + "/indicators"
+        res = requests.get(mk_url, headers=browser_headers, timeout=15)
+        if res.status_code == 200 and len(res.text) > 1000:
+            res.encoding = res.apparent_encoding
+            soup = BeautifulSoup(res.text, "html.parser")
+            text = soup.get_text(" ", strip=True)
+            date_patterns = [
+                f"{dt.month}/{dt.day}" for dt in check_dates
+            ] + [
+                f"{dt.month}月{dt.day}日" for dt in check_dates
+            ]
+            if any(pat in text for pat in date_patterns):
                 fetch_ok = True
-                text = BeautifulSoup(res.text, "html.parser").get_text(" ", strip=True)
-                for kw in keywords:
-                    if kw in text:
-                        detected.append(kw)
-        except Exception as e:
-            print(f"[Warn] 経済カレンダー取得失敗 ({dt}): {e}")
+                for el in soup.find_all(["tr", "div", "section"]):
+                    el_txt = el.get_text(" ", strip=True)
+                    if any(pat in el_txt for pat in date_patterns) and len(el_txt) < 2000:
+                        for kw in keywords:
+                            if kw in el_txt:
+                                detected.append(kw)
+    except Exception as e:
+        print(f"[Warn] みんかぶFXカレンダー取得失敗: {e}")
+
+    # 2. バックアップ：Yahoo!ファイナンス 経済指標カレンダー
+    if not fetch_ok:
+        for dt in check_dates:
+            try:
+                yh_url = "https://" + "finance.yahoo.co.jp" + f"/fx/marketcalendar?d={dt.strftime('%Y%m%d')}"
+                res = requests.get(yh_url, headers=browser_headers, timeout=15)
+                if res.status_code == 200:
+                    fetch_ok = True
+                    text = BeautifulSoup(res.text, "html.parser").get_text(" ", strip=True)
+                    for kw in keywords:
+                        if kw in text:
+                            detected.append(kw)
+            except Exception as e:
+                print(f"[Warn] Yahoo経済カレンダー取得失敗 ({dt}): {e}")
 
     return list(dict.fromkeys(detected)), fetch_ok
 
@@ -188,6 +221,7 @@ def get_auto_market_regime(
         "reason": " / ".join(reasons) if reasons else "通常相場",
         "max_slots": max_slots,
     }
+
 # ==============================================================================
 # screen_prod_3strategies.py [Part 2 / 6]
 # ==============================================================================
