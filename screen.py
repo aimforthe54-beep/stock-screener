@@ -36,7 +36,7 @@ JST = ZoneInfo("Asia/Tokyo")
 
 # ★休日スキップ設定（True: 土日祝はスキップ / False: 土日祝でも強制実行）
 # ※Trueのままでも、GitHub Actionsの「Run workflow(手動実行)」時は自動で実行されます
-SKIP_HOLIDAY = True
+SKIP_HOLIDAY = False
 
 CONFIG = {
     # --- 資金・全体基本条件 ---
