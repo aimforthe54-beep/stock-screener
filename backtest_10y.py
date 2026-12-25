@@ -1,6 +1,6 @@
 # ==============================================================================
 # backtest_5strategies.py [Part 1 / 5]
-# 5戦略比較バックテスト（730日1時間足 ＋ 60日5分足 両対応版）
+# 5戦略比較バックテスト（複利339万ベース条件 / 730日1時間足 ＋ 60日5分足）
 # ==============================================================================
 import datetime
 import io
@@ -39,7 +39,8 @@ BT_CONFIG = {
     "MAX_HOLD_DAYS": 10,
     "TOUCH_FILL_PROB": 0.20,
     "RANDOM_SEED": 42,
-    "MAX_BUDGET": 1_000_000,
+    "MAX_BUDGET": 1_000_000,       # 銘柄足切り用の1単元上限（100万円）
+    "COMPOUND_MODE": True,         # 複利モード（資産増加に合わせて複数単元を購入）
     "MIN_TURNOVER_20D": 500_000_000,
     "MIN_VOL_SELLCLIMAX": 500_000,
     "MAX_KAIRI_5MA": 5.0,
@@ -624,7 +625,7 @@ def extract_raw_candidates(
 
     return raw_signals
 # ==============================================================================
-# backtest_5strategies.py [Part 5 / 5]
+# backtest_5strategies.py [Part 5 / 5 - 前半]
 # ==============================================================================
 def run_portfolio_sim(
     label: str,
@@ -725,7 +726,10 @@ def run_portfolio_sim(
                     break
                 if sig["code"] in held_codes:
                     continue
-                slot_budget = min(total_equity / base_max_pos, BT_CONFIG["MAX_BUDGET"])
+                if BT_CONFIG.get("COMPOUND_MODE", True):
+                    slot_budget = total_equity / base_max_pos
+                else:
+                    slot_budget = min(total_equity / base_max_pos, BT_CONFIG["MAX_BUDGET"])
                 unit_cost = sig["entry_price"] * 100.0
                 if unit_cost <= 0 or unit_cost > slot_budget:
                     continue
@@ -742,119 +746,174 @@ def run_portfolio_sim(
         cash += pos["invested"] + gross_pnl
         executed_trades.append({**pos, "gross_pnl": gross_pnl})
 
-    n = len(executed_trades)
-    if n == 0:
-        return {"label": label, "n": 0, "win": 0.0, "pf": 0.0, "dd": 0.0, "gross": 0.0, "final": BT_CONFIG["INITIAL_CAPITAL"]}
+    if cash > peak_equity:
+        peak_equity = cash
+    dd = ((cash - peak_equity) / peak_equity) * 100.0
+    if dd < max_dd_pct:
+        max_dd_pct = dd
 
+    total_trades = len(executed_trades)
     wins = [t for t in executed_trades if t["gross_pnl"] > 0]
     losses = [t for t in executed_trades if t["gross_pnl"] <= 0]
-    win_rate = len(wins) / n * 100.0
-    sum_win = sum(t["gross_pnl"] for t in wins)
-    sum_loss = abs(sum(t["gross_pnl"] for t in losses))
-    pf = sum_win / sum_loss if sum_loss > 0 else 99.99
-    gross_total = sum(t["gross_pnl"] for t in executed_trades)
-    net_profit = gross_total * (1.0 - tax_rate) if gross_total > 0 else gross_total
-    final_cap = BT_CONFIG["INITIAL_CAPITAL"] + net_profit
+    win_rate = (len(wins) / total_trades * 100.0) if total_trades > 0 else 0.0
+    gross_profit = sum(t["gross_pnl"] for t in wins)
+    gross_loss = abs(sum(t["gross_pnl"] for t in losses))
+    pf = (gross_profit / gross_loss) if gross_loss > 0 else 99.99
+
+    gross_pnl_total = cash - BT_CONFIG["INITIAL_CAPITAL"]
+    net_profit = gross_pnl_total * (1.0 - tax_rate) if gross_pnl_total > 0 else gross_pnl_total
+    net_equity = BT_CONFIG["INITIAL_CAPITAL"] + net_profit
 
     return {
         "label": label,
-        "n": n,
-        "win": win_rate,
+        "trades": total_trades,
+        "win_rate": win_rate,
         "pf": pf,
-        "dd": max_dd_pct,
-        "gross": gross_total,
-        "final": final_cap,
+        "max_dd": max_dd_pct,
+        "gross_pnl_man": gross_pnl_total / 10000.0,
+        "net_equity_man": net_equity / 10000.0,
     }
+# ==============================================================================
+# backtest_5strategies.py [Part 5 / 5 - 後半]
+# ==============================================================================
+def main() -> None:
+    t0 = time.time()
+    print("=== 5戦略比較バックテスト（複利339万ベース条件 / 730日1時間足 ＋ 60日5分足）開始 ===")
 
+    tickers = get_prime_tickers()
+    if not tickers:
+        print("[Abort] 銘柄一覧の取得に失敗しました。")
+        return
+    print(f"[共通] 東証プライム銘柄数: {len(tickers)}件")
 
-def evaluate_timeframe(
-    tf_cfg: dict[str, Any],
-    tickers_map: dict[str, str],
-    daily_map: dict[str, pd.DataFrame],
-    idx_regimes: dict[datetime.date, dict[str, bool]],
-) -> None:
-    tf_name = tf_cfg["name"]
-    cutoff_date = (datetime.datetime.now(JST) - datetime.timedelta(days=tf_cfg["days"])).date()
+    idx_regime_map = fetch_index_regimes(BT_CONFIG["PERIOD_DAILY"])
+    all_codes = sorted(tickers.keys())
+    daily_map = fetch_ohlcv_bulk(
+        all_codes,
+        period_str=BT_CONFIG["PERIOD_DAILY"],
+        interval_str="1d",
+        chunk_size=BT_CONFIG["CHUNK_SIZE"],
+        to_jst=False,
+    )
+    print(f"[共通] 日足データ取得完了: {len(daily_map)}銘柄\n")
+
+    cutoff_all = datetime.date.today() - datetime.timedelta(days=740)
+    raw_signals: list[dict[str, Any]] = []
     pre_panic_by_date: dict[Any, int] = {}
     dsc_count_by_date: dict[Any, int] = {}
     vol_ratios_by_date: dict[Any, list[float]] = {}
-    raw_signals: list[dict[str, Any]] = []
 
-    for code, df in daily_map.items():
+    for code, df_d in daily_map.items():
         sigs = extract_raw_candidates(
-            code, tickers_map.get(code, ""), df, pre_panic_by_date, dsc_count_by_date, vol_ratios_by_date, cutoff_date
+            code=code,
+            name=tickers[code],
+            df=df_d,
+            pre_panic_by_date=pre_panic_by_date,
+            dsc_count_by_date=dsc_count_by_date,
+            vol_ratios_by_date=vol_ratios_by_date,
+            cutoff_date=cutoff_all,
         )
         raw_signals.extend(sigs)
 
-    median_vr_map = {d: float(np.median(vrs)) for d, vrs in vol_ratios_by_date.items() if vrs}
-    target_codes = sorted({s["ticker"] for s in raw_signals})
-    print(f"\n[{tf_name}] 候補: {len(raw_signals)}件 / 対象銘柄: {len(target_codes)}銘柄 -> {tf_cfg['interval']}データ取得中...")
+    median_vr_map = {
+        d: float(np.median(vrs))
+        for d, vrs in vol_ratios_by_date.items()
+        if vrs
+    }
 
-    intra_map = fetch_ohlcv_bulk(target_codes, tf_cfg["period"], tf_cfg["interval"], 150, to_jst=True)
-    rng = random.Random(BT_CONFIG["RANDOM_SEED"])
-    resolved_map: dict[tuple[str, Any, str], dict[str, Any]] = {}
-
-    for s in raw_signals:
-        code = s["ticker"]
-        df_d = daily_map.get(code)
-        df_m = intra_map.get(code)
-        if df_d is None or df_m is None:
-            continue
-        is_m4 = idx_regimes.get(s["signal_date"].date(), {}).get("o2_m4", False)
-        for st_key, mode, entry_p, sl_p, _ in s["candidates"]:
-            key = (code, s["signal_date"], st_key)
-            if key in resolved_map:
-                continue
-            if st_key == "sdsc_open":
-                res = simulate_sdsc_overnight(df_d, df_m, s["sig_idx"], s["c_now"], "next_open")
-            elif st_key == "sdsc_oco":
-                res = simulate_sdsc_overnight(df_d, df_m, s["sig_idx"], s["c_now"], "oco_close")
-            else:
-                res = simulate_trade_outcome_intraday(
-                    df_d, df_m, s["sig_idx"], st_key, mode, s["c_now"], entry_p, sl_p, is_m4, rng
-                )
-            if res is not None:
-                resolved_map[key] = res
-
-    base_set = {"dsc", "ma25", "rsi"}
     patterns = [
-        ("0. 現行3戦略 BASE", base_set, None),
-        ("1. +S-DSC(翌寄り撤退 / 出来高1.5x)", base_set | {"sdsc_open"}, "sd_v15"),
-        ("2. +S-DSC(翌寄り撤退 / 出来高1.8x)", base_set | {"sdsc_open"}, "sd_v18"),
-        ("3. +S-DSC(翌日OCO+引け / 出来高1.5x)", base_set | {"sdsc_oco"}, "sd_v15"),
-        ("4. +S-DSC(翌日OCO+引け / 出来高1.8x)", base_set | {"sdsc_oco"}, "sd_v18"),
-        ("5. +MA5乖離(指値 / -2.5%以下)", base_set | {"ma5_limit"}, "m5_25"),
-        ("6. +MA5乖離(指値 / -3.0%以下)", base_set | {"ma5_limit"}, "m5_30"),
-        ("7. +MA5乖離(成行+1% / -2.5%以下)", base_set | {"ma5_direct"}, "m5_25"),
-        ("8. +MA5乖離(成行+1% / -3.0%以下)", base_set | {"ma5_direct"}, "m5_30"),
+        ("0. 現行3戦略 BASE", {"dsc", "ma25", "rsi"}, None),
+        ("1. +S-DSC(翌寄り撤退 / 出来高1.5x)", {"dsc", "sdsc_open", "ma25", "rsi"}, "sd_v15"),
+        ("2. +S-DSC(翌寄り撤退 / 出来高1.8x)", {"dsc", "sdsc_open", "ma25", "rsi"}, "sd_v18"),
+        ("3. +S-DSC(翌日OCO+引け / 出来高1.5x)", {"dsc", "sdsc_oco", "ma25", "rsi"}, "sd_v15"),
+        ("4. +S-DSC(翌日OCO+引け / 出来高1.8x)", {"dsc", "sdsc_oco", "ma25", "rsi"}, "sd_v18"),
+        ("5. +MA5乖離(指値 / -2.5%以下)", {"dsc", "ma25", "ma5_limit", "rsi"}, "m5_25"),
+        ("6. +MA5乖離(指値 / -3.0%以下)", {"dsc", "ma25", "ma5_limit", "rsi"}, "m5_30"),
+        ("7. +MA5乖離(成行+1% / -2.5%以下)", {"dsc", "ma25", "ma5_direct", "rsi"}, "m5_25"),
+        ("8. +MA5乖離(成行+1% / -3.0%以下)", {"dsc", "ma25", "ma5_direct", "rsi"}, "m5_30"),
+        ("9. +MA5(-3.0%) & S-DSC(翌寄り1.5x)", {"dsc", "sdsc_open", "ma25", "ma5_limit", "rsi"}, None),
     ]
 
-    print("=" * 94)
-    print(f"【{tf_name} 比較結果】")
-    print(f"{'パターン名':<38} | {'取引':>4} | {'勝率':>6} | {'PF':>5} | {'最大DD':>6} | {'税引前損益':>10} | {'税引後資産':>10}")
-    print("-" * 94)
-    for label, st_set, tag in patterns:
-        r = run_portfolio_sim(
-            label, raw_signals, resolved_map, pre_panic_by_date, dsc_count_by_date, median_vr_map, st_set, tag
+    for tf in TIMEFRAMES:
+        tf_name = tf["name"]
+        cutoff_tf = datetime.date.today() - datetime.timedelta(days=tf["days"])
+        sub_signals = [s for s in raw_signals if s["signal_date"].date() >= cutoff_tf]
+        target_codes = sorted({s["ticker"] for s in sub_signals})
+
+        print(f"[{tf_name}] 候補: {len(sub_signals)}件 / 対象銘柄: {len(target_codes)}銘柄 -> {tf['interval']}データ取得中...")
+        intra_map = fetch_ohlcv_bulk(
+            target_codes,
+            period_str=tf["period"],
+            interval_str=tf["interval"],
+            chunk_size=150,
+            to_jst=True,
         )
-        print(
-            f"{r['label']:<38} | {r['n']:>4} | {r['win']:>5.1f}% | {r['pf']:>5.2f} | {r['dd']:>5.1f}% | {r['gross']/10000:>+9.1f}万 | {r['final']/10000:>9.1f}万"
-        )
-    print("=" * 94)
 
+        resolved_map: dict[tuple[str, Any, str], dict[str, Any]] = {}
+        for s in sub_signals:
+            code = s["ticker"]
+            df_d = daily_map.get(code)
+            df_m = intra_map.get(code)
+            if df_d is None or df_m is None:
+                continue
 
-def main() -> None:
-    print("=== 5戦略比較バックテスト（730日1時間足 ＋ 60日5分足）開始 ===")
-    tickers_map = get_prime_tickers()
-    codes = list(tickers_map.keys())
-    print(f"[共通] 東証プライム銘柄数: {len(codes)}件")
+            sig_d = s["signal_date"].date()
+            is_m4 = idx_regime_map.get(sig_d, {}).get("o2_m4", True)
 
-    idx_regimes = fetch_index_regimes(BT_CONFIG["PERIOD_DAILY"])
-    daily_map = fetch_ohlcv_bulk(codes, BT_CONFIG["PERIOD_DAILY"], "1d", BT_CONFIG["CHUNK_SIZE"], to_jst=False)
-    print(f"[共通] 日足データ取得完了: {len(daily_map)}銘柄")
+            for cand in s["candidates"]:
+                st_key, mode, limit_buy, sl, _ = cand
+                key = (code, s["signal_date"], st_key)
+                if key in resolved_map:
+                    continue
 
-    for tf_cfg in TIMEFRAMES:
-        evaluate_timeframe(tf_cfg, tickers_map, daily_map, idx_regimes)
+                if st_key == "sdsc_open":
+                    out = simulate_sdsc_overnight(df_d, df_m, s["sig_idx"], s["c_now"], exit_style="next_open")
+                elif st_key == "sdsc_oco":
+                    out = simulate_sdsc_overnight(df_d, df_m, s["sig_idx"], s["c_now"], exit_style="next_oco")
+                else:
+                    rng = random.Random(BT_CONFIG["RANDOM_SEED"] + hash(key))
+                    out = simulate_trade_outcome_intraday(
+                        df_daily=df_d,
+                        df_intra=df_m,
+                        sig_idx=s["sig_idx"],
+                        strategy=st_key,
+                        mode=mode,
+                        c_now=s["c_now"],
+                        limit_buy=limit_buy,
+                        sl=sl,
+                        is_m4_mode=is_m4,
+                        rng=rng,
+                    )
+                if out is not None:
+                    resolved_map[key] = out
+
+        print("=" * 94)
+        print(f"【{tf_name} 比較結果】")
+        print(f"{'パターン名':<40} | {'取引':>4} | {'勝率':>6} | {'PF':>5} | {'最大DD':>6} | {'税引前損益':>9} | {'税引後資産':>9}")
+        print("-" * 94)
+
+        for p_label, active_sts, tag_req in patterns:
+            if p_label.startswith("9."):
+                custom_sigs = [
+                    s for s in sub_signals
+                    if not (
+                        ("ma5_limit" in [c[0] for c in s["candidates"]] and "m5_30" not in s["tags"])
+                    )
+                ]
+                res = run_portfolio_sim(
+                    p_label, custom_sigs, resolved_map, pre_panic_by_date, dsc_count_by_date, median_vr_map, active_sts, None
+                )
+            else:
+                res = run_portfolio_sim(
+                    p_label, sub_signals, resolved_map, pre_panic_by_date, dsc_count_by_date, median_vr_map, active_sts, tag_req
+                )
+            print(
+                f"{res['label']:<40} | {res['trades']:>4} | {res['win_rate']:>5.1f}% | {res['pf']:>5.2f} | "
+                f"{res['max_dd']:>5.1f}% | {res['gross_pnl_man']:>+8.1f}万 | {res['net_equity_man']:>8.1f}万"
+            )
+        print("=" * 94 + "\n")
+
+    print(f"=== 全検証完了（総所要時間: {time.time() - t0:.1f}秒） ===")
 
 
 if __name__ == "__main__":
