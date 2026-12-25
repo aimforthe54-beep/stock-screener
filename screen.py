@@ -1,5 +1,5 @@
 # ==============================================================================
-# screen.py [Part 1 / 8]
+# screen.py [Part 1 / 9]
 # 本番用スクリーニングスクリプト（新4本体制：DSC・MA25・MA5乖離・RSI / Discord上限連携）
 # ==============================================================================
 import argparse
@@ -97,7 +97,7 @@ def fetch_budget_from_discord(default_budget: int) -> tuple[int, str]:
 
     return default_budget, "デフォルト設定(取得失敗)"
 # ==============================================================================
-# screen.py [Part 2 / 8]
+# screen.py [Part 2 / 9]
 # ==============================================================================
 def jst_now() -> datetime.datetime:
     return datetime.datetime.now(JST)
@@ -210,7 +210,7 @@ def fetch_today_market_events(target_date: datetime.date) -> tuple[list[str], bo
 
     return list(dict.fromkeys(detected)), fetch_ok
 # ==============================================================================
-# screen.py [Part 3 / 8]
+# screen.py [Part 3 / 9]
 # ==============================================================================
 def is_major_sq_week(target_date: datetime.date) -> bool:
     if target_date.month not in (3, 6, 9, 12):
@@ -311,7 +311,7 @@ def extract_ticker_df(data: pd.DataFrame, code: str, chunk_len: int) -> pd.DataF
     except Exception:
         return None
 # ==============================================================================
-# screen.py [Part 4 / 8]
+# screen.py [Part 4 / 9]
 # ==============================================================================
 def get_nikkei_status() -> tuple[str, float]:
     try:
@@ -487,7 +487,7 @@ def get_margin_data() -> tuple[dict[str, float], dict[str, float]]:
         print(f"[Error] 信用残取得失敗: {e}")
         return {}, {}
 # ==============================================================================
-# screen.py [Part 5 / 8]
+# screen.py [Part 5 / 9]
 # ==============================================================================
 def is_perfect_order(df: pd.DataFrame, reverse: bool = False) -> bool:
     if len(df) < 76:
@@ -657,7 +657,7 @@ def calc_indicators(
         "rsi_prev": float(rsi.iloc[-2]) if pd.notna(rsi.iloc[-2]) else 50.0,
     }
 # ==============================================================================
-# screen.py [Part 6 / 8]
+# screen.py [Part 6 / 9]
 # ==============================================================================
 def format_trade_guide(
     ind: dict[str, Any],
@@ -760,7 +760,9 @@ def check_deep_sell_climax(
     text = f"・{label}：{fmt_price(cl)}円({ind['unit_cost_man']:.1f}万/代{ind['turnover_oku']:.0f}億) (乖離{kairi:.1f}% / 傾き{slope:.2f}%{m_info}){tag}{guide}"
     results["dsc"].append({"sort": kairi, "code": ind["code"], "text": text, "ind": ind_copy, "sub_tags": []})
     return True
-
+# ==============================================================================
+# screen.py [Part 7 / 9]
+# ==============================================================================
 def check_core_pullback_strategies(
     ind: dict[str, Any],
     label: str,
@@ -907,12 +909,11 @@ def analyze_stock(
         return
 
     if dtc is not None and dtc > CONFIG["MAX_DAYS_TO_COVER"]:
-    if dtc is not None and dtc > CONFIG["MAX_DAYS_TO_COVER"]:
         return
 
     check_core_pullback_strategies(ind, label, tag, vol_sort, results, is_m4_mode=is_m4_mode)
 # ==============================================================================
-# screen.py [Part 7 / 8]
+# screen.py [Part 8 / 9]
 # ==============================================================================
 def fetch_earnings_warning(short_code: str, base_date: datetime.date) -> str:
     try:
@@ -1060,7 +1061,7 @@ def enrich_and_save_csv(
 
     return earnings_map
 # ==============================================================================
-# screen.py [Part 8 / 8]
+# screen.py [Part 9 / 9]
 # ==============================================================================
 def format_section(title: str, items: list[dict[str, Any]], limit: int = 15) -> str:
     sorted_items = sorted(items, key=lambda x: x["sort"])[:limit]
