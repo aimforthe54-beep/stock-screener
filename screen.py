@@ -1,6 +1,6 @@
 # ==============================================================================
 # screen.py [Part 1 / 9]
-# 本番用スクリーニングスクリプト（新5本体制・三角保ち合いブレイク統合・Discord上限連携）
+# 本番用スクリーニングスクリプト（新5本体制・除外基準自動フィルター・Discord上限連携）
 # ==============================================================================
 import argparse
 import csv
@@ -36,21 +36,28 @@ JST = ZoneInfo("Asia/Tokyo")
 
 # ★休日スキップ設定（True: 土日祝はスキップ / False: 土日祝でも強制実行）
 # ※Trueのままでも、GitHub Actionsの「Run workflow(手動実行)」時は自動で実行されます
-SKIP_HOLIDAY = False
+SKIP_HOLIDAY = True
 
 CONFIG = {
+    # --- 資金・全体基本条件 ---
     "MAX_BUDGET": int(os.environ.get("MAX_BUDGET", 1_000_000)),
-    "MIN_TURNOVER_20D": 500_000_000,
-    "MIN_VOL_SELLCLIMAX": 500_000,
-    "MAX_DAYS_TO_COVER": 3.0,
+    "MIN_TURNOVER_20D": 500_000_000,         # 全体最低売買代金（5億円）
+    "MIN_VOL_SELLCLIMAX": 500_000,           # セリクラ最低出来高
+    "MAX_DAYS_TO_COVER": 3.0,                # 信用買残の最大消化日数
+
+    # --- 除外基準（自動フィルター設定：ここから外れる銘柄は最初から除外） ---
+    "EXCLUDE_EARNINGS_DAYS": 7,              # 決算発表が○日以内の銘柄を自動除外（0で無効）
+    "LIMIT_MIN_VOL_RATIO": 0.60,             # 指値戦略(MA25/MA5)の最低出来高倍率（0.6倍未満除外）
+    "LIMIT_MIN_RR": 1.50,                    # 指値戦略(MA25/MA5)の最低リスクリワード（1.50未満除外）
+    "LIMIT_MIN_TURNOVER_20D": 1_000_000_000, # 指値戦略(MA25/MA5)の最低売買代金（10億円未満除外）
+    "MIN_RR_DIRECT": 1.30,                   # 成行戦略(RSI)の最低RR
+    "MIN_RR_SQUEEZE": 1.35,                  # 逆指値戦略(三角保ち合い)の最低RR
+
+    # --- 過熱・相場環境・システム設定 ---
     "MAX_KAIRI_5MA": 5.0,
     "MAX_DAILY_GAIN": 3.5,
     "MAX_DROP_30D_HIGH": -10.0,
-    "MIN_RR_LIMIT": 1.35,
-    "MIN_RR_DIRECT": 1.30,
-    "MIN_RR_SQUEEZE": 1.35,
     "MAX_GAP_UP_PCT": 1.5,
-    "EARNINGS_WARN_DAYS": 7,
     "PANIC_ALERT_COUNT": 8,
     "PRE_PANIC_CRASH_COUNT": 15,
     "CHUNK_SIZE": 500,
@@ -316,7 +323,6 @@ def extract_ticker_df(data: pd.DataFrame, code: str, chunk_len: int) -> pd.DataF
         return normalize_ohlcv_df(sub)
     except Exception:
         return None
-
 # ==============================================================================
 # screen.py [Part 4 / 9]
 # ==============================================================================
@@ -809,7 +815,7 @@ def check_core_pullback_strategies(
     is_m4_mode: bool = False,
 ) -> None:
     cl = ind["close"]
-    min_rr_limit = CONFIG["MIN_RR_LIMIT"]
+    min_rr_limit = CONFIG["LIMIT_MIN_RR"]
     min_rr_direct = CONFIG["MIN_RR_DIRECT"]
     matched: list[tuple[str, dict[str, Any]]] = []
 
@@ -818,9 +824,16 @@ def check_core_pullback_strategies(
         and ind["daily_gain_pct"] < CONFIG["MAX_DAILY_GAIN"]
     )
 
+    # 指値戦略（MA25/MA5）共通の自動除外フィルター
+    pass_limit_quality = (
+        ind["vol_today_ratio"] >= CONFIG["LIMIT_MIN_VOL_RATIO"]
+        and (ind["turnover_oku"] * 100_000_000.0) >= CONFIG["LIMIT_MIN_TURNOVER_20D"]
+    )
+
     ma25 = ind["ma25_now"]
     if (
-        no_overheat
+        pass_limit_quality
+        and no_overheat
         and ind["had_recent_gc"]
         and ind["macd_now"] > 0
         and ind["macd_now"] >= ind["macd_prev"]
@@ -840,7 +853,8 @@ def check_core_pullback_strategies(
 
     min_k5 = min(ind["kairi_5"], ind["kairi_5_prev"])
     if (
-        cl > ind["ma25_now"] > ind["ma75_now"]
+        pass_limit_quality
+        and cl > ind["ma25_now"] > ind["ma75_now"]
         and ind["ma25_now"] > ind["ma25_prev"]
         and ind["ma75_now"] > ind["ma75_prev"]
         and ind["rsi_now"] > 42.0
@@ -875,6 +889,7 @@ def check_core_pullback_strategies(
 
     if (
         CONFIG.get("ENABLE_BB", False)
+        and pass_limit_quality
         and no_overheat
         and pd.notna(ind["bb_width_q30"])
         and ind["bb_width_now"] <= ind["bb_width_q30"]
@@ -977,6 +992,9 @@ def analyze_stock(
 # screen.py [Part 8 / 9]
 # ==============================================================================
 def fetch_earnings_warning(short_code: str, base_date: datetime.date) -> str:
+    warn_days = CONFIG.get("EXCLUDE_EARNINGS_DAYS", 7)
+    if warn_days <= 0:
+        return ""
     try:
         t = yf.Ticker(f"{short_code}.T")
         cal = t.calendar
@@ -1011,7 +1029,7 @@ def fetch_earnings_warning(short_code: str, base_date: datetime.date) -> str:
             return ""
 
         diff = (next_ed - base_date).days
-        if 0 <= diff <= CONFIG["EARNINGS_WARN_DAYS"]:
+        if 0 <= diff <= warn_days:
             return f" ⚠️決算({next_ed.month}/{next_ed.day})"
         return ""
     except Exception:
@@ -1037,6 +1055,20 @@ def enrich_and_save_csv(
             futures = {c: ex.submit(fetch_earnings_warning, c, base_date) for c in unique_codes}
             for c, fut in futures.items():
                 earnings_map[c] = fut.result()
+
+    # 決算警告（EXCLUDE_EARNINGS_DAYS以内）に該当する銘柄を各戦略リストから最初から除外
+    excluded_earnings_cnt = 0
+    for key in list(results.keys()):
+        filtered_items = []
+        for item in results[key]:
+            if earnings_map.get(item["code"], ""):
+                excluded_earnings_cnt += 1
+                continue
+            filtered_items.append(item)
+        results[key] = filtered_items
+
+    if excluded_earnings_cnt > 0:
+        print(f"[Filter] 決算発表({CONFIG['EXCLUDE_EARNINGS_DAYS']}日以内)のため {excluded_earnings_cnt}件を自動除外しました")
 
     today_str = base_date.isoformat()
     now_time_str = jst_now().strftime("%H:%M:%S")
@@ -1073,11 +1105,10 @@ def enrich_and_save_csv(
         for item in items:
             c = item["code"]
             ind = item["ind"]
-            warn = earnings_map.get(c, "")
             sub_tags = item.get("sub_tags", [])
             sub_str = f" [+{','.join(sub_tags)}]" if sub_tags else ""
             url = "https://" + "kabutan.jp" + "/stock/chart?code=" + str(c)
-            item["final_line"] = f"{item['text']}{sub_str}{warn} | {url}"
+            item["final_line"] = f"{item['text']}{sub_str} | {url}"
 
             if key in ("ma25", "ma5", "bb"):
                 entry_val = ind["limit_buy"]
@@ -1109,7 +1140,7 @@ def enrich_and_save_csv(
                     fmt_price(ind.get("used_sl", ind["sl_direct"])),
                     round(ind["days_to_cover"], 2) if ind["days_to_cover"] is not None else "",
                     round(ind["vol_today_ratio"], 2),
-                    f"{warn.strip()} [{exit_mode_label}]".strip(),
+                    f"[{exit_mode_label}]",
                 ])
 
     if not dry_run and rows_to_write:
@@ -1120,7 +1151,7 @@ def enrich_and_save_csv(
                     "抽出日", "実行時刻", "エントリー予定日", "10営業日目(強制決済)",
                     "戦略", "重複シグナル", "コード", "銘柄名", "業種",
                     "終値", "注文目安", "利確目安", "損切目安",
-                    "買残消化日数", "出来高倍率", "決算警告"
+                    "買残消化日数", "出来高倍率", "出口モード"
                 ])
             writer.writerows(rows_to_write)
 
@@ -1180,7 +1211,7 @@ def send_discord_chunks(messages: list[str], dry_run: bool = False) -> None:
         post_discord_with_retry(buf.strip())
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="日本株スイングスクリーニング（新5本体制・M4反映・Discord上限連携）")
+    parser = argparse.ArgumentParser(description="日本株スイングスクリーニング（新5本体制・自動除外フィルター・Discord上限連携）")
     parser.add_argument("--dry-run", action="store_true", help="Discord送信・CSV保存を行わずコンソール出力のみ行う")
     args = parser.parse_args()
 
