@@ -1,6 +1,6 @@
 # ==============================================================================
-# backtest_5strategies.py [Part 1 / 5]
-# 5戦略比較バックテスト（複利339万ベース条件 / 730日1時間足 ＋ 60日5分足）
+# backtest_slot_split.py [Part 1 / 5]
+# 枠分け（本隊4戦略 ＋ 15:20余力S-DSC別枠）比較バックテスト
 # ==============================================================================
 import datetime
 import io
@@ -39,8 +39,8 @@ BT_CONFIG = {
     "MAX_HOLD_DAYS": 10,
     "TOUCH_FILL_PROB": 0.20,
     "RANDOM_SEED": 42,
-    "MAX_BUDGET": 1_000_000,       # 銘柄足切り用の1単元上限（100万円）
-    "COMPOUND_MODE": True,         # 複利モード（資産増加に合わせて複数単元を購入）
+    "MAX_BUDGET": 1_000_000,
+    "COMPOUND_MODE": True,
     "MIN_TURNOVER_20D": 500_000_000,
     "MIN_VOL_SELLCLIMAX": 500_000,
     "MAX_KAIRI_5MA": 5.0,
@@ -60,10 +60,8 @@ TIMEFRAMES = [
     {"name": "60日 5分足", "period": "60d", "interval": "5m", "days": 60},
 ]
 
-
 def is_valid_tse_code(code_str: str) -> bool:
     return bool(re.match(r"^[0-9]{4}$|^[0-9][A-Z0-9][0-9][A-Z0-9]$", code_str))
-
 
 def round_to_tse_tick(price: float, mode: str = "nearest") -> float:
     if price <= 0:
@@ -88,7 +86,6 @@ def round_to_tse_tick(price: float, mode: str = "nearest") -> float:
         rounded = round(ratio) * tick
     return round(rounded, 1)
 
-
 def is_major_sq_week(target_date: datetime.date) -> bool:
     if target_date.month not in (3, 6, 9, 12):
         return False
@@ -96,7 +93,6 @@ def is_major_sq_week(target_date: datetime.date) -> bool:
     days_to_fri = (4 - first_day.weekday()) % 7
     second_fri = 1 + days_to_fri + 7
     return (second_fri - 2) <= target_date.day <= second_fri
-
 
 def get_backtest_regime(
     target_date: datetime.date,
@@ -120,14 +116,13 @@ def get_backtest_regime(
 
     return {"max_slots": max_slots}
 
-
 def calc_rsi_series(close: pd.Series, period: int) -> pd.Series:
     delta = close.diff()
     gain = delta.clip(lower=0).rolling(period).mean()
     loss = (-delta.clip(upper=0)).rolling(period).mean()
     return 100 - (100 / (1 + (gain / loss.replace(0, float("nan")))))
 # ==============================================================================
-# backtest_5strategies.py [Part 2 / 5]
+# backtest_slot_split.py [Part 2 / 5]
 # ==============================================================================
 def extract_clean_ohlcv(data: pd.DataFrame, code: str, chunk_len: int) -> pd.DataFrame | None:
     if data is None or data.empty:
@@ -159,7 +154,6 @@ def extract_clean_ohlcv(data: pd.DataFrame, code: str, chunk_len: int) -> pd.Dat
     except Exception:
         return None
 
-
 def get_prime_tickers() -> dict[str, str]:
     try:
         url = f"{JPX_BASE}/markets/statistics-equities/misc/01.html"
@@ -189,7 +183,6 @@ def get_prime_tickers() -> dict[str, str]:
         print(f"[Error] 銘柄取得失敗: {e}")
         return {}
 
-
 def fetch_index_regimes(period_str: str) -> dict[datetime.date, dict[str, bool]]:
     idx_map: dict[datetime.date, dict[str, bool]] = {}
     try:
@@ -213,7 +206,6 @@ def fetch_index_regimes(period_str: str) -> dict[datetime.date, dict[str, bool]]
     except Exception as e:
         print(f"[Warn] 指数データ取得失敗: {e}")
     return idx_map
-
 
 def fetch_ohlcv_bulk(
     codes: list[str],
@@ -250,14 +242,13 @@ def fetch_ohlcv_bulk(
         time.sleep(0.3)
     return result_map
 # ==============================================================================
-# backtest_5strategies.py [Part 3 / 5]
+# backtest_slot_split.py [Part 3 / 5]
 # ==============================================================================
 def simulate_sdsc_overnight(
     df_daily: pd.DataFrame,
     df_intra: pd.DataFrame | None,
     sig_idx: int,
     c_now: float,
-    exit_style: str,
 ) -> dict[str, Any] | None:
     if df_intra is None or df_intra.empty or sig_idx + 1 >= len(df_daily):
         return None
@@ -277,40 +268,14 @@ def simulate_sdsc_overnight(
     if actual_entry <= 0:
         return None
 
-    if exit_style == "next_open":
-        exit_price = float(day1_bars.iloc[0]["Open"])
-        exit_reason = "SD_OPEN"
-    else:
-        tp_p = round_to_tse_tick(actual_entry * 1.035, mode="ceil")
-        sl_p = round_to_tse_tick(actual_entry * 0.970, mode="floor")
-        exit_price = None
-        exit_reason = "SD_CLOSE"
-        for idx_b, (_, bar) in enumerate(day1_bars.iterrows()):
-            b_o, b_h, b_l = float(bar["Open"]), float(bar["High"]), float(bar["Low"])
-            if idx_b > 0:
-                if b_o <= sl_p:
-                    exit_price, exit_reason = b_o, "SD_SL"
-                    break
-                if b_o >= tp_p:
-                    exit_price, exit_reason = b_o, "SD_TP"
-                    break
-            if b_l <= sl_p:
-                exit_price, exit_reason = sl_p, "SD_SL"
-                break
-            if b_h >= tp_p:
-                exit_price, exit_reason = tp_p, "SD_TP"
-                break
-        if exit_price is None:
-            exit_price = float(day1_bars.iloc[-1]["Close"])
-
+    exit_price = float(day1_bars.iloc[0]["Open"])
     return {
         "entry_date": pd.Timestamp(sig_date),
         "exit_date": pd.Timestamp(next_date),
         "entry_price": actual_entry,
         "ret_pct": ((exit_price - actual_entry) / actual_entry) * 100.0,
-        "exit_reason": exit_reason,
+        "exit_reason": "SD_OPEN",
     }
-
 
 def simulate_trade_outcome_intraday(
     df_daily: pd.DataFrame,
@@ -357,12 +322,7 @@ def simulate_trade_outcome_intraday(
                 entry_time = ts
                 break
         else:
-            if strategy == "dsc":
-                max_gap = 2.5
-            elif strategy == "ma5_direct":
-                max_gap = 1.0
-            else:
-                max_gap = BT_CONFIG["MAX_GAP_UP_PCT"]
+            max_gap = 2.5 if strategy == "dsc" else BT_CONFIG["MAX_GAP_UP_PCT"]
             max_allowed = round_to_tse_tick(c_now * (1.0 + max_gap / 100.0), mode="floor")
             if b_open <= tick_sl_init or b_open > max_allowed:
                 return None
@@ -444,7 +404,7 @@ def simulate_trade_outcome_intraday(
         "exit_reason": exit_reason,
     }
 # ==============================================================================
-# backtest_5strategies.py [Part 4 / 5]
+# backtest_slot_split.py [Part 4 / 5]
 # ==============================================================================
 def extract_raw_candidates(
     code: str,
@@ -547,6 +507,7 @@ def extract_raw_candidates(
             dsc_count_by_date[d_key] = dsc_count_by_date.get(d_key, 0) + 1
             candidates.append(("dsc", "direct", c_now, sl_dsc, rr_dsc))
 
+        # S-DSC（15:20余力枠候補）
         if (
             not is_dsc
             and -14.9 <= kairi_25 <= -7.5
@@ -559,8 +520,8 @@ def extract_raw_candidates(
                 tags.add("sd_v18")
             tags.add("sd_v15")
             candidates.append(("sdsc_open", "close", c_now, 0.0, 0.0))
-            candidates.append(("sdsc_oco", "close", c_now, 0.0, 0.0))
 
+        # スイング本隊（MA25・MA5乖離-3.0%指値・RSI）
         if daily_ret < BT_CONFIG["MAX_DAILY_GAIN"] and kairi_5 < BT_CONFIG["MAX_KAIRI_5MA"]:
             macd_now, macd_prev = float(macd.iloc[i]), float(macd.iloc[i - 1])
             had_recent_gc = (m5 > m25) and any(float(ma5.iloc[i - d]) <= float(ma25.iloc[i - d]) for d in range(1, 13))
@@ -600,15 +561,10 @@ def extract_raw_candidates(
             and r14_now > 42.0
             and c_now > o_now
             and is_rebound
-            and min_k5 <= -2.5
+            and min_k5 <= -3.0
+            and rr_limit >= BT_CONFIG["MIN_RR_LIMIT"]
         ):
-            if min_k5 <= -3.0:
-                tags.add("m5_30")
-            tags.add("m5_25")
-            if rr_limit >= BT_CONFIG["MIN_RR_LIMIT"]:
-                candidates.append(("ma5_limit", "limit", limit_buy, sl_limit, rr_limit))
-            if rr_direct >= BT_CONFIG["MIN_RR_DIRECT"]:
-                candidates.append(("ma5_direct", "direct", c_now, sl_direct, rr_direct))
+            candidates.append(("ma5_limit", "limit", limit_buy, sl_limit, rr_limit))
 
         if candidates:
             raw_signals.append({
@@ -625,72 +581,82 @@ def extract_raw_candidates(
 
     return raw_signals
 # ==============================================================================
-# backtest_5strategies.py [Part 5 / 5 - 前半]
+# backtest_slot_split.py [Part 5 - 前半]
 # ==============================================================================
-def run_portfolio_sim(
+def run_split_portfolio_sim(
     label: str,
     raw_signals: list[dict[str, Any]],
     resolved_map: dict[tuple[str, Any, str], dict[str, Any]],
     pre_panic_by_date: dict[Any, int],
     dsc_count_by_date: dict[Any, int],
     median_vr_map: dict[datetime.date, float],
-    active_strategies: set[str],
-    req_tag: str | None = None,
+    main_strategies: set[str],
+    main_max_slots: int,
+    sdsc_mode: str,         # "none" | "borrow_spare" | "dedicated"
+    sdsc_max_slots: int,
+    sdsc_vol_tag: str = "sd_v15",
 ) -> dict[str, Any]:
-    prio_map = {
-        "dsc": 1,
-        "sdsc_open": 2,
-        "sdsc_oco": 2,
-        "ma25": 3,
-        "ma5_limit": 4,
-        "ma5_direct": 4,
-        "rsi": 5,
-    }
-    filtered_sigs = []
+    prio_main = {"dsc": 1, "ma25": 2, "ma5_limit": 3, "rsi": 4}
+    main_sigs: list[dict[str, Any]] = []
+    sdsc_sigs: list[dict[str, Any]] = []
 
     for s in raw_signals:
-        valid_cands = []
-        for c in s["candidates"]:
-            st = c[0]
-            if st not in active_strategies:
-                continue
-            if req_tag and st in ("sdsc_open", "sdsc_oco", "ma5_limit", "ma5_direct") and req_tag not in s["tags"]:
-                continue
-            valid_cands.append(c)
+        valid_main = [c for c in s["candidates"] if c[0] in main_strategies]
+        if valid_main:
+            valid_main.sort(key=lambda x: prio_main[x[0]])
+            st_key = valid_main[0][0]
+            ok = False
+            if st_key == "dsc":
+                ok = dsc_count_by_date.get(s["signal_date"], 0) >= BT_CONFIG["PANIC_ALERT_COUNT"]
+            else:
+                ok = pre_panic_by_date.get(s["signal_date"], 0) < BT_CONFIG["PRE_PANIC_CRASH_COUNT"]
+            if ok:
+                out = resolved_map.get((s["ticker"], s["signal_date"], st_key))
+                if out:
+                    main_sigs.append({
+                        "ticker": s["ticker"],
+                        "code": s["code"],
+                        "signal_date": s["signal_date"],
+                        "vol_ratio": s["vol_ratio"],
+                        "strategy": st_key,
+                        "group": "main",
+                        **out,
+                    })
 
-        if not valid_cands:
-            continue
-        valid_cands.sort(key=lambda x: prio_map[x[0]])
-        st_key = valid_cands[0][0]
+        if sdsc_mode != "none" and sdsc_vol_tag in s["tags"]:
+            if pre_panic_by_date.get(s["signal_date"], 0) < BT_CONFIG["PRE_PANIC_CRASH_COUNT"]:
+                out_sd = resolved_map.get((s["ticker"], s["signal_date"], "sdsc_open"))
+                if out_sd:
+                    sdsc_sigs.append({
+                        "ticker": s["ticker"],
+                        "code": s["code"],
+                        "signal_date": s["signal_date"],
+                        "vol_ratio": s["vol_ratio"],
+                        "strategy": "sdsc_open",
+                        "group": "sdsc",
+                        **out_sd,
+                    })
 
-        if st_key == "dsc":
-            if dsc_count_by_date.get(s["signal_date"], 0) < BT_CONFIG["PANIC_ALERT_COUNT"]:
-                continue
-        else:
-            if pre_panic_by_date.get(s["signal_date"], 0) >= BT_CONFIG["PRE_PANIC_CRASH_COUNT"]:
-                continue
+    main_by_entry: dict[Any, list[dict[str, Any]]] = {}
+    for m in sorted(main_sigs, key=lambda x: (x["entry_date"], prio_main[x["strategy"]], -x["vol_ratio"])):
+        main_by_entry.setdefault(m["entry_date"], []).append(m)
 
-        outcome = resolved_map.get((s["ticker"], s["signal_date"], st_key))
-        if not outcome:
-            continue
+    sdsc_by_entry: dict[Any, list[dict[str, Any]]] = {}
+    for sd in sorted(sdsc_sigs, key=lambda x: (x["entry_date"], -x["vol_ratio"])):
+        sdsc_by_entry.setdefault(sd["entry_date"], []).append(sd)
 
-        filtered_sigs.append({
-            "ticker": s["ticker"],
-            "code": s["code"],
-            "signal_date": s["signal_date"],
-            "vol_ratio": s["vol_ratio"],
-            "strategy": st_key,
-            **outcome,
-        })
-
-    sorted_sigs = sorted(filtered_sigs, key=lambda x: (x["entry_date"], prio_map[x["strategy"]], -x["vol_ratio"]))
-    all_dates = sorted(list({s["entry_date"] for s in sorted_sigs} | {s["exit_date"] for s in sorted_sigs}))
-    sigs_by_entry: dict[Any, list[dict[str, Any]]] = {}
-    for s in sorted_sigs:
-        sigs_by_entry.setdefault(s["entry_date"], []).append(s)
+    all_dates = sorted(
+        list(
+            {s["entry_date"] for s in main_sigs}
+            | {s["exit_date"] for s in main_sigs}
+            | {s["entry_date"] for s in sdsc_sigs}
+            | {s["exit_date"] for s in sdsc_sigs}
+        )
+    )
 
     cash = float(BT_CONFIG["INITIAL_CAPITAL"])
-    base_max_pos, tax_rate = BT_CONFIG["MAX_POSITIONS"], BT_CONFIG["TAX_RATE"]
+    total_base_slots = BT_CONFIG["MAX_POSITIONS"]
+    tax_rate = BT_CONFIG["TAX_RATE"]
     active_positions: list[dict[str, Any]] = []
     executed_trades: list[dict[str, Any]] = []
     peak_equity, max_dd_pct = cash, 0.0
@@ -706,11 +672,9 @@ def run_portfolio_sim(
                 remaining.append(pos)
         active_positions = remaining
 
-        if current_date in sigs_by_entry:
-            sig_d = sigs_by_entry[current_date][0]["signal_date"].date()
-            max_pos = get_backtest_regime(sig_d, median_vr_map.get(sig_d))["max_slots"]
-        else:
-            max_pos = base_max_pos
+        cur_d = current_date.date()
+        regime_slots = get_backtest_regime(cur_d, median_vr_map.get(cur_d))["max_slots"]
+        eff_main_slots = min(main_max_slots, regime_slots)
 
         total_equity = cash + sum(p["invested"] for p in active_positions)
         if total_equity > peak_equity:
@@ -719,17 +683,20 @@ def run_portfolio_sim(
         if dd < max_dd_pct:
             max_dd_pct = dd
 
-        if current_date in sigs_by_entry and len(active_positions) < max_pos:
+        slot_budget = (
+            total_equity / total_base_slots
+            if BT_CONFIG.get("COMPOUND_MODE", True)
+            else min(total_equity / total_base_slots, BT_CONFIG["MAX_BUDGET"])
+        )
+
+        main_held = [p for p in active_positions if p["group"] == "main"]
+        if current_date in main_by_entry and len(main_held) < eff_main_slots:
             held_codes = {p["code"] for p in active_positions}
-            for sig in sigs_by_entry[current_date]:
-                if len(active_positions) >= max_pos:
+            for sig in main_by_entry[current_date]:
+                if len(main_held) >= eff_main_slots:
                     break
                 if sig["code"] in held_codes:
                     continue
-                if BT_CONFIG.get("COMPOUND_MODE", True):
-                    slot_budget = total_equity / base_max_pos
-                else:
-                    slot_budget = min(total_equity / base_max_pos, BT_CONFIG["MAX_BUDGET"])
                 unit_cost = sig["entry_price"] * 100.0
                 if unit_cost <= 0 or unit_cost > slot_budget:
                     continue
@@ -738,8 +705,38 @@ def run_portfolio_sim(
                 if shares <= 0 or invested > cash:
                     continue
                 cash -= invested
-                active_positions.append({**sig, "shares": shares, "invested": invested})
+                pos_obj = {**sig, "shares": shares, "invested": invested}
+                active_positions.append(pos_obj)
+                main_held.append(pos_obj)
                 held_codes.add(sig["code"])
+
+        if sdsc_mode != "none" and current_date in sdsc_by_entry:
+            if sdsc_mode == "borrow_spare":
+                spare_slots = max(0, regime_slots - len(active_positions))
+                allowed_sdsc = min(sdsc_max_slots, spare_slots)
+            else:
+                sdsc_held = [p for p in active_positions if p["group"] == "sdsc"]
+                allowed_sdsc = max(0, min(sdsc_max_slots, regime_slots - len(main_held)) - len(sdsc_held))
+
+            if allowed_sdsc > 0:
+                held_codes = {p["code"] for p in active_positions}
+                added_sd = 0
+                for sig in sdsc_by_entry[current_date]:
+                    if added_sd >= allowed_sdsc:
+                        break
+                    if sig["code"] in held_codes:
+                        continue
+                    unit_cost = sig["entry_price"] * 100.0
+                    if unit_cost <= 0 or unit_cost > slot_budget:
+                        continue
+                    shares = int(slot_budget // unit_cost) * 100
+                    invested = shares * sig["entry_price"]
+                    if shares <= 0 or invested > cash:
+                        continue
+                    cash -= invested
+                    active_positions.append({**sig, "shares": shares, "invested": invested})
+                    held_codes.add(sig["code"])
+                    added_sd += 1
 
     for pos in active_positions:
         gross_pnl = pos["invested"] * (pos["ret_pct"] / 100.0)
@@ -753,6 +750,7 @@ def run_portfolio_sim(
         max_dd_pct = dd
 
     total_trades = len(executed_trades)
+    sd_trades = [t for t in executed_trades if t["group"] == "sdsc"]
     wins = [t for t in executed_trades if t["gross_pnl"] > 0]
     losses = [t for t in executed_trades if t["gross_pnl"] <= 0]
     win_rate = (len(wins) / total_trades * 100.0) if total_trades > 0 else 0.0
@@ -767,6 +765,7 @@ def run_portfolio_sim(
     return {
         "label": label,
         "trades": total_trades,
+        "sd_trades": len(sd_trades),
         "win_rate": win_rate,
         "pf": pf,
         "max_dd": max_dd_pct,
@@ -774,11 +773,11 @@ def run_portfolio_sim(
         "net_equity_man": net_equity / 10000.0,
     }
 # ==============================================================================
-# backtest_5strategies.py [Part 5 / 5 - 後半]
+# backtest_slot_split.py [Part 5 - 後半（ファイル末尾まで）]
 # ==============================================================================
 def main() -> None:
     t0 = time.time()
-    print("=== 5戦略比較バックテスト（複利339万ベース条件 / 730日1時間足 ＋ 60日5分足）開始 ===")
+    print("=== 枠分け（本隊4戦略 ＋ 15:20余力S-DSC別枠）比較バックテスト開始 ===")
 
     tickers = get_prime_tickers()
     if not tickers:
@@ -822,16 +821,12 @@ def main() -> None:
     }
 
     patterns = [
-        ("0. 現行3戦略 BASE", {"dsc", "ma25", "rsi"}, None),
-        ("1. +S-DSC(翌寄り撤退 / 出来高1.5x)", {"dsc", "sdsc_open", "ma25", "rsi"}, "sd_v15"),
-        ("2. +S-DSC(翌寄り撤退 / 出来高1.8x)", {"dsc", "sdsc_open", "ma25", "rsi"}, "sd_v18"),
-        ("3. +S-DSC(翌日OCO+引け / 出来高1.5x)", {"dsc", "sdsc_oco", "ma25", "rsi"}, "sd_v15"),
-        ("4. +S-DSC(翌日OCO+引け / 出来高1.8x)", {"dsc", "sdsc_oco", "ma25", "rsi"}, "sd_v18"),
-        ("5. +MA5乖離(指値 / -2.5%以下)", {"dsc", "ma25", "ma5_limit", "rsi"}, "m5_25"),
-        ("6. +MA5乖離(指値 / -3.0%以下)", {"dsc", "ma25", "ma5_limit", "rsi"}, "m5_30"),
-        ("7. +MA5乖離(成行+1% / -2.5%以下)", {"dsc", "ma25", "ma5_direct", "rsi"}, "m5_25"),
-        ("8. +MA5乖離(成行+1% / -3.0%以下)", {"dsc", "ma25", "ma5_direct", "rsi"}, "m5_30"),
-        ("9. +MA5(-3.0%) & S-DSC(翌寄り1.5x)", {"dsc", "sdsc_open", "ma25", "ma5_limit", "rsi"}, None),
+        ("0. 現行3戦略 BASE（3枠）", {"dsc", "ma25", "rsi"}, 3, "none", 0, "sd_v15"),
+        ("1. 本隊4戦略(+MA5乖離-3.0% / 3枠)", {"dsc", "ma25", "ma5_limit", "rsi"}, 3, "none", 0, "sd_v15"),
+        ("2. 本隊4戦略 + 余力S-DSC(1枠/1.5x)", {"dsc", "ma25", "ma5_limit", "rsi"}, 3, "borrow_spare", 1, "sd_v15"),
+        ("3. 本隊4戦略 + 余力S-DSC(2枠/1.5x)", {"dsc", "ma25", "ma5_limit", "rsi"}, 3, "borrow_spare", 2, "sd_v15"),
+        ("4. 本隊4戦略 + 余力S-DSC(1枠/1.8x)", {"dsc", "ma25", "ma5_limit", "rsi"}, 3, "borrow_spare", 1, "sd_v18"),
+        ("5. 完全分離(本隊2枠 + S-DSC専用1枠)", {"dsc", "ma25", "ma5_limit", "rsi"}, 2, "dedicated", 1, "sd_v15"),
     ]
 
     for tf in TIMEFRAMES:
@@ -867,9 +862,7 @@ def main() -> None:
                     continue
 
                 if st_key == "sdsc_open":
-                    out = simulate_sdsc_overnight(df_d, df_m, s["sig_idx"], s["c_now"], exit_style="next_open")
-                elif st_key == "sdsc_oco":
-                    out = simulate_sdsc_overnight(df_d, df_m, s["sig_idx"], s["c_now"], exit_style="next_oco")
+                    out = simulate_sdsc_overnight(df_d, df_m, s["sig_idx"], s["c_now"])
                 else:
                     rng = random.Random(BT_CONFIG["RANDOM_SEED"] + hash(key))
                     out = simulate_trade_outcome_intraday(
@@ -887,34 +880,33 @@ def main() -> None:
                 if out is not None:
                     resolved_map[key] = out
 
-        print("=" * 94)
-        print(f"【{tf_name} 比較結果】")
-        print(f"{'パターン名':<40} | {'取引':>4} | {'勝率':>6} | {'PF':>5} | {'最大DD':>6} | {'税引前損益':>9} | {'税引後資産':>9}")
-        print("-" * 94)
+        print("=" * 102)
+        print(f"【{tf_name} 枠分け比較結果】")
+        print(f"{'パターン名':<38} | {'総取引(SD)':>10} | {'勝率':>6} | {'PF':>5} | {'最大DD':>6} | {'税引前損益':>9} | {'税引後資産':>9}")
+        print("-" * 102)
 
-        for p_label, active_sts, tag_req in patterns:
-            if p_label.startswith("9."):
-                custom_sigs = [
-                    s for s in sub_signals
-                    if not (
-                        ("ma5_limit" in [c[0] for c in s["candidates"]] and "m5_30" not in s["tags"])
-                    )
-                ]
-                res = run_portfolio_sim(
-                    p_label, custom_sigs, resolved_map, pre_panic_by_date, dsc_count_by_date, median_vr_map, active_sts, None
-                )
-            else:
-                res = run_portfolio_sim(
-                    p_label, sub_signals, resolved_map, pre_panic_by_date, dsc_count_by_date, median_vr_map, active_sts, tag_req
-                )
+        for p_label, m_sts, m_slots, sd_mode, sd_slots, sd_tag in patterns:
+            res = run_split_portfolio_sim(
+                label=p_label,
+                raw_signals=sub_signals,
+                resolved_map=resolved_map,
+                pre_panic_by_date=pre_panic_by_date,
+                dsc_count_by_date=dsc_count_by_date,
+                median_vr_map=median_vr_map,
+                main_strategies=m_sts,
+                main_max_slots=m_slots,
+                sdsc_mode=sd_mode,
+                sdsc_max_slots=sd_slots,
+                sdsc_vol_tag=sd_tag,
+            )
+            tr_str = f"{res['trades']:>4}({res['sd_trades']:>3})"
             print(
-                f"{res['label']:<40} | {res['trades']:>4} | {res['win_rate']:>5.1f}% | {res['pf']:>5.2f} | "
+                f"{res['label']:<38} | {tr_str:>10} | {res['win_rate']:>5.1f}% | {res['pf']:>5.2f} | "
                 f"{res['max_dd']:>5.1f}% | {res['gross_pnl_man']:>+8.1f}万 | {res['net_equity_man']:>8.1f}万"
             )
-        print("=" * 94 + "\n")
+        print("=" * 102 + "\n")
 
     print(f"=== 全検証完了（総所要時間: {time.time() - t0:.1f}秒） ===")
-
 
 if __name__ == "__main__":
     main()
