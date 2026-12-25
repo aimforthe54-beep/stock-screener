@@ -1,0 +1,273 @@
+import os
+import re
+import json
+import datetime
+import requests
+import yfinance as yf
+import pandas as pd
+
+BOT_TOKEN = os.environ["DISCORD_BOT_TOKEN"]
+INPUT_CHANNEL_ID = os.environ["DISCORD_CHANNEL_ID"]
+NOTIFY_CHANNEL_ID = "1585818208886067290"
+STATE_FILE = "positions.json"
+JST = datetime.timezone(datetime.timedelta(hours=9))
+
+JP_HOLIDAYS = {
+    "2026-01-01", "2026-01-02", "2026-01-03", "2026-01-12", "2026-02-11",
+    "2026-02-23", "2026-03-20", "2026-04-29", "2026-05-03", "2026-05-04",
+    "2026-05-05", "2026-05-06", "2026-07-20", "2026-08-11", "2026-09-21",
+    "2026-09-22", "2026-09-23", "2026-10-12", "2026-11-03", "2026-11-23",
+    "2026-12-31",
+    "2027-01-01", "2027-01-02", "2027-01-03", "2027-01-11", "2027-02-11",
+    "2027-02-23", "2027-03-22", "2027-04-29", "2027-05-03", "2027-05-04",
+    "2027-05-05", "2027-07-19", "2027-08-11", "2027-09-20", "2027-09-23",
+    "2027-10-11", "2027-11-03", "2027-11-23", "2027-12-31",
+}
+
+def is_tse_business_day(d: datetime.date) -> bool:
+    if d.weekday() >= 5:
+        return False
+    return d.strftime("%Y-%m-%d") not in JP_HOLIDAYS
+
+def add_tse_business_days(start_date: datetime.date, n: int) -> datetime.date:
+    cur = start_date
+    added = 0
+    while added < n:
+        cur += datetime.timedelta(days=1)
+        if is_tse_business_day(cur):
+            added += 1
+    return cur
+
+def count_tse_business_days(start_date: datetime.date, end_date: datetime.date) -> int:
+    if end_date <= start_date:
+        return 1
+    cur = start_date
+    days = 1
+    while cur < end_date:
+        cur += datetime.timedelta(days=1)
+        if is_tse_business_day(cur):
+            days += 1
+    return days
+
+def load_state() -> dict:
+    if os.path.exists(STATE_FILE):
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    return {"processed_msg_ids": [], "positions": []}
+
+def save_state(state: dict):
+    with open(STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=2)
+
+def fetch_discord_messages(channel_id: str, limit: int = 50) -> list:
+    host = "discord.com"
+    url = f"https://{host}/api/v10/channels/{channel_id}/messages?limit={limit}"
+    headers = {"Authorization": f"Bot {BOT_TOKEN}"}
+    res = requests.get(url, headers=headers, timeout=15)
+    res.raise_for_status()
+    msgs = res.json()
+    msgs.reverse()
+    return msgs
+
+def send_discord_message(channel_id: str, content: str):
+    host = "discord.com"
+    url = f"https://{host}/api/v10/channels/{channel_id}/messages"
+    headers = {"Authorization": f"Bot {BOT_TOKEN}", "Content-Type": "application/json"}
+    res = requests.post(url, headers=headers, json={"content": content}, timeout=15)
+    res.raise_for_status()
+
+def judge_topix_mode(target_date_str: str) -> str:
+    try:
+        df = yf.download("1306.T", period="3mo", interval="1d", progress=False)
+        if df.empty or len(df) < 26:
+            return "M4"
+        if isinstance(df.columns, pd.MultiIndex):
+            df.columns = df.columns.get_level_values(0)
+        df.index = pd.to_datetime(df.index).strftime("%Y-%m-%d")
+        df["MA5"] = df["Close"].rolling(5).mean()
+        df["MA25"] = df["Close"].rolling(25).mean()
+        df["STD20"] = df["Close"].rolling(20).std()
+        df["BB_UP15"] = df["Close"].rolling(20).mean() + 1.5 * df["STD20"]
+        sub = df[df.index <= target_date_str]
+        row = df.iloc[-1] if sub.empty else sub.iloc[-1]
+        close_v = float(row["Close"])
+        ma5_v = float(row["MA5"])
+        ma25_v = float(row["MA25"])
+        bb15_v = float(row["BB_UP15"])
+        if (close_v > ma5_v > ma25_v) and (close_v < bb15_v):
+            return "M4"
+        return "通常"
+    except Exception:
+        return "M4"
+
+def get_stock_info(code: str, entry_date_str: str):
+    ticker_str = f"{code}.T"
+    t = yf.Ticker(ticker_str)
+    name = code
+    try:
+        info = t.info
+        name = info.get("shortName") or info.get("longName") or code
+    except Exception:
+        pass
+    current_price = None
+    high_since_entry = None
+    try:
+        hist = yf.download(ticker_str, start=entry_date_str, interval="1d", progress=False)
+        if not hist.empty:
+            if isinstance(hist.columns, pd.MultiIndex):
+                hist.columns = hist.columns.get_level_values(0)
+            current_price = float(hist["Close"].iloc[-1])
+            high_since_entry = float(hist["High"].max())
+    except Exception:
+        pass
+    earnings_date = None
+    try:
+        cal = t.calendar
+        if isinstance(cal, dict) and "Earnings Date" in cal:
+            ed_list = cal["Earnings Date"]
+            if ed_list:
+                ed = ed_list[0]
+                earnings_date = ed.strftime("%Y-%m-%d") if hasattr(ed, "strftime") else str(ed)[:10]
+    except Exception:
+        pass
+    return name, current_price, high_since_entry, earnings_date
+def parse_and_update(state: dict, messages: list, today: datetime.date):
+    processed = set(state.get("processed_msg_ids", []))
+    positions = state.get("positions", [])
+    for msg in messages:
+        msg_id = msg["id"]
+        if msg_id in processed:
+            continue
+        if msg.get("author", {}).get("bot"):
+            processed.add(msg_id)
+            continue
+        text = msg.get("content", "").strip()
+        if not text:
+            processed.add(msg_id)
+            continue
+        ts = datetime.datetime.fromisoformat(msg["timestamp"]).astimezone(JST)
+        default_date_str = ts.strftime("%Y-%m-%d")
+        for line in text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            del_match = re.search(r"\b([0-9A-Za-z]{4})\b.*(?:決済|売却|利確|損切|del|close)", line, re.IGNORECASE)
+            del_match2 = re.search(r"(?:del|close|決済|売却)\s*\b([0-9A-Za-z]{4})\b", line, re.IGNORECASE)
+            if del_match or del_match2:
+                code = (del_match or del_match2).group(1).upper()
+                positions = [p for p in positions if p["code"] != code]
+                continue
+            m = re.match(r"^([0-9A-Za-z]{4})\s+([0-9]+(?:\.[0-9]+)?)(.*)$", line)
+            if m:
+                code = m.group(1).upper()
+                entry_price = float(m.group(2))
+                rest = m.group(3).strip()
+                entry_date_str = default_date_str
+                d_iso = re.search(r"(20\d{2}-\d{1,2}-\d{1,2})", rest)
+                d_md = re.search(r"(\d{1,2})/(\d{1,2})", rest)
+                if d_iso:
+                    parts = [int(x) for x in d_iso.group(1).split("-")]
+                    entry_date_str = datetime.date(parts[0], parts[1], parts[2]).strftime("%Y-%m-%d")
+                elif d_md:
+                    mo, da = int(d_md.group(1)), int(d_md.group(2))
+                    entry_date_str = datetime.date(today.year, mo, da).strftime("%Y-%m-%d")
+                if re.search(r"M4", rest, re.IGNORECASE):
+                    mode = "M4"
+                elif re.search(r"通常", rest):
+                    mode = "通常"
+                else:
+                    mode = judge_topix_mode(entry_date_str)
+                entry_dt = datetime.date.fromisoformat(entry_date_str)
+                day5_dt = add_tse_business_days(entry_dt, 4)
+                day10_dt = add_tse_business_days(entry_dt, 9)
+                positions = [p for p in positions if p["code"] != code]
+                positions.append({
+                    "code": code,
+                    "entry_price": entry_price,
+                    "entry_date": entry_date_str,
+                    "mode": mode,
+                    "day5_date": day5_dt.strftime("%Y-%m-%d"),
+                    "day10_date": day10_dt.strftime("%Y-%m-%d"),
+                    "alert_triggered": False,
+                    "max_high": entry_price,
+                })
+        processed.add(msg_id)
+    state["processed_msg_ids"] = list(processed)[-200:]
+    state["positions"] = positions
+
+def build_report(state: dict, today: datetime.date) -> str:
+    today_str = today.strftime("%Y-%m-%d")
+    positions = state.get("positions", [])
+    if not positions:
+        return f"📋 **【15:10 ポジション管理】({today_str})**\n現在保有中の登録銘柄はありません。"
+    urgent_alerts = []
+    status_lines = []
+    for p in positions:
+        code = p["code"]
+        entry = float(p["entry_price"])
+        mode = p["mode"]
+        entry_dt = datetime.date.fromisoformat(p["entry_date"])
+        hold_days = count_tse_business_days(entry_dt, today)
+        name, cur_price, high_since, earnings_date = get_stock_info(code, p["entry_date"])
+        if high_since is not None and high_since > p.get("max_high", entry):
+            p["max_high"] = high_since
+        max_high = max(float(p.get("max_high", entry)), entry)
+        pnl_pct = ((cur_price - entry) / entry * 100) if cur_price else 0.0
+        cur_str = f"{cur_price:,.1f}円 ({pnl_pct:+.2f}%)" if cur_price else "取得中"
+        if earnings_date:
+            ed_dt = datetime.date.fromisoformat(earnings_date)
+            d_chk = ed_dt - datetime.timedelta(days=1)
+            while not is_tse_business_day(d_chk):
+                d_chk -= datetime.timedelta(days=1)
+            if today_str == d_chk.strftime("%Y-%m-%d"):
+                urgent_alerts.append(f"🚨 **[{code} {name}] 明日({earnings_date})が決算発表日です！本日15:20〜大引けで手仕舞いしてください。**")
+        if today_str >= p["day10_date"] or hold_days >= 10:
+            urgent_alerts.append(f"⏰ **[{code} {name}] 10営業日目満期（{p['day10_date']}）です！本日大引けで強制手仕舞いしてください。**")
+        if mode == "M4":
+            alert_line = round(entry * 1.025, 1)
+            day5_line = round(entry * 1.005, 1)
+            if today_str == p["day5_date"]:
+                if cur_price is not None and cur_price < day5_line:
+                    urgent_alerts.append(f"⚠️ **[{code} {name}] M4・5営業日目撤退ライン（{day5_line:,.1f}円）未満です！15:20時点で条件未達なら撤退してください。**")
+                else:
+                    urgent_alerts.append(f"✅ **[{code} {name}] M4・5営業日目クリア（現在値 {cur_str} >= {day5_line:,.1f}円）。継続保有OK！**")
+            if max_high >= alert_line:
+                p["alert_triggered"] = True
+                trail_stop = round(max_high * 0.99, 1)
+                urgent_alerts.append(f"🔔 **[{code} {name}] M4利確アラート到達！（高値 {max_high:,.1f}円）→ 逆指値を {trail_stop:,.1f}円（最高値-1.0%）へ引き上げ！**")
+                mode_detail = f"🚀M4（🔔到達済 / 追従逆指値: **{trail_stop:,.1f}円** / 満期: {p['day10_date']}）"
+            else:
+                mode_detail = f"🚀M4（🔔アラート: {alert_line:,.1f}円 / 5日目({p['day5_date']})撤退ライン: {day5_line:,.1f}円 / 満期: {p['day10_date']}）"
+        else:
+            tp_line = round(entry * 1.03, 1)
+            mode_detail = f"🎯通常（+3%利確: {tp_line:,.1f}円 / 満期: {p['day10_date']}）"
+        ed_info = f" / 決算予定: {earnings_date}" if earnings_date else ""
+        status_lines.append(
+            f"・**{code} {name}**（{hold_days}営業日目）\n"
+            f"  約定: {entry:,.1f}円 → 現在: {cur_str}\n"
+            f"  {mode_detail}{ed_info}"
+        )
+    header = f"📊 **【15:10 ポジション管理リマインド】({today_str})**"
+    parts = [header]
+    if urgent_alerts:
+        parts.append("\n🔥 **【本日の重要アクション】**\n" + "\n".join(urgent_alerts))
+    parts.append("\n📌 **【保有銘柄一覧】**\n" + "\n".join(status_lines))
+    return "\n".join(parts)
+
+def main():
+    now_jst = datetime.datetime.now(JST)
+    today = now_jst.date()
+    event_name = os.environ.get("GITHUB_EVENT_NAME", "")
+    if event_name != "workflow_dispatch" and not is_tse_business_day(today):
+        print("本日は東証休場日のためスキップします。")
+        return
+    state = load_state()
+    messages = fetch_discord_messages(INPUT_CHANNEL_ID)
+    parse_and_update(state, messages, today)
+    report = build_report(state, today)
+    save_state(state)
+    send_discord_message(NOTIFY_CHANNEL_ID, report)
+    print("リマインド送信完了")
+
+if __name__ == "__main__":
+    main()
