@@ -752,6 +752,246 @@ def main() -> None:
         intra_map = fetch_ohlcv_bulk(
             target_codes,
             period_str=tf["period"],
+# ==============================================================================
+# backtest_4strategies_detail.py [Part 5 / 6]
+# ==============================================================================
+def calc_strategy_stats(
+    trades: list[dict[str, Any]],
+    signal_counts: dict[str, int],
+    st_key: str,
+) -> dict[str, Any]:
+    sig_cnt = signal_counts.get(st_key, 0)
+    st_trades = [t for t in trades if t["strategy"] == st_key]
+    cnt = len(st_trades)
+    fill_rate = (cnt / sig_cnt * 100.0) if sig_cnt > 0 else 0.0
+    if cnt == 0:
+        return {"sig_cnt": sig_cnt, "cnt": 0, "fill_rate": 0.0, "wr": 0.0, "pf": 0.0, "pnl_man": 0.0}
+    wins = [t for t in st_trades if t["gross_pnl"] > 0]
+    losses = [t for t in st_trades if t["gross_pnl"] <= 0]
+    wr = (len(wins) / cnt) * 100.0
+    gp = sum(t["gross_pnl"] for t in wins)
+    gl = abs(sum(t["gross_pnl"] for t in losses))
+    pf = (gp / gl) if gl > 0 else 99.99
+    pnl_man = sum(t["gross_pnl"] for t in st_trades) / 10000.0
+    return {
+        "sig_cnt": sig_cnt,
+        "cnt": cnt,
+        "fill_rate": fill_rate,
+        "wr": wr,
+        "pf": pf,
+        "pnl_man": pnl_man,
+    }
+
+def run_detailed_sim(
+    label: str,
+    raw_signals: list[dict[str, Any]],
+    resolved_map: dict[tuple[str, Any, str], dict[str, Any]],
+    pre_panic_by_date: dict[Any, int],
+    dsc_count_by_date: dict[Any, int],
+    median_vr_map: dict[datetime.date, float],
+    active_strategies: set[str],
+) -> dict[str, Any]:
+    prio_map = {"dsc": 1, "ma25": 2, "ma5": 3, "rsi": 4}
+    filtered_sigs = []
+    signal_counts: dict[str, int] = {"dsc": 0, "ma25": 0, "ma5": 0, "rsi": 0}
+
+    for s in raw_signals:
+        valid_cands = [c for c in s["candidates"] if c[0] in active_strategies]
+        if not valid_cands:
+            continue
+        valid_cands.sort(key=lambda x: prio_map[x[0]])
+        st_key = valid_cands[0][0]
+
+        if st_key == "dsc":
+            if dsc_count_by_date.get(s["signal_date"], 0) < BT_CONFIG["PANIC_ALERT_COUNT"]:
+                continue
+        else:
+            if pre_panic_by_date.get(s["signal_date"], 0) >= BT_CONFIG["PRE_PANIC_CRASH_COUNT"]:
+                continue
+
+        # フィルター通過後の純粋なシグナル発生数をカウント
+        signal_counts[st_key] += 1
+
+        outcome = resolved_map.get((s["ticker"], s["signal_date"], st_key))
+        if not outcome:
+            continue
+
+        filtered_sigs.append({
+            "ticker": s["ticker"],
+            "code": s["code"],
+            "signal_date": s["signal_date"],
+            "vol_ratio": s["vol_ratio"],
+            "strategy": st_key,
+            **outcome,
+        })
+
+    sorted_sigs = sorted(filtered_sigs, key=lambda x: (x["entry_date"], prio_map[x["strategy"]], -x["vol_ratio"]))
+    all_dates = sorted(list({s["entry_date"] for s in sorted_sigs} | {s["exit_date"] for s in sorted_sigs}))
+    sigs_by_entry: dict[Any, list[dict[str, Any]]] = {}
+    for s in sorted_sigs:
+        sigs_by_entry.setdefault(s["entry_date"], []).append(s)
+
+    cash = float(BT_CONFIG["INITIAL_CAPITAL"])
+    base_max_pos, tax_rate = BT_CONFIG["MAX_POSITIONS"], BT_CONFIG["TAX_RATE"]
+    active_positions: list[dict[str, Any]] = []
+    executed_trades: list[dict[str, Any]] = []
+    peak_equity, max_dd_pct = cash, 0.0
+
+    for current_date in all_dates:
+        remaining = []
+        for pos in active_positions:
+            if pos["exit_date"] <= current_date:
+                gross_pnl = pos["invested"] * (pos["ret_pct"] / 100.0)
+                cash += pos["invested"] + gross_pnl
+                executed_trades.append({**pos, "gross_pnl": gross_pnl})
+            else:
+                remaining.append(pos)
+        active_positions = remaining
+
+        if current_date in sigs_by_entry:
+            sig_d = sigs_by_entry[current_date][0]["signal_date"].date()
+            max_pos = get_backtest_regime(sig_d, median_vr_map.get(sig_d))["max_slots"]
+        else:
+            max_pos = base_max_pos
+
+        total_equity = cash + sum(p["invested"] for p in active_positions)
+        if total_equity > peak_equity:
+            peak_equity = total_equity
+        dd = ((total_equity - peak_equity) / peak_equity) * 100.0
+        if dd < max_dd_pct:
+            max_dd_pct = dd
+
+        if current_date in sigs_by_entry and len(active_positions) < max_pos:
+            held_codes = {p["code"] for p in active_positions}
+            for sig in sigs_by_entry[current_date]:
+                if len(active_positions) >= max_pos:
+                    break
+                if sig["code"] in held_codes:
+                    continue
+                slot_budget = (
+                    total_equity / base_max_pos
+                    if BT_CONFIG.get("COMPOUND_MODE", True)
+                    else min(total_equity / base_max_pos, BT_CONFIG["MAX_BUDGET"])
+                )
+                unit_cost = sig["entry_price"] * 100.0
+                if unit_cost <= 0 or unit_cost > slot_budget:
+                    continue
+                shares = int(slot_budget // unit_cost) * 100
+                invested = shares * sig["entry_price"]
+                if shares <= 0 or invested > cash:
+                    continue
+                cash -= invested
+                active_positions.append({**sig, "shares": shares, "invested": invested})
+                held_codes.add(sig["code"])
+
+    for pos in active_positions:
+        gross_pnl = pos["invested"] * (pos["ret_pct"] / 100.0)
+        cash += pos["invested"] + gross_pnl
+        executed_trades.append({**pos, "gross_pnl": gross_pnl})
+
+    if cash > peak_equity:
+        peak_equity = cash
+    dd = ((cash - peak_equity) / peak_equity) * 100.0
+    if dd < max_dd_pct:
+        max_dd_pct = dd
+
+    total_trades = len(executed_trades)
+    wins = [t for t in executed_trades if t["gross_pnl"] > 0]
+    losses = [t for t in executed_trades if t["gross_pnl"] <= 0]
+    win_rate = (len(wins) / total_trades * 100.0) if total_trades > 0 else 0.0
+    gp = sum(t["gross_pnl"] for t in wins)
+    gl = abs(sum(t["gross_pnl"] for t in losses))
+    pf = (gp / gl) if gl > 0 else 99.99
+
+    gross_pnl_total = cash - BT_CONFIG["INITIAL_CAPITAL"]
+    net_profit = gross_pnl_total * (1.0 - tax_rate) if gross_pnl_total > 0 else gross_pnl_total
+    net_equity = BT_CONFIG["INITIAL_CAPITAL"] + net_profit
+
+    return {
+        "label": label,
+        "trades": total_trades,
+        "win_rate": win_rate,
+        "pf": pf,
+        "max_dd": max_dd_pct,
+        "gross_equity_man": cash / 10000.0,
+        "gross_pnl_man": gross_pnl_total / 10000.0,
+        "net_equity_man": net_equity / 10000.0,
+        "by_strategy": {
+            st: calc_strategy_stats(executed_trades, signal_counts, st)
+            for st in ("dsc", "ma25", "ma5", "rsi")
+        },
+    }
+# ==============================================================================
+# backtest_4strategies_detail.py [Part 6 / 6]
+# ==============================================================================
+def main() -> None:
+    t0 = time.time()
+    print("=== 新4本体制（①DSC・②MA25・③MA5乖離・④RSI）約定率＆戦略別単体成績バックテスト開始 ===")
+
+    tickers = get_prime_tickers()
+    if not tickers:
+        print("[Abort] 銘柄一覧の取得に失敗しました。")
+        return
+    print(f"[共通] 東証プライム銘柄数: {len(tickers)}件")
+
+    idx_regime_map = fetch_index_regimes(BT_CONFIG["PERIOD_DAILY"])
+    all_codes = sorted(tickers.keys())
+    daily_map = fetch_ohlcv_bulk(
+        all_codes,
+        period_str=BT_CONFIG["PERIOD_DAILY"],
+        interval_str="1d",
+        chunk_size=BT_CONFIG["CHUNK_SIZE"],
+        to_jst=False,
+    )
+    print(f"[共通] 日足データ取得完了: {len(daily_map)}銘柄\n")
+
+    cutoff_all = datetime.date.today() - datetime.timedelta(days=740)
+    raw_signals: list[dict[str, Any]] = []
+    pre_panic_by_date: dict[Any, int] = {}
+    dsc_count_by_date: dict[Any, int] = {}
+    vol_ratios_by_date: dict[Any, list[float]] = {}
+
+    for code, df_d in daily_map.items():
+        sigs = extract_raw_candidates(
+            code=code,
+            name=tickers[code],
+            df=df_d,
+            pre_panic_by_date=pre_panic_by_date,
+            dsc_count_by_date=dsc_count_by_date,
+            vol_ratios_by_date=vol_ratios_by_date,
+            cutoff_date=cutoff_all,
+        )
+        raw_signals.extend(sigs)
+
+    median_vr_map = {
+        d: float(np.median(vrs))
+        for d, vrs in vol_ratios_by_date.items()
+        if vrs
+    }
+
+    patterns = [
+        ("0. 旧3本体制（DSC・MA25・RSI）", {"dsc", "ma25", "rsi"}),
+        ("1. 新4本体制（+③MA5乖離-3.0%指値）", {"dsc", "ma25", "ma5", "rsi"}),
+    ]
+
+    strat_labels = [
+        ("dsc", "① ディープセリクラ (成行・+7%)"),
+        ("ma25", "② 新MA25押し目    (指値・+3%)"),
+        ("ma5", "③ MA5乖離-3.0%   (指値・+3%)"),
+        ("rsi", "④ RSI(14)押し目   (成行・+3%)"),
+    ]
+
+    for tf in TIMEFRAMES:
+        t_tf = time.time()
+        tf_name = tf["name"]
+        cutoff_tf = datetime.date.today() - datetime.timedelta(days=tf["days"])
+        sub_signals = [s for s in raw_signals if s["signal_date"].date() >= cutoff_tf]
+        target_codes = sorted({s["ticker"] for s in sub_signals})
+
+        print(f"直近{tf['days']}日「{tf_name}」検証（対象: {len(target_codes)}銘柄）-> データ取得中...")
+        intra_map = fetch_ohlcv_bulk(
+            target_codes,
+            period_str=tf["period"],
             interval_str=tf["interval"],
             chunk_size=150,
             to_jst=True,
@@ -802,26 +1042,17 @@ def main() -> None:
             for p_lbl, sts in patterns
         ]
 
-        print("=" * 116)
-        print(f"■ {tf_name}：新4本体制 全体＆戦略別単体成績（TOPIX O2出口切替）")
-        print("=" * 116)
-        print("【全体ポートフォリオ成績（初期300万円・税引前/後）】")
-        print(f"  {'体制パターン':<38} | {'総約定':>6} | {'全体勝率':>7} | {'全体PF':>6} | {'最大DD':>6} | {'税引前資産':>9} | {'総損益':>9} | {'税引後資産':>9}")
-        print("  " + "-" * 110)
-        for r in sim_results:
-            print(
-                f"  {r['label']:<38} | {r['trades']:>4}回 | {r['win_rate']:>6.1f}% | {r['pf']:>6.2f} | "
-                f"{r['max_dd']:>5.1f}% | {r['gross_equity_man']:>7.1f}万 | {r['gross_pnl_man']:>+7.1f}万 | {r['net_equity_man']:>7.1f}万"
-            )
-
         new4 = sim_results[1]
-        print("\n【新4本体制：戦略別の個別成績（ポートフォリオ内訳）】")
-        print(f"  {'戦略名':<38} | {'約定回数':>8} | {'単体勝率':>8} | {'単体PF':>8} | {'単体税引前損益':>12}")
-        print("  " + "-" * 86)
+        print("=" * 116)
+        print(f"■ {tf_name}：新4本体制 戦略別の約定率 ＆ 単体成績（TOPIX O2出口切替）")
+        print("=" * 116)
+        print(f"  {'戦略名':<34} | {'シグナル数':>8} | {'実約定':>6} | {'約定率':>7} | {'単体勝率':>8} | {'単体PF':>7} | {'単体損益':>10}")
+        print("  " + "-" * 102)
         for st_k, st_name in strat_labels:
             st = new4["by_strategy"][st_k]
             print(
-                f"  {st_name:<38} | {st['cnt']:>6}回 | {st['wr']:>7.1f}% | {st['pf']:>8.2f} | {st['pnl_man']:>+10.1f}万"
+                f"  {st_name:<34} | {st['sig_cnt']:>6}件 | {st['cnt']:>4}回 | {st['fill_rate']:>6.1f}% | "
+                f"{st['wr']:>7.1f}% | {st['pf']:>7.2f} | {st['pnl_man']:>+8.1f}万"
             )
         print("=" * 116)
         print(f"完了（処理時間: {time.time() - t_tf:.1f}秒）\n")
@@ -830,4 +1061,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
