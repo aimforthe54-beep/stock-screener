@@ -671,6 +671,150 @@ def extract_raw_candidates(
 
     return raw_signals
 # ==============================================================================
+# backtest_prod.py [5 / 6]
+# ポートフォリオ運用シミュレーション（地合い連動・動的優先順位対応版）
+# ==============================================================================
+def run_portfolio_simulation(
+    all_signals: list[dict[str, Any]],
+    pre_panic_by_date: dict[Any, int],
+    dsc_count_by_date: dict[Any, int],
+    median_vr_map: dict[datetime.date, float],
+    priority_map: dict[str, int] | None = None,
+    dynamic_regime_mode: bool = False,
+) -> dict[str, Any]:
+    if not all_signals:
+        return {}
+
+    prio_up = {"dsc": 1, "ma25": 2, "ma5": 3, "rsi": 4, "squeeze": 5}
+    prio_down = {"dsc": 1, "squeeze": 2, "ma25": 3, "ma5": 4, "rsi": 5}
+    base_prio = priority_map or STRATEGY_PRIORITY
+
+    def get_sig_prio(sig: dict[str, Any]) -> int:
+        if dynamic_regime_mode:
+            p_map = prio_up if sig.get("is_m4", False) else prio_down
+            return p_map[sig["strategy"]]
+        return base_prio[sig["strategy"]]
+
+    filtered_sigs: list[dict[str, Any]] = []
+    skipped_by_guard = 0
+
+    for s in all_signals:
+        if s["strategy"] == "dsc":
+            if dsc_count_by_date.get(s["signal_date"], 0) < BT_CONFIG["PANIC_ALERT_COUNT"]:
+                continue
+        else:
+            if pre_panic_by_date.get(s["signal_date"], 0) >= BT_CONFIG["PRE_PANIC_CRASH_COUNT"]:
+                skipped_by_guard += 1
+                continue
+        filtered_sigs.append(s)
+
+    sorted_sigs = sorted(
+        filtered_sigs,
+        key=lambda x: (x["entry_date"], get_sig_prio(x), -x["vol_ratio"]),
+    )
+
+    all_dates = sorted(
+        list({s["entry_date"] for s in sorted_sigs} | {s["exit_date"] for s in sorted_sigs})
+    )
+
+    sigs_by_entry: dict[Any, list[dict[str, Any]]] = {}
+    for s in sorted_sigs:
+        sigs_by_entry.setdefault(s["entry_date"], []).append(s)
+
+    cash = float(BT_CONFIG["INITIAL_CAPITAL"])
+    base_max_pos = BT_CONFIG["MAX_POSITIONS"]
+    tax_rate = BT_CONFIG["TAX_RATE"]
+
+    active_positions: list[dict[str, Any]] = []
+    executed_trades: list[dict[str, Any]] = []
+
+    peak_equity = cash
+    max_dd_pct = 0.0
+
+    for current_date in all_dates:
+        remaining: list[dict[str, Any]] = []
+        for pos in active_positions:
+            if pos["exit_date"] <= current_date:
+                gross_pnl = pos["invested"] * (pos["ret_pct"] / 100.0)
+                cash += pos["invested"] + gross_pnl
+                executed_trades.append({**pos, "gross_pnl": gross_pnl})
+            else:
+                remaining.append(pos)
+        active_positions = remaining
+
+        if current_date in sigs_by_entry:
+            sig_d = sigs_by_entry[current_date][0]["signal_date"].date()
+            max_pos = get_backtest_regime(sig_d, median_vr_map.get(sig_d))["max_slots"]
+        else:
+            max_pos = base_max_pos
+
+        total_equity = cash + sum(p["invested"] for p in active_positions)
+        if len(active_positions) < max_pos and current_date in sigs_by_entry:
+            for sig in sigs_by_entry[current_date]:
+                if len(active_positions) >= max_pos:
+                    break
+                if any(p["code"] == sig["code"] for p in active_positions):
+                    continue
+
+                slot_budget = total_equity / base_max_pos
+                unit_cost = sig["entry_price"] * 100
+                lots = int(min(slot_budget, cash) // unit_cost)
+                if lots >= 1:
+                    invested = lots * unit_cost
+                    cash -= invested
+                    active_positions.append({**sig, "lots": lots, "invested": invested})
+
+        current_equity = cash + sum(p["invested"] for p in active_positions)
+        if current_equity > peak_equity:
+            peak_equity = current_equity
+        dd = ((current_equity - peak_equity) / peak_equity) * 100
+        if dd < max_dd_pct:
+            max_dd_pct = dd
+
+    for pos in active_positions:
+        gross_pnl = pos["invested"] * (pos["ret_pct"] / 100.0)
+        cash += pos["invested"] + gross_pnl
+        executed_trades.append({**pos, "gross_pnl": gross_pnl})
+
+    total_pnl = cash - BT_CONFIG["INITIAL_CAPITAL"]
+    total_tax = max(0.0, total_pnl) * tax_rate
+    final_gross = cash
+    final_net = cash - total_tax
+
+    wins = [t for t in executed_trades if t["gross_pnl"] > 0]
+    losses = [t for t in executed_trades if t["gross_pnl"] <= 0]
+    win_rate = (len(wins) / len(executed_trades)) * 100 if executed_trades else 0.0
+    avg_win = sum(t["ret_pct"] for t in wins) / len(wins) if wins else 0.0
+    avg_loss = sum(t["ret_pct"] for t in losses) / len(losses) if losses else 0.0
+
+    gross_profit_sum = sum(t["gross_pnl"] for t in wins)
+    gross_loss_sum = abs(sum(t["gross_pnl"] for t in losses))
+    pf = (gross_profit_sum / gross_loss_sum) if gross_loss_sum > 0 else 99.9
+
+    by_strategy: dict[str, dict[str, Any]] = {}
+    for k in sorted(base_prio.keys(), key=lambda x: base_prio[x]):
+        st_trades = [t for t in executed_trades if t["strategy"] == k]
+        st_wins = [t for t in st_trades if t["gross_pnl"] > 0]
+        by_strategy[k] = {
+            "count": len(st_trades),
+            "win_rate": (len(st_wins) / len(st_trades)) * 100 if st_trades else 0.0,
+            "pnl": sum(t["gross_pnl"] for t in st_trades),
+        }
+
+    return {
+        "executed_count": len(executed_trades),
+        "skipped_by_guard": skipped_by_guard,
+        "win_rate": win_rate,
+        "avg_win": avg_win,
+        "avg_loss": avg_loss,
+        "pf": pf,
+        "final_gross": final_gross,
+        "final_net": final_net,
+        "max_dd_pct": max_dd_pct,
+        "by_strategy": by_strategy,
+    }
+
+# ==============================================================================
 # backtest_prod.py [6 / 6]
 # サマリー出力・メイン実行（パターンA〜D比較）
 # ==============================================================================
