@@ -1217,6 +1217,106 @@ def main() -> None:
         "rpo_count": 0,
         "pre_panic_count": 0,
         "raw_dsc_count": 0,
+# ==============================================================================
+# screen.py [Part 9 / 9]
+# ==============================================================================
+# ★休日スキップ設定（True: 土日祝はスキップ / False: 土日祝でも強制実行）
+# ※Trueのままでも、GitHub Actionsの「Run workflow(手動実行)」時は自動で実行されます
+SKIP_HOLIDAY = False
+
+def format_section(title: str, items: list[dict[str, Any]], limit: int = 15) -> str:
+    sorted_items = sorted(items, key=lambda x: x["sort"])[:limit]
+    if not sorted_items:
+        return f"{title}（0件）\n・該当なし"
+    lines = [x["final_line"] for x in sorted_items]
+    extra = f"\n…ほか {len(items) - limit}件（CSV参照）" if len(items) > limit else ""
+    return f"{title}（{len(items)}件）\n" + "\n".join(lines) + extra
+
+def post_discord_with_retry(content: str) -> None:
+    if not content.strip():
+        return
+    for attempt in range(3):
+        try:
+            res = requests.post(WEBHOOK_URL, json={"content": content}, timeout=15)
+            if res.status_code == 429:
+                retry_after = float(res.json().get("retry_after", 2.0))
+                time.sleep(retry_after + 0.5)
+                continue
+            res.raise_for_status()
+            time.sleep(0.6)
+            return
+        except Exception as e:
+            print(f"[Warn] Discord送信リトライ({attempt+1}/3): {e}")
+            time.sleep(1.5)
+
+def send_discord_chunks(messages: list[str], dry_run: bool = False) -> None:
+    if dry_run or not WEBHOOK_URL:
+        mode_lbl = "DRY-RUNモード" if dry_run else "Discord未設定"
+        print(f"\n--- [{mode_lbl}のためコンソール出力] ---")
+        for m in messages:
+            print(m)
+            print("-" * 50)
+        return
+
+    buf = ""
+    for block in messages:
+        if len(buf) + len(block) + 2 > CONFIG["DISCORD_MAX_LEN"]:
+            if buf:
+                post_discord_with_retry(buf)
+                buf = ""
+        if len(block) > CONFIG["DISCORD_MAX_LEN"]:
+            for line in block.splitlines():
+                if len(buf) + len(line) + 1 > CONFIG["DISCORD_MAX_LEN"]:
+                    post_discord_with_retry(buf)
+                    buf = ""
+                buf += (line + "\n")
+        else:
+            buf += (block + "\n\n")
+    if buf.strip():
+        post_discord_with_retry(buf.strip())
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="日本株スイングスクリーニング（新5本体制・M4反映・Discord上限連携）")
+    parser.add_argument("--dry-run", action="store_true", help="Discord送信・CSV保存を行わずコンソール出力のみ行う")
+    args = parser.parse_args()
+
+    new_budget, budget_src = fetch_budget_from_discord(CONFIG["MAX_BUDGET"])
+    CONFIG["MAX_BUDGET"] = new_budget
+    budget_man = new_budget / 10000.0
+    print(f"[Config] 単元上限: {budget_man:,.1f}万円 ({budget_src})")
+
+    today = jst_today()
+    is_manual_run = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+    if SKIP_HOLIDAY and not args.dry_run and not is_manual_run and is_market_holiday(today):
+        print(f"{today} は休場日のためスキップします。（手動実行時は自動突破）")
+        return
+
+    next_td = get_next_trading_day(today)
+    exit_5d = get_nth_trading_day(next_td, 5)
+    exit_10d = get_nth_trading_day(next_td, 10)
+    nk_status, _ = get_nikkei_status()
+    is_m4_mode, topix_exit_status = get_topix_exit_regime()
+    tickers = get_prime_tickers()
+    if not tickers:
+        print("銘柄一覧が取得できませんでした。")
+        return
+
+    curr_m, prev_m = get_margin_data()
+    codes = list(tickers.keys())
+
+    results: dict[str, list[dict[str, Any]]] = {
+        "dsc": [],
+        "ma25": [],
+        "ma5": [],
+        "rsi": [],
+        "bb": [],
+        "squeeze": [],
+    }
+    market_stats: dict[str, Any] = {
+        "valid_count": 0,
+        "rpo_count": 0,
+        "pre_panic_count": 0,
+        "raw_dsc_count": 0,
         "vol_ratios": [],
     }
 
