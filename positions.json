@@ -1,5 +1,6 @@
 {
   "processed_msg_ids": [
+    "1585821756591972606",
     "1585820652395307154"
   ],
   "positions": [
@@ -12,6 +13,16 @@
       "day10_date": "2027-01-07",
       "alert_triggered": false,
       "max_high": 2712.0
+    },
+    {
+      "code": "9147",
+      "entry_price": 5758.0,
+      "entry_date": "2026-12-25",
+      "mode": "M4",
+      "day5_date": "2027-01-04",
+      "day10_date": "2027-01-12",
+      "alert_triggered": false,
+      "max_high": 5782.0
     }
   ]
 }
