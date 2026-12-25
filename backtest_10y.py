@@ -918,3 +918,430 @@ def main() -> None:
 if __name__ == "__main__":
     main()
 
+# ==============================================================================
+# backtest_prod_5m.py [Part 5a / 5]
+# ポートフォリオ運用シミュレーション（優先順位比較対応版）
+# ==============================================================================
+def run_portfolio_simulation(
+    all_signals: list[dict[str, Any]],
+    pre_panic_by_date: dict[Any, int],
+    dsc_count_by_date: dict[Any, int],
+    median_vr_map: dict[datetime.date, float],
+    priority_map: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    if not all_signals:
+        return {}
+
+    prio = priority_map or STRATEGY_PRIORITY
+    filtered_sigs: list[dict[str, Any]] = []
+    skipped_by_guard = 0
+
+    for s in all_signals:
+        if s["strategy"] == "dsc":
+            if dsc_count_by_date.get(s["signal_date"], 0) < BT_CONFIG["PANIC_ALERT_COUNT"]:
+                continue
+        else:
+            if pre_panic_by_date.get(s["signal_date"], 0) >= BT_CONFIG["PRE_PANIC_CRASH_COUNT"]:
+                skipped_by_guard += 1
+                continue
+        filtered_sigs.append(s)
+
+    sorted_sigs = sorted(
+        filtered_sigs,
+        key=lambda x: (x["entry_date"], prio[x["strategy"]], -x["vol_ratio"]),
+    )
+
+    all_dates = sorted(
+        list({s["entry_date"] for s in sorted_sigs} | {s["exit_date"] for s in sorted_sigs})
+    )
+
+    sigs_by_entry: dict[Any, list[dict[str, Any]]] = {}
+    for s in sorted_sigs:
+        sigs_by_entry.setdefault(s["entry_date"], []).append(s)
+
+    cash = float(BT_CONFIG["INITIAL_CAPITAL"])
+    base_max_pos = BT_CONFIG["MAX_POSITIONS"]
+    tax_rate = BT_CONFIG["TAX_RATE"]
+
+    active_positions: list[dict[str, Any]] = []
+    executed_trades: list[dict[str, Any]] = []
+    daily_history: list[dict[str, Any]] = []
+
+    peak_equity = cash
+    max_dd_pct = 0.0
+
+    for current_date in all_dates:
+        remaining: list[dict[str, Any]] = []
+        day_pnl = {"dsc": 0.0, "ma25": 0.0, "ma5": 0.0, "rsi": 0.0, "squeeze": 0.0}
+        day_buys: list[str] = []
+
+        for pos in active_positions:
+            if pos["exit_date"] <= current_date:
+                gross_pnl = pos["invested"] * (pos["ret_pct"] / 100.0)
+                cash += pos["invested"] + gross_pnl
+                st = pos["strategy"]
+                day_pnl[st] += gross_pnl / 10000.0
+                executed_trades.append({**pos, "gross_pnl": gross_pnl})
+            else:
+                remaining.append(pos)
+        active_positions = remaining
+
+        if current_date in sigs_by_entry:
+            sig_d = sigs_by_entry[current_date][0]["signal_date"].date()
+            max_pos = get_backtest_regime(sig_d, median_vr_map.get(sig_d))["max_slots"]
+        else:
+            max_pos = base_max_pos
+
+        total_equity = cash + sum(p["invested"] for p in active_positions)
+        if len(active_positions) < max_pos and current_date in sigs_by_entry:
+            for sig in sigs_by_entry[current_date]:
+                if len(active_positions) >= max_pos:
+                    break
+                if any(p["code"] == sig["code"] for p in active_positions):
+                    continue
+
+                slot_budget = total_equity / base_max_pos
+                unit_cost = sig["entry_price"] * 100
+                lots = int(min(slot_budget, cash) // unit_cost)
+                if lots >= 1:
+                    invested = lots * unit_cost
+                    cash -= invested
+                    day_buys.append(sig["strategy"])
+                    active_positions.append({**sig, "lots": lots, "invested": invested})
+
+        current_equity = cash + sum(p["invested"] for p in active_positions)
+        if current_equity > peak_equity:
+            peak_equity = current_equity
+        dd = ((current_equity - peak_equity) / peak_equity) * 100
+        if dd < max_dd_pct:
+            max_dd_pct = dd
+
+        daily_history.append({
+            "date": current_date,
+            "equity_man": current_equity / 10000.0,
+            "dd_pct": dd,
+            "pnl_dsc": day_pnl["dsc"],
+            "pnl_ma25": day_pnl["ma25"],
+            "pnl_ma5": day_pnl["ma5"],
+            "pnl_rsi": day_pnl["rsi"],
+            "pnl_squeeze": day_pnl["squeeze"],
+            "buys": day_buys,
+        })
+
+    for pos in active_positions:
+        gross_pnl = pos["invested"] * (pos["ret_pct"] / 100.0)
+        cash += pos["invested"] + gross_pnl
+        executed_trades.append({**pos, "gross_pnl": gross_pnl})
+
+    total_pnl = cash - BT_CONFIG["INITIAL_CAPITAL"]
+    total_tax = max(0.0, total_pnl) * tax_rate
+    final_gross = cash
+    final_net = cash - total_tax
+
+    wins = [t for t in executed_trades if t["gross_pnl"] > 0]
+    losses = [t for t in executed_trades if t["gross_pnl"] <= 0]
+    win_rate = (len(wins) / len(executed_trades)) * 100 if executed_trades else 0.0
+    avg_win = sum(t["ret_pct"] for t in wins) / len(wins) if wins else 0.0
+    avg_loss = sum(t["ret_pct"] for t in losses) / len(losses) if losses else 0.0
+
+    gross_profit_sum = sum(t["gross_pnl"] for t in wins)
+    gross_loss_sum = abs(sum(t["gross_pnl"] for t in losses))
+    pf = (gross_profit_sum / gross_loss_sum) if gross_loss_sum > 0 else 99.9
+
+    by_strategy: dict[str, dict[str, Any]] = {}
+    for k in sorted(prio.keys(), key=lambda x: prio[x]):
+        st_trades = [t for t in executed_trades if t["strategy"] == k]
+        st_wins = [t for t in st_trades if t["gross_pnl"] > 0]
+        by_strategy[k] = {
+            "count": len(st_trades),
+            "win_rate": (len(st_wins) / len(st_trades)) * 100 if st_trades else 0.0,
+            "pnl": sum(t["gross_pnl"] for t in st_trades),
+        }
+
+    return {
+        "executed_count": len(executed_trades),
+        "skipped_by_guard": skipped_by_guard,
+        "win_rate": win_rate,
+        "avg_win": avg_win,
+        "avg_loss": avg_loss,
+        "pf": pf,
+        "final_gross": final_gross,
+        "final_net": final_net,
+        "max_dd_pct": max_dd_pct,
+        "by_strategy": by_strategy,
+        "history": daily_history,
+    }
+def save_and_send_chart(
+    res_fixed: dict[str, Any],
+    res_prod: dict[str, Any],
+    filename: str = "backtest_prod_5m.png",
+) -> None:
+    if not res_fixed.get("history") or not res_prod.get("history"):
+        return
+
+    df_f = pd.DataFrame(res_fixed["history"]).set_index("date")
+    df_p = pd.DataFrame(res_prod["history"]).set_index("date")
+
+    fig, (ax1, ax2, ax3) = plt.subplots(
+        3, 1, figsize=(14, 10), sharex=True, gridspec_kw={"height_ratios": [3, 1.3, 2.2]}
+    )
+
+    colors = {
+        "dsc": "#d62728",
+        "ma25": "#1f77b4",
+        "ma5": "#9467bd",
+        "rsi": "#2ca02c",
+        "squeeze": "#ff7f0e",
+    }
+    labels = {
+        "dsc": "1:DSC",
+        "ma25": "2:MA25",
+        "ma5": "3:MA5",
+        "rsi": "4:RSI",
+        "squeeze": "5:SQUEEZE",
+    }
+
+    ax1.plot(df_f.index, df_f["equity_man"], label="Fixed Exit (+3% / 10d)", color="#888888", linestyle="--", linewidth=1.4)
+    ax1.plot(df_p.index, df_p["equity_man"], label="Prod (Dynamic TOPIX M4 Exit)", color="#111111", linewidth=2.0)
+    ax1.axhline(BT_CONFIG["INITIAL_CAPITAL"] / 10000.0, color="black", linestyle=":", linewidth=1.0, alpha=0.5)
+
+    for st_key in ("dsc", "ma25", "ma5", "rsi", "squeeze"):
+        buy_dates = [dt for dt, row in df_p.iterrows() if st_key in row["buys"]]
+        if buy_dates:
+            buy_vals = [df_p.loc[dt, "equity_man"] for dt in buy_dates]
+            ax1.scatter(
+                buy_dates, buy_vals, color=colors[st_key], marker="^", s=45, zorder=5,
+                label=f"Buy {labels[st_key]}"
+            )
+
+    ax1.set_title("Production screen.py Backtest (5M / 60d / 5-Strategy + Squeeze + TOPIX M4 Exit)", fontsize=13, fontweight="bold")
+    ax1.set_ylabel("Equity (10k JPY)", fontsize=10)
+    ax1.grid(True, linestyle="--", alpha=0.4)
+    ax1.legend(loc="upper left", ncol=4, fontsize=8.5)
+
+    ax2.fill_between(df_f.index, df_f["dd_pct"], 0, color="#888888", alpha=0.2, label="Fixed Exit DD (%)")
+    ax2.plot(df_p.index, df_p["dd_pct"], color="#d62728", linewidth=1.3, label="Prod M4 Exit DD (%)")
+    ax2.set_ylabel("DD (%)", fontsize=10)
+    ax2.grid(True, linestyle="--", alpha=0.4)
+    ax2.legend(loc="lower left", fontsize=8.5)
+
+    pos_bottom = np.zeros(len(df_p))
+    neg_bottom = np.zeros(len(df_p))
+    for st_key in ("dsc", "ma25", "ma5", "rsi", "squeeze"):
+        vals = df_p[f"pnl_{st_key}"].values
+        pos_vals = np.where(vals > 0, vals, 0.0)
+        neg_vals = np.where(vals < 0, vals, 0.0)
+        ax3.bar(df_p.index, pos_vals, bottom=pos_bottom, color=colors[st_key], width=0.8, alpha=0.85, label=f"PnL {labels[st_key]}")
+        ax3.bar(df_p.index, neg_vals, bottom=neg_bottom, color=colors[st_key], width=0.8, alpha=0.85)
+        pos_bottom += pos_vals
+        neg_bottom += neg_vals
+
+    ax3.axhline(0, color="black", linewidth=0.9)
+    ax3.set_ylabel("Daily Realized PnL (10k JPY)", fontsize=10)
+    ax3.set_xlabel("Date", fontsize=10)
+    ax3.grid(True, linestyle="--", alpha=0.4)
+    ax3.legend(loc="upper left", ncol=5, fontsize=8.5)
+
+    ax3.xaxis.set_major_formatter(mdates.DateFormatter("%m-%d"))
+    fig.autofmt_xdate()
+    plt.tight_layout()
+    plt.savefig(filename, dpi=150)
+    plt.close(fig)
+    print(f"グラフ画像を保存しました: {filename}")
+
+    if WEBHOOK_URL:
+        try:
+            summary_msg = (
+                f"📈 **本番 `screen.py`（5戦略・三角保ち合い追加）5分足(60d) バックテスト結果**\n"
+                f"・比較（通常固定出口のみ）：PF {res_fixed['pf']:.2f} / 勝率 {res_fixed['win_rate']:.1f}% / MDD {res_fixed['max_dd_pct']:.1f}% / 最終 {res_fixed['final_gross']/10000:,.1f}万円\n"
+                f"・本番（TOPIX連動M4出口）：**PF {res_prod['pf']:.2f} / 勝率 {res_prod['win_rate']:.1f}% / MDD {res_prod['max_dd_pct']:.1f}% / 最終 {res_prod['final_gross']/10000:,.1f}万円**"
+            )
+            with open(filename, "rb") as f:
+                res = requests.post(
+                    WEBHOOK_URL,
+                    data={"content": summary_msg},
+                    files={"file": (filename, f, "image/png")},
+                    timeout=25,
+                )
+                res.raise_for_status()
+            print("Discordにグラフ画像を送信しました")
+        except Exception as e:
+            print(f"[Warn] Discord画像送信失敗: {e}")
+
+def print_summary(title: str, res: dict[str, Any]) -> None:
+    print("=" * 74)
+    print(f"■ {title}")
+    print("=" * 74)
+    if not res:
+        print("・約定なし")
+        return
+    print(f"・実約定数：{res['executed_count']:,}回（急落予兆回避:{res['skipped_by_guard']}回）")
+    print(f"・全体勝率：{res['win_rate']:.1f}%（平均勝ち:{res['avg_win']:+.2f}% / 平均負け:{res['avg_loss']:+.2f}% / PF:{res['pf']:.2f}）")
+    print(f"・最大ドローダウン：{res['max_dd_pct']:.1f}%")
+    print(f"・最終資産（税引前）：{res['final_gross']/10000:,.1f}万円（損益: {(res['final_gross']-3000000)/10000:+.1f}万円）")
+    print(f"・最終資産（税引後）：{res['final_net']/10000:,.1f}万円")
+    print("\n【戦略別パフォーマンス内訳（5戦略体制・5分足ベース）】")
+    for k, st in res["by_strategy"].items():
+        print(f"  - {STRATEGY_LABELS[k]:<26}：約定 {st['count']:>4}回 / 勝率 {st['win_rate']:>5.1f}% / 損益 {st['pnl']/10000:>+7.1f}万円")
+    print("=" * 74)
+    print("")
+def main() -> None:
+    print("1. 東証プライム銘柄一覧とTOPIX(1306.T)地合いマップを取得中...")
+    tickers = get_prime_tickers()
+    if not tickers:
+        print("銘柄一覧を取得できませんでした。")
+        return
+    topix_m4_map = build_topix_m4_map()
+    codes = list(tickers.keys())
+    print(f"対象銘柄数: {len(codes)}銘柄 / TOPIX判定日数: {len(topix_m4_map)}日")
+
+    print("2. 日足データ(1y)取得と5戦略シグナル抽出中...")
+    daily_map: dict[str, pd.DataFrame] = {}
+    pre_panic_by_date: dict[Any, int] = {}
+    dsc_count_by_date: dict[Any, int] = {}
+    vol_ratios_by_date: dict[Any, list[float]] = {}
+    raw_signals: list[dict[str, Any]] = []
+
+    cutoff_date = datetime.date.today() - datetime.timedelta(days=60)
+    chunk_size = BT_CONFIG["CHUNK_SIZE"]
+
+    for i in range(0, len(codes), chunk_size):
+        chunk = codes[i : i + chunk_size]
+        try:
+            data = yf.download(
+                chunk,
+                period=BT_CONFIG["DAILY_PERIOD"],
+                group_by="ticker",
+                threads=True,
+                progress=False,
+            )
+            if data is None or data.empty:
+                continue
+            is_multi = isinstance(data.columns, pd.MultiIndex)
+            for code in chunk:
+                try:
+                    sub = data[code] if is_multi else data
+                    df_d = normalize_ohlcv_df(sub)
+                    if df_d is not None and not df_d.empty:
+                        daily_map[code] = df_d
+                        sigs = extract_raw_candidates(
+                            code=code,
+                            name=tickers[code],
+                            df=df_d,
+                            pre_panic_by_date=pre_panic_by_date,
+                            dsc_count_by_date=dsc_count_by_date,
+                            vol_ratios_by_date=vol_ratios_by_date,
+                            cutoff_date=cutoff_date,
+                        )
+                        raw_signals.extend(sigs)
+                except Exception:
+                    continue
+        except Exception as e:
+            print(f"[Warn] 日足一括取得エラー (chunk {i}): {e}")
+        time.sleep(0.5)
+
+    median_vr_map = {
+        dt: float(np.median(v_list))
+        for dt, v_list in vol_ratios_by_date.items()
+        if v_list
+    }
+    print(f"抽出された素シグナル総数: {len(raw_signals):,}件")
+
+    sig_codes = sorted(list({s["ticker"] for s in raw_signals}))
+    print(f"3. シグナル発生 {len(sig_codes)}銘柄の5分足(60d)データを取得中...")
+    intraday_map = fetch_5m_data(sig_codes)
+
+    print("4. 5分足による厳密約定・M4出口シミュレーション実行中...")
+    rng_prod = np.random.default_rng(42)
+    rng_fixed = np.random.default_rng(42)
+
+    sim_signals_prod: list[dict[str, Any]] = []
+    sim_signals_fixed: list[dict[str, Any]] = []
+
+    for s in raw_signals:
+        code = s["ticker"]
+        df_d = daily_map.get(code)
+        df_5m = intraday_map.get(code)
+        if df_d is None or df_5m is None:
+            continue
+
+        sig_d = s["signal_date"].date()
+        is_m4 = topix_m4_map.get(sig_d, False)
+
+        out_prod = simulate_trade_outcome_5m(
+            df_daily=df_d,
+            df_5m=df_5m,
+            sig_idx=s["sig_idx"],
+            strategy=s["strategy"],
+            mode=s["mode"],
+            c_now=s["c_now"],
+            limit_buy=s["limit_buy"],
+            sl=s["sl"],
+            use_m4=is_m4,
+            rng=rng_prod,
+        )
+        if out_prod is not None:
+            sim_signals_prod.append({**s, **out_prod})
+
+        out_fixed = simulate_trade_outcome_5m(
+            df_daily=df_d,
+            df_5m=df_5m,
+            sig_idx=s["sig_idx"],
+            strategy=s["strategy"],
+            mode=s["mode"],
+            c_now=s["c_now"],
+            limit_buy=s["limit_buy"],
+            sl=s["sl"],
+            use_m4=False,
+            rng=rng_fixed,
+        )
+        if out_fixed is not None:
+            sim_signals_fixed.append({**s, **out_fixed})
+
+    res_prod = run_portfolio_simulation(
+        all_signals=sim_signals_prod,
+        pre_panic_by_date=pre_panic_by_date,
+        dsc_count_by_date=dsc_count_by_date,
+        median_vr_map=median_vr_map,
+    )
+    res_fixed = run_portfolio_simulation(
+        all_signals=sim_signals_fixed,
+        pre_panic_by_date=pre_panic_by_date,
+        dsc_count_by_date=dsc_count_by_date,
+        median_vr_map=median_vr_map,
+    )
+
+    print_summary("比較ベース(5分足)：通常固定出口のみ（+3% / DSC+7% / 10日満期）", res_fixed)
+    print_summary("本番環境準拠(5分足)：5戦略体制（三角保ち合い追加） ＋ TOPIX連動M4出口", res_prod)
+
+    priority_patterns = {
+        "パターンA：現行（5位：最後）": {"dsc": 1, "ma25": 2, "ma5": 3, "rsi": 4, "squeeze": 5},
+        "パターンB：2位（暴落DSCの次・押し目より上）": {"dsc": 1, "squeeze": 2, "ma25": 3, "ma5": 4, "rsi": 5},
+        "パターンC：1位（全戦略の中で最優先）": {"squeeze": 1, "dsc": 2, "ma25": 3, "ma5": 4, "rsi": 5},
+    }
+
+    print("=" * 84)
+    print("■ 【優先順位検証(5分足)】三角保ち合い(squeeze)の優先度別パフォーマンス比較（M4出口）")
+    print("=" * 84)
+    for label, p_map in priority_patterns.items():
+        r_cmp = run_portfolio_simulation(
+            all_signals=sim_signals_prod,
+            pre_panic_by_date=pre_panic_by_date,
+            dsc_count_by_date=dsc_count_by_date,
+            median_vr_map=median_vr_map,
+            priority_map=p_map,
+        )
+        if r_cmp:
+            sq = r_cmp["by_strategy"]["squeeze"]
+            print(
+                f"{label:<36} | 約定:{r_cmp['executed_count']:>3}回 | 勝率:{r_cmp['win_rate']:>5.1f}% | "
+                f"PF:{r_cmp['pf']:>4.2f} | MDD:{r_cmp['max_dd_pct']:>5.1f}% | "
+                f"税引前:{r_cmp['final_gross']/10000:>6.1f}万 (内SQUEEZE:{sq['count']:>2}回/{sq['win_rate']:>4.1f}%/{sq['pnl']/10000:>+5.1f}万)"
+            )
+    print("=" * 84 + "\n")
+
+    save_and_send_chart(res_fixed, res_prod, filename="backtest_prod_5m.png")
+
+if __name__ == "__main__":
+    main()
+
