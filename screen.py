@@ -801,13 +801,14 @@ def check_core_pullback_strategies(
             text = f"・{label}：{fmt_price(cl)}円({ind['unit_cost_man']:.1f}万/代{ind['turnover_oku']:.0f}億) (MA25:{fmt_price(ma25)}){tag}{guide}"
             matched.append(("ma25", {"sort": vol_sort, "code": ind["code"], "text": text, "ind": ind_copy, "sub_tags": []}))
 
-    min_k5 = min(ind["kairi_5"], ind["kairi_5_prev"])
+        min_k5 = min(ind["kairi_5"], ind["kairi_5_prev"])
     if (
         cl > ind["ma25_now"] > ind["ma75_now"]
         and ind["ma25_now"] > ind["ma25_prev"]
         and ind["ma75_now"] > ind["ma75_prev"]
         and ind["rsi_now"] > 42.0
         and cl > ind["open"]
+        and cl > ind["prev_close"]
         and ind["is_rebound_bar"]
         and min_k5 <= -3.0
     ):
