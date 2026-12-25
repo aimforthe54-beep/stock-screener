@@ -681,5 +681,153 @@ def run_detailed_sim(
             for st in ("dsc", "ma25", "ma5", "rsi")
         },
     }
+# ==============================================================================
+# backtest_4strategies_detail.py [Part 6 / 6]
+# ==============================================================================
+def main() -> None:
+    t0 = time.time()
+    print("=== 新4本体制（①DSC・②MA25・③MA5乖離・④RSI）全体＆戦略別単体成績バックテスト開始 ===")
+
+    tickers = get_prime_tickers()
+    if not tickers:
+        print("[Abort] 銘柄一覧の取得に失敗しました。")
+        return
+    print(f"[共通] 東証プライム銘柄数: {len(tickers)}件")
+
+    idx_regime_map = fetch_index_regimes(BT_CONFIG["PERIOD_DAILY"])
+    all_codes = sorted(tickers.keys())
+    daily_map = fetch_ohlcv_bulk(
+        all_codes,
+        period_str=BT_CONFIG["PERIOD_DAILY"],
+        interval_str="1d",
+        chunk_size=BT_CONFIG["CHUNK_SIZE"],
+        to_jst=False,
+    )
+    print(f"[共通] 日足データ取得完了: {len(daily_map)}銘柄\n")
+
+    cutoff_all = datetime.date.today() - datetime.timedelta(days=740)
+    raw_signals: list[dict[str, Any]] = []
+    pre_panic_by_date: dict[Any, int] = {}
+    dsc_count_by_date: dict[Any, int] = {}
+    vol_ratios_by_date: dict[Any, list[float]] = {}
+
+    for code, df_d in daily_map.items():
+        sigs = extract_raw_candidates(
+            code=code,
+            name=tickers[code],
+            df=df_d,
+            pre_panic_by_date=pre_panic_by_date,
+            dsc_count_by_date=dsc_count_by_date,
+            vol_ratios_by_date=vol_ratios_by_date,
+            cutoff_date=cutoff_all,
+        )
+        raw_signals.extend(sigs)
+
+    median_vr_map = {
+        d: float(np.median(vrs))
+        for d, vrs in vol_ratios_by_date.items()
+        if vrs
+    }
+
+    patterns = [
+        ("0. 旧3本体制（DSC・MA25・RSI）", {"dsc", "ma25", "rsi"}),
+        ("1. 新4本体制（+③MA5乖離-3.0%指値）", {"dsc", "ma25", "ma5", "rsi"}),
+    ]
+
+    strat_labels = [
+        ("dsc", "① ディープセリクラ (成行・+7%)"),
+        ("ma25", "② 新MA25押し目    (指値・+3%)"),
+        ("ma5", "③ MA5乖離-3.0%   (指値・+3%)"),
+        ("rsi", "④ RSI(14)押し目   (成行・+3%)"),
+    ]
+
+    for tf in TIMEFRAMES:
+        t_tf = time.time()
+        tf_name = tf["name"]
+        cutoff_tf = datetime.date.today() - datetime.timedelta(days=tf["days"])
+        sub_signals = [s for s in raw_signals if s["signal_date"].date() >= cutoff_tf]
+        target_codes = sorted({s["ticker"] for s in sub_signals})
+
+        print(f"直近{tf['days']}日「{tf_name}」検証（対象: {len(target_codes)}銘柄）-> データ取得中...")
+        intra_map = fetch_ohlcv_bulk(
+            target_codes,
+            period_str=tf["period"],
+            interval_str=tf["interval"],
+            chunk_size=150,
+            to_jst=True,
+        )
+
+        resolved_map: dict[tuple[str, Any, str], dict[str, Any]] = {}
+        for s in sub_signals:
+            code = s["ticker"]
+            df_d = daily_map.get(code)
+            df_m = intra_map.get(code)
+            if df_d is None or df_m is None:
+                continue
+
+            sig_d = s["signal_date"].date()
+            is_m4 = idx_regime_map.get(sig_d, {}).get("o2_m4", True)
+
+            for cand in s["candidates"]:
+                st_key, mode, limit_buy, sl, _ = cand
+                key = (code, s["signal_date"], st_key)
+                if key in resolved_map:
+                    continue
+                rng = random.Random(BT_CONFIG["RANDOM_SEED"] + hash(key))
+                out = simulate_trade_outcome_intraday(
+                    df_daily=df_d,
+                    df_intra=df_m,
+                    sig_idx=s["sig_idx"],
+                    strategy=st_key,
+                    mode=mode,
+                    c_now=s["c_now"],
+                    limit_buy=limit_buy,
+                    sl=sl,
+                    is_m4_mode=is_m4,
+                    rng=rng,
+                )
+                if out is not None:
+                    resolved_map[key] = out
+
+        sim_results = [
+            run_detailed_sim(
+                label=p_lbl,
+                raw_signals=sub_signals,
+                resolved_map=resolved_map,
+                pre_panic_by_date=pre_panic_by_date,
+                dsc_count_by_date=dsc_count_by_date,
+                median_vr_map=median_vr_map,
+                active_strategies=sts,
+            )
+            for p_lbl, sts in patterns
+        ]
+
+        print("=" * 116)
+        print(f"■ {tf_name}：新4本体制 全体＆戦略別単体成績（TOPIX O2出口切替）")
+        print("=" * 116)
+        print("【全体ポートフォリオ成績（初期300万円・税引前/後）】")
+        print(f"  {'体制パターン':<38} | {'総約定':>6} | {'全体勝率':>7} | {'全体PF':>6} | {'最大DD':>6} | {'税引前資産':>9} | {'総損益':>9} | {'税引後資産':>9}")
+        print("  " + "-" * 110)
+        for r in sim_results:
+            print(
+                f"  {r['label']:<38} | {r['trades']:>4}回 | {r['win_rate']:>6.1f}% | {r['pf']:>6.2f} | "
+                f"{r['max_dd']:>5.1f}% | {r['gross_equity_man']:>7.1f}万 | {r['gross_pnl_man']:>+7.1f}万 | {r['net_equity_man']:>7.1f}万"
+            )
+
+        new4 = sim_results[1]
+        print("\n【新4本体制：戦略別の個別成績（ポートフォリオ内訳）】")
+        print(f"  {'戦略名':<38} | {'約定回数':>8} | {'単体勝率':>8} | {'単体PF':>8} | {'単体税引前損益':>12}")
+        print("  " + "-" * 86)
+        for st_k, st_name in strat_labels:
+            st = new4["by_strategy"][st_k]
+            print(
+                f"  {st_name:<38} | {st['cnt']:>6}回 | {st['wr']:>7.1f}% | {st['pf']:>8.2f} | {st['pnl_man']:>+10.1f}万"
+            )
+        print("=" * 116)
+        print(f"完了（処理時間: {time.time() - t_tf:.1f}秒）\n")
+
+    print(f"全工程完了（合計処理時間: {time.time() - t0:.1f}秒）")
+
 if __name__ == "__main__":
     main()
+
