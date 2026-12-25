@@ -1,6 +1,6 @@
 # ==============================================================================
 # screen.py [Part 1 / 9]
-# 本番用スクリーニングスクリプト（新4本体制：DSC・MA25・MA5乖離・RSI / Discord上限連携）
+# 本番用スクリーニングスクリプト（新4本体制・M3前日比プラス反映・Discord上限連携）
 # ==============================================================================
 import argparse
 import csv
@@ -412,21 +412,18 @@ def parse_margin_excel(file_url: str) -> dict[str, float]:
     res.raise_for_status()
     df = pd.read_excel(io.BytesIO(res.content), header=None)
 
-    header_idx = next(
-        (
-            i
-            for i, r in df.iterrows()
-            if "コード" in " ".join(r.astype(str))
-            and any(k in " ".join(r.astype(str)) for k in ("買残", "買い残"))
-        ),
-        None,
-    )
+    header_idx = None
+    for i, r in df.iterrows():
+        row_str = " ".join(str(v) for v in r.values)
+        if "コード" in row_str and ("買残" in row_str or "買い残" in row_str):
+            header_idx = i
+            break
     if header_idx is None:
         return {}
 
-    row_main = df.iloc[header_idx].astype(str).str.strip().tolist()
+    row_main = [str(v).strip() for v in df.iloc[header_idx].values]
     row_sub = (
-        df.iloc[header_idx + 1].astype(str).str.strip().tolist()
+        [str(v).strip() for v in df.iloc[header_idx + 1].values]
         if header_idx + 1 < len(df)
         else [""] * len(row_main)
     )
@@ -801,7 +798,7 @@ def check_core_pullback_strategies(
             text = f"・{label}：{fmt_price(cl)}円({ind['unit_cost_man']:.1f}万/代{ind['turnover_oku']:.0f}億) (MA25:{fmt_price(ma25)}){tag}{guide}"
             matched.append(("ma25", {"sort": vol_sort, "code": ind["code"], "text": text, "ind": ind_copy, "sub_tags": []}))
 
-        min_k5 = min(ind["kairi_5"], ind["kairi_5_prev"])
+    min_k5 = min(ind["kairi_5"], ind["kairi_5_prev"])
     if (
         cl > ind["ma25_now"] > ind["ma75_now"]
         and ind["ma25_now"] > ind["ma25_prev"]
@@ -1061,6 +1058,7 @@ def enrich_and_save_csv(
             writer.writerows(rows_to_write)
 
     return earnings_map
+
 # ==============================================================================
 # screen.py [Part 9 / 9]
 # ==============================================================================
@@ -1116,7 +1114,7 @@ def send_discord_chunks(messages: list[str], dry_run: bool = False) -> None:
         post_discord_with_retry(buf.strip())
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="日本株スイングスクリーニング（新4本体制・Discord上限連携）")
+    parser = argparse.ArgumentParser(description="日本株スイングスクリーニング（新4本体制・M3反映・Discord上限連携）")
     parser.add_argument("--dry-run", action="store_true", help="Discord送信・CSV保存を行わずコンソール出力のみ行う")
     args = parser.parse_args()
 
