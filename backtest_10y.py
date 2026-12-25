@@ -1,24 +1,29 @@
 # ==============================================================================
-# backtest_rsi_period.py [Part 1 / 6]
-# 現行3本体制「③RSI押し目 RSI期間（14・9・5）× しきい値」比較検証
+# screen_prod_3strategies.py [Part 1 / 6]
+# 本番用スクリーニングスクリプト（3本体制：DSC・MA25・RSI / TOPIX O2出口切替搭載版）
 # ==============================================================================
+import argparse
+import csv
 import datetime
 import io
 import logging
 import math
-import random
+import os
 import re
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
+from zoneinfo import ZoneInfo
 
-for pkg in ("openpyxl", "xlrd"):
+for pkg in ("openpyxl", "xlrd", "jpholiday"):
     try:
         __import__(pkg)
     except ImportError:
         subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", pkg])
 
+import jpholiday
 import numpy as np
 import pandas as pd
 import requests
@@ -27,43 +32,64 @@ from bs4 import BeautifulSoup
 
 logging.getLogger("yfinance").setLevel(logging.CRITICAL)
 
-BT_CONFIG = {
-    "INITIAL_CAPITAL": 3_000_000,
-    "MAX_POSITIONS": 3,
-    "DAILY_PERIOD": "3y",
+JST = ZoneInfo("Asia/Tokyo")
+
+CONFIG = {
     "MAX_BUDGET": 1_000_000,
     "MIN_TURNOVER_20D": 500_000_000,
     "MIN_VOL_SELLCLIMAX": 500_000,
+    "MAX_DAYS_TO_COVER": 3.0,
     "MAX_KAIRI_5MA": 5.0,
     "MAX_DAILY_GAIN": 3.5,
     "MAX_DROP_30D_HIGH": -10.0,
     "MIN_RR_LIMIT": 1.35,
     "MIN_RR_DIRECT": 1.30,
     "MAX_GAP_UP_PCT": 1.5,
+    "EARNINGS_WARN_DAYS": 7,
     "PANIC_ALERT_COUNT": 8,
     "PRE_PANIC_CRASH_COUNT": 15,
-    "MAX_HOLD_DAYS": 10,
-    "TAX_RATE": 0.20315,
     "CHUNK_SIZE": 500,
-    "TOUCH_FILL_PROB": 0.20,
-    "RANDOM_SEED": 42,
+    "HISTORY_PERIOD": "1y",
+    "DISCORD_MAX_LEN": 1900,
+    "LOG_CSV_PATH": "screening_log.csv",
+    "ALLOW_DUPLICATE_SIGNALS": False,
+    "ENABLE_BB": False,
+    "MANUAL_EVENT_DATES": [],
 }
 
+WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
 HEADERS = {"User-Agent": "Mozilla/5.0"}
-JPX_BASE = "https://" + ".".join(["www", "jpx", "co", "jp"])
+JPX_BASE = "https://" + "www." + "jpx.co.jp"
+WEEKDAY_JP = ["月", "火", "水", "木", "金", "土", "日"]
 
-RSI_PERIOD_VARIANTS = [
-    ("base",    "0. 現行ベース：RSI(14) 前日<=42.0 & 当日>前日"),
-    ("r9_38",   "P9-1. 短期RSI(9)：前日<=38.0 & 当日>前日"),
-    ("r9_35",   "P9-2. 短期RSI(9)：前日<=35.0 & 当日>前日"),
-    ("r5_30",   "P5-1. 超短期RSI(5)：前日<=30.0 & 当日>前日"),
-    ("r5_25",   "P5-2. 超短期RSI(5)：前日<=25.0 & 当日>前日"),
-]
+def jst_now() -> datetime.datetime:
+    return datetime.datetime.now(JST)
 
-def is_valid_tse_code(val: str) -> bool:
-    return bool(re.fullmatch(r"[0-9][0-9A-Z]{2}[0-9]", val))
+def jst_today() -> datetime.date:
+    return jst_now().date()
 
-def round_to_tse_tick(price: float, mode: str = "floor") -> float:
+def is_market_holiday(target_date: datetime.date) -> bool:
+    if target_date.weekday() >= 5:
+        return True
+    if (target_date.month == 12 and target_date.day == 31) or (
+        target_date.month == 1 and target_date.day <= 3
+    ):
+        return True
+    return jpholiday.is_holiday(target_date)
+
+def get_next_trading_day(base_date: datetime.date) -> datetime.date:
+    d = base_date + datetime.timedelta(days=1)
+    while is_market_holiday(d):
+        d += datetime.timedelta(days=1)
+    return d
+
+def get_nth_trading_day(start_date: datetime.date, n: int) -> datetime.date:
+    d = start_date
+    for _ in range(n - 1):
+        d = get_next_trading_day(d)
+    return d
+
+def round_to_tick(price: float, mode: str = "nearest") -> float:
     if price <= 0:
         return 0.0
     if price <= 3000:
@@ -78,13 +104,64 @@ def round_to_tse_tick(price: float, mode: str = "floor") -> float:
         tick = 50.0
 
     ratio = price / tick
-    if mode == "ceil":
-        rounded = math.ceil(ratio - 1e-9) * tick
-    elif mode == "nearest":
-        rounded = round(ratio) * tick
-    else:
+    if mode == "floor":
         rounded = math.floor(ratio + 1e-9) * tick
+    elif mode == "ceil":
+        rounded = math.ceil(ratio - 1e-9) * tick
+    else:
+        rounded = round(ratio) * tick
     return round(rounded, 1)
+
+def fmt_price(price: float) -> str:
+    if price <= 3000 and (price % 1 != 0):
+        return f"{price:,.1f}"
+    return f"{price:,.0f}"
+
+def fetch_today_market_events(target_date: datetime.date) -> tuple[list[str], bool]:
+    detected: list[str] = []
+    check_dates = {target_date.isoformat(), (target_date + datetime.timedelta(days=1)).isoformat()}
+    fetch_ok = False
+
+    if target_date.isoformat() in CONFIG.get("MANUAL_EVENT_DATES", []):
+        detected.append("手動指定イベント")
+        fetch_ok = True
+
+    event_map = [
+        (("FOMC", "Federal Funds Rate"), "FOMC"),
+        (("BOJ", "Monetary Policy Statement", "Policy Rate"), "日銀金融政策決定会合"),
+        (("Non-Farm Employment Change", "Non-Farm Payrolls"), "米雇用統計"),
+        (("CPI m/m", "CPI y/y", "Core CPI", "Consumer Price Index"), "CPI(消費者物価指数)"),
+    ]
+
+    try:
+        ff_url = "https://" + "nfs.faireconomy.media" + "/ff_calendar_thisweek.json"
+        res = requests.get(ff_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
+        if res.status_code == 200:
+            data = res.json()
+            if isinstance(data, list) and len(data) > 0:
+                fetch_ok = True
+                for item in data:
+                    country = str(item.get("country", "")).upper()
+                    if country not in ("USD", "JPY"):
+                        continue
+                    title = str(item.get("title", ""))
+                    date_raw = str(item.get("date", ""))
+                    if not date_raw:
+                        continue
+                    try:
+                        dt_jst = datetime.datetime.fromisoformat(date_raw).astimezone(JST)
+                        ev_date_str = dt_jst.date().isoformat()
+                    except Exception:
+                        ev_date_str = date_raw[:10]
+
+                    if ev_date_str in check_dates:
+                        for en_keys, jp_label in event_map:
+                            if any(k.lower() in title.lower() for k in en_keys):
+                                detected.append(jp_label)
+    except Exception as e:
+        print(f"[Warn] 経済カレンダー(FF)取得失敗: {e}")
+
+    return list(dict.fromkeys(detected)), fetch_ok
 
 def is_major_sq_week(target_date: datetime.date) -> bool:
     if target_date.month not in (3, 6, 9, 12):
@@ -94,27 +171,45 @@ def is_major_sq_week(target_date: datetime.date) -> bool:
     second_fri = 1 + days_to_fri + 7
     return (second_fri - 2) <= target_date.day <= second_fri
 
-def get_backtest_regime(
+def get_auto_market_regime(
     target_date: datetime.date,
     median_vol_ratio: float | None = None,
 ) -> dict[str, Any]:
     m, d = target_date.month, target_date.day
-    max_slots = BT_CONFIG["MAX_POSITIONS"]
+    reasons: list[str] = []
+    max_slots = 3
 
     if (m == 12 and 23 <= d <= 25) or (m == 1 and 4 <= d <= 5):
+        reasons.append("年末年始の薄商い・リバランス期")
         max_slots = min(max_slots, 2)
     elif m == 12 and 26 <= d <= 30:
+        reasons.append("年末最終週〜大納会（超薄商い・年越し警戒）")
         max_slots = min(max_slots, 1)
     elif (m == 4 and d >= 28) or (m == 5 and d <= 6) or (m == 8 and 11 <= d <= 16):
+        reasons.append("大型連休・お盆の薄商い期間")
         max_slots = min(max_slots, 2)
 
     if is_major_sq_week(target_date):
+        reasons.append("メジャーSQ週（乱高下警戒）")
         max_slots = min(max_slots, 2)
+
+    events, cal_ok = fetch_today_market_events(target_date)
+    if events:
+        reasons.append(f"重要イベント検知({','.join(events)})")
+        max_slots = min(max_slots, 2)
+    elif not cal_ok:
+        reasons.append("指標カレンダー取得不可(要目視確認)")
 
     if median_vol_ratio is not None and median_vol_ratio <= 0.75:
+        reasons.append(f"市場全体の出来高減少(中央値{median_vol_ratio:.2f}倍)")
         max_slots = min(max_slots, 2)
 
-    return {"max_slots": max_slots}
+    return {
+        "is_restricted": len(reasons) > 0,
+        "reason": " / ".join(reasons) if reasons else "通常相場",
+        "max_slots": max_slots,
+    }
+
 # ==============================================================================
 # backtest_rsi_period.py [Part 2 / 6]
 # ==============================================================================
