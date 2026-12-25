@@ -27,7 +27,7 @@ from bs4 import BeautifulSoup
 logging.getLogger("yfinance").setLevel(logging.CRITICAL)
 
 # ★ここを "1h" または "5m" に切り替えるだけで両方のバックテストができます
-TIMEFRAME_MODE = "1h"
+TIMEFRAME_MODE = "5m"
 
 BT_CONFIG = {
     "INITIAL_CAPITAL": 3_000_000,
