@@ -1,0 +1,17 @@
+{
+  "processed_msg_ids": [
+    "1585820652395307154"
+  ],
+  "positions": [
+    {
+      "code": "4204",
+      "entry_price": 2691.5,
+      "entry_date": "2026-12-23",
+      "mode": "M4",
+      "day5_date": "2026-12-29",
+      "day10_date": "2027-01-07",
+      "alert_triggered": false,
+      "max_high": 2712.0
+    }
+  ]
+}
