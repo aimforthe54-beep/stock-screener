@@ -1,6 +1,6 @@
 # ==============================================================================
 # screen.py [Part 1 / 8]
-# 本番用スクリーニングスクリプト（3本体制：DSC・MA25・RSI / TOPIX O2出口切替 / Discord単元上限連携）
+# 本番用スクリーニングスクリプト（新4本体制：DSC・MA25・MA5乖離・RSI / Discord上限連携）
 # ==============================================================================
 import argparse
 import csv
@@ -641,6 +641,7 @@ def calc_indicators(
         "ma25_slope_5d": ((ma25_now - ma25_5d_ago) / ma25_5d_ago) * 100 if ma25_5d_ago > 0 else 0.0,
         "had_recent_gc": had_recent_gc,
         "kairi_5": ((close_p - ma5_now) / ma5_now) * 100 if ma5_now > 0 else 0.0,
+        "kairi_5_prev": ((prev_close - ma5_prev) / ma5_prev) * 100 if ma5_prev > 0 else 0.0,
         "kairi_25": ((close_p - ma25_now) / ma25_now) * 100 if ma25_now > 0 else 0.0,
         "bb_upper_now": float(bb_upper.iloc[-1]),
         "bb_lower_now": float(bb_lower.iloc[-1]),
@@ -773,9 +774,15 @@ def check_core_pullback_strategies(
     min_rr_direct = CONFIG["MIN_RR_DIRECT"]
     matched: list[tuple[str, dict[str, Any]]] = []
 
+    no_overheat = (
+        ind["kairi_5"] < CONFIG["MAX_KAIRI_5MA"]
+        and ind["daily_gain_pct"] < CONFIG["MAX_DAILY_GAIN"]
+    )
+
     ma25 = ind["ma25_now"]
     if (
-        ind["had_recent_gc"]
+        no_overheat
+        and ind["had_recent_gc"]
         and ind["macd_now"] > 0
         and ind["macd_now"] >= ind["macd_prev"]
         and ind["low"] < ma25
@@ -792,8 +799,26 @@ def check_core_pullback_strategies(
             text = f"・{label}：{fmt_price(cl)}円({ind['unit_cost_man']:.1f}万/代{ind['turnover_oku']:.0f}億) (MA25:{fmt_price(ma25)}){tag}{guide}"
             matched.append(("ma25", {"sort": vol_sort, "code": ind["code"], "text": text, "ind": ind_copy, "sub_tags": []}))
 
+    min_k5 = min(ind["kairi_5"], ind["kairi_5_prev"])
     if (
-        ind["ma75_now"] > ind["ma75_prev"]
+        cl > ind["ma25_now"] > ind["ma75_now"]
+        and ind["ma25_now"] > ind["ma25_prev"]
+        and ind["ma75_now"] > ind["ma75_prev"]
+        and ind["rsi_now"] > 42.0
+        and cl > ind["open"]
+        and ind["is_rebound_bar"]
+        and min_k5 <= -3.0
+    ):
+        guide, rr, sl = format_trade_guide(ind, "limit", is_m4_mode=is_m4_mode)
+        if rr >= min_rr_limit:
+            ind_copy = dict(ind)
+            ind_copy["used_sl"] = sl
+            text = f"・{label}：{fmt_price(cl)}円({ind['unit_cost_man']:.1f}万/代{ind['turnover_oku']:.0f}億) (5MA乖離:{min_k5:.1f}%){tag}{guide}"
+            matched.append(("ma5", {"sort": vol_sort, "code": ind["code"], "text": text, "ind": ind_copy, "sub_tags": []}))
+
+    if (
+        no_overheat
+        and ind["ma75_now"] > ind["ma75_prev"]
         and ind["ma25_now"] > ind["ma75_now"]
         and ind["rsi_prev"] <= 42.0
         and ind["rsi_now"] > ind["rsi_prev"]
@@ -810,6 +835,7 @@ def check_core_pullback_strategies(
 
     if (
         CONFIG.get("ENABLE_BB", False)
+        and no_overheat
         and pd.notna(ind["bb_width_q30"])
         and ind["bb_width_now"] <= ind["bb_width_q30"]
         and ind["macd_now"] > ind["macd_sig_now"]
@@ -834,7 +860,7 @@ def check_core_pullback_strategies(
         for key, item in matched:
             results[key].append(item)
     else:
-        short_names = {"ma25": "MA25", "rsi": "RSI", "bb": "BB"}
+        short_names = {"ma25": "MA25", "ma5": "MA5", "rsi": "RSI", "bb": "BB"}
         top_key, top_item = matched[0]
         if len(matched) > 1:
             top_item["sub_tags"] = [short_names[k] for k, _ in matched[1:]]
@@ -880,9 +906,7 @@ def analyze_stock(
     if hit_dsc and not CONFIG["ALLOW_DUPLICATE_SIGNALS"]:
         return
 
-    if ind["kairi_5"] >= CONFIG["MAX_KAIRI_5MA"] or ind["daily_gain_pct"] >= CONFIG["MAX_DAILY_GAIN"]:
-        return
-
+    if dtc is not None and dtc > CONFIG["MAX_DAYS_TO_COVER"]:
     if dtc is not None and dtc > CONFIG["MAX_DAYS_TO_COVER"]:
         return
 
@@ -974,6 +998,7 @@ def enrich_and_save_csv(
     strategy_names = {
         "dsc": "ディープセリクラ(成行)",
         "ma25": "新MA25押し目(指値)",
+        "ma5": "MA5乖離押し目(指値)",
         "rsi": "RSI押し目(成行)",
         "bb": "BBスクイーズ(指値)",
     }
@@ -991,7 +1016,7 @@ def enrich_and_save_csv(
             url = "https://" + "kabutan.jp" + "/stock/chart?code=" + str(c)
             item["final_line"] = f"{item['text']}{sub_str}{warn} | {url}"
 
-            if key in ("ma25", "bb"):
+            if key in ("ma25", "ma5", "bb"):
                 entry_val = ind["limit_buy"]
                 tp_val = ind["tp_from_limit"]
             elif key == "dsc":
@@ -1089,7 +1114,7 @@ def send_discord_chunks(messages: list[str], dry_run: bool = False) -> None:
         post_discord_with_retry(buf.strip())
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="日本株スイングスクリーニング（3本体制・TOPIX O2出口切替搭載）")
+    parser = argparse.ArgumentParser(description="日本株スイングスクリーニング（新4本体制・Discord上限連携）")
     parser.add_argument("--dry-run", action="store_true", help="Discord送信・CSV保存を行わずコンソール出力のみ行う")
     args = parser.parse_args()
 
@@ -1119,6 +1144,7 @@ def main() -> None:
     results: dict[str, list[dict[str, Any]]] = {
         "dsc": [],
         "ma25": [],
+        "ma5": [],
         "rsi": [],
         "bb": [],
     }
@@ -1192,7 +1218,7 @@ def main() -> None:
 
     if market_stats["pre_panic_count"] >= CONFIG["PRE_PANIC_CRASH_COUNT"]:
         header_lines.append(
-            f"🚨 **【急落予兆アラート】逆POかつ25MA乖離-7%以下が{market_stats['pre_panic_count']}銘柄発生** → 押し目買い（MA25/RSI）の新規エントリー見送り推奨"
+            f"🚨 **【急落予兆アラート】逆POかつ25MA乖離-7%以下が{market_stats['pre_panic_count']}銘柄発生** → 押し目買い（MA25/MA5/RSI）の新規エントリー見送り推奨"
         )
 
     if market_stats["raw_dsc_count"] >= CONFIG["PANIC_ALERT_COUNT"]:
@@ -1208,15 +1234,16 @@ def main() -> None:
         "\n".join(header_lines),
         format_section("🥇 **1位：ディープセリクラ（成行・+7%狙い）**", results["dsc"]),
         format_section("🥈 **2位：新MA25押し目（指値・強陽線反発）**", results["ma25"]),
-        format_section("🥉 **3位：RSI押し目（成行・上限+1.5%まで）**", results["rsi"]),
+        format_section("🥉 **3位：MA5乖離押し目（指値・-3.0%以下）**", results["ma5"]),
+        format_section("4️⃣ **4位：RSI押し目（成行・上限+1.5%まで）**", results["rsi"]),
     ]
     if CONFIG.get("ENABLE_BB", False):
-        blocks.append(format_section("4️⃣ **4位：BBスクイーズ（指値）**", results["bb"]))
+        blocks.append(format_section("5️⃣ **5位：BBスクイーズ（指値）**", results["bb"]))
 
     send_discord_chunks(blocks, dry_run=args.dry_run)
     print(
         f"[{jst_now().strftime('%H:%M:%S')}] 完了: "
-        f"DSC={len(results['dsc'])} / MA25={len(results['ma25'])} / RSI={len(results['rsi'])} / BB={len(results['bb'])}"
+        f"DSC={len(results['dsc'])} / MA25={len(results['ma25'])} / MA5={len(results['ma5'])} / RSI={len(results['rsi'])}"
     )
 
 if __name__ == "__main__":
