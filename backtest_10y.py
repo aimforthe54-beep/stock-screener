@@ -1,6 +1,6 @@
 # ==============================================================================
-# backtest_s_rank_compare.py [Part 1 / 6]
-# 比較検証用：現行5戦略(M4) vs 新7戦略(+上昇トライアングル・ダブルボトム / M4)
+# backtest_s_rank_compare.py [Part 1 / 8]
+# 比較検証用：現行5戦略(M4) vs 新7戦略(+MA/RSI厳格版S級チャート / M4)
 # ※ TIMEFRAME_MODE を "1h" または "5m" に変えるだけで自動切替
 # ==============================================================================
 import datetime
@@ -47,10 +47,10 @@ BT_CONFIG = {
     "MIN_RR_LIMIT": 1.35,
     "MIN_RR_DIRECT": 1.30,
     "MIN_RR_SQUEEZE": 1.35,
-    "MIN_RR_SRANK": 1.45,          # S級パターン（上昇トライアングル・ダブルボトム）の最低RR
+    "MIN_RR_SRANK": 1.45,
     "ENABLE_SQUEEZE": True,
-    "ENABLE_ASC_TRIANGLE": True,   # S級①：上昇トライアングル
-    "ENABLE_DOUBLE_BOTTOM": True,  # S級②：ダブルボトム
+    "ENABLE_ASC_TRIANGLE": True,   # S級改①：上昇トライアングル(MA/RSI厳選)
+    "ENABLE_DOUBLE_BOTTOM": True,  # S級改②：ダブルボトム(MA/RSI厳選)
     "MAX_GAP_UP_PCT": 1.5,
     "PANIC_ALERT_COUNT": 8,
     "PRE_PANIC_CRASH_COUNT": 15,
@@ -60,20 +60,20 @@ BT_CONFIG = {
     "EXACT_TOUCH_FILL_PROB": 0.20,
 }
 
-# 時間軸モードに応じた自動設定
+# 時間軸モードに応じた自動設定（英語ラベルでグラフ文字化け防止）
 if BT_CONFIG["TIMEFRAME_MODE"] == "5m":
     BT_CONFIG["INTRADAY_PERIOD"] = "60d"
     BT_CONFIG["INTRADAY_INTERVAL"] = "5m"
     BT_CONFIG["LOOKBACK_DAYS"] = 58
     BT_CONFIG["INTRADAY_CHUNK"] = 60
-    BT_CONFIG["TF_LABEL"] = "5分足(60d)"
+    BT_CONFIG["TF_LABEL"] = "5M (60d)"
     BT_CONFIG["OUT_PNG"] = "backtest_s_rank_5m.png"
 else:
     BT_CONFIG["INTRADAY_PERIOD"] = "730d"
     BT_CONFIG["INTRADAY_INTERVAL"] = "1h"
     BT_CONFIG["LOOKBACK_DAYS"] = 730
     BT_CONFIG["INTRADAY_CHUNK"] = 200
-    BT_CONFIG["TF_LABEL"] = "1時間足(730d)"
+    BT_CONFIG["TF_LABEL"] = "1H (730d)"
     BT_CONFIG["OUT_PNG"] = "backtest_s_rank_1h.png"
 
 WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
@@ -99,10 +99,13 @@ STRATEGY_LABELS = {
     "ma5": "3位:MA5乖離押し目(指値)",
     "rsi": "4位:RSI押し目(成行)",
     "squeeze": "5位:三角保ち合い(逆指値)",
-    "asc_tri": "6位:[S級]上昇トライアングル",
-    "w_bottom": "7位:[S級]ダブルボトム",
+    "asc_tri": "6位:[S級改]上昇トライアングル",
+    "w_bottom": "7位:[S級改]ダブルボトム",
 }
-
+# ==============================================================================
+# backtest_s_rank_compare.py [Part 2 / 8]
+# Tick丸め・地合い判定・データ正規化・TOPIX M4判定マップ
+# ==============================================================================
 def round_to_tick(price: float, mode: str = "nearest") -> float:
     if price <= 0:
         return 0.0
@@ -164,10 +167,7 @@ def get_backtest_regime(
         "is_restricted": is_restricted,
         "max_slots": max_slots,
     }
-# ==============================================================================
-# backtest_s_rank_compare.py [Part 2 / 6]
-# データ正規化・TOPIX M4判定マップ・銘柄取得・日中足(1h/5m)取得
-# ==============================================================================
+
 def normalize_ohlcv_df(raw_df: pd.DataFrame) -> pd.DataFrame | None:
     if raw_df is None or raw_df.empty:
         return None
@@ -225,6 +225,10 @@ def build_topix_m4_map() -> dict[datetime.date, bool]:
         print(f"[Warn] TOPIX(1306.T)のM4判定マップ作成失敗: {e}")
     return m4_map
 
+# ==============================================================================
+# backtest_s_rank_compare.py [Part 3 / 8]
+# 銘柄取得・日中足(1h/5m)取得・約定シミュレーション(前半)
+# ==============================================================================
 def get_prime_tickers() -> dict[str, str]:
     try:
         url = f"{JPX_BASE}/markets/statistics-equities/misc/01.html"
@@ -288,10 +292,6 @@ def fetch_intraday_data(codes: list[str]) -> dict[str, pd.DataFrame]:
         time.sleep(0.5)
     return intraday_map
 
-# ==============================================================================
-# backtest_s_rank_compare.py [Part 3 / 6]
-# 日中足(1h/5m)による約定（指値・成行・逆指値ブレイク）・M4出口シミュレーション
-# ==============================================================================
 def simulate_trade_outcome_intraday(
     df_daily: pd.DataFrame,
     df_intra: pd.DataFrame | None,
@@ -324,7 +324,6 @@ def simulate_trade_outcome_intraday(
     day1_bars = sub_m[sub_m.index.date == first_day]
     if day1_bars.empty:
         return None
-
     actual_entry = None
     entry_time = None
 
@@ -452,8 +451,8 @@ def simulate_trade_outcome_intraday(
         "ret_pct": ret_pct,
     }
 # ==============================================================================
-# backtest_s_rank_compare.py [Part 4 / 6]
-# 7戦略（現行5戦略 ＋ S級：上昇トライアングル・ダブルボトム）シグナル抽出
+# backtest_s_rank_compare.py [Part 5 / 8]
+# 7戦略シグナル抽出（前半：指標計算〜既存4戦略）
 # ==============================================================================
 def extract_raw_candidates(
     code: str,
@@ -551,7 +550,6 @@ def extract_raw_candidates(
         m25_prev = float(ma25.iloc[i - 1])
         m75 = float(ma75.iloc[i])
         m75_prev = float(ma75.iloc[i - 1])
-
         is_rpo = (c_now < m5 < m25 < m75) and (m5 < m5_prev) and (m25 < m25_prev) and (m75 < m75_prev)
         kairi_25 = ((c_now - m25) / m25) * 100
         ma25_slope = ((m25 - m25_prev) / m25_prev) * 100
@@ -692,7 +690,7 @@ def extract_raw_candidates(
             ):
                 candidates.append(("squeeze", "stop", stop_buy_sq, sl_sq, rr_sq))
 
-        # 6位：[S級] 上昇トライアングル（上値水平＋下値切り上がり・逆指値）
+        # 6位：[S級改] 上昇トライアングル（MA5/MA25パーフェクトオーダー＋過熱なし＋RSI余力）
         if BT_CONFIG.get("ENABLE_ASC_TRIANGLE", True):
             h20 = float(high_20d.iloc[i])
             hf10 = float(high_first10.iloc[i])
@@ -709,17 +707,25 @@ def extract_raw_candidates(
             tp_asc = round_to_tick(stop_buy_asc + (risk_asc * 1.5), mode="ceil")
             rr_asc = (tp_asc - stop_buy_asc) / max(stop_buy_asc - sl_asc, 0.01)
 
+            ma_rsi_ok_asc = (
+                (c_now > m5 > m25 > m75)
+                and (m5 > m5_prev)
+                and (m25 > m25_prev)
+                and (float(ma25_slope_5d.iloc[i]) >= 0.3)
+                and (0.0 <= kairi_5 <= 2.5)
+                and (50.0 <= r_now <= 68.0)
+            )
+
             if (
                 flat_top
                 and rising_low
+                and ma_rsi_ok_asc
                 and (0.2 <= dist_asc <= 2.5)
-                and (m25 > m75)
-                and (c_now > m25)
                 and (rr_asc >= BT_CONFIG["MIN_RR_SRANK"])
             ):
                 candidates.append(("asc_tri", "stop", stop_buy_asc, sl_asc, rr_asc))
 
-        # 7位：[S級] ダブルボトム（二番底＋ネックライン突破待ち・逆指値）
+        # 7位：[S級改] ダブルボトム（MA5・MA25上抜け＋MA5上向き＋RSI反転余力）
         if BT_CONFIG.get("ENABLE_DOUBLE_BOTTOM", True):
             w1_low_s = low.iloc[i - 35 : i - 14]
             w2_low_s = low.iloc[i - 12 : i]
@@ -739,9 +745,20 @@ def extract_raw_candidates(
                     tp_w = round_to_tick(stop_buy_w + (risk_w * 1.5), mode="ceil")
                     rr_w = (tp_w - stop_buy_w) / max(stop_buy_w - sl_w, 0.01)
 
+                    ma_rsi_ok_w = (
+                        (c_now > m5)
+                        and (c_now > m25)
+                        and (m5 > m5_prev)
+                        and (ma25_slope >= -0.15)
+                        and (kairi_5 <= 3.5)
+                        and (45.0 <= r_now <= 65.0)
+                        and (r_now > r_prev)
+                    )
+
                     if (
                         bottoms_aligned
                         and valid_neckline
+                        and ma_rsi_ok_w
                         and (0.2 <= dist_w <= 3.0)
                         and (c_now > o_now)
                         and (rr_w >= BT_CONFIG["MIN_RR_SRANK"])
@@ -768,7 +785,7 @@ def extract_raw_candidates(
 
     return raw_signals
 # ==============================================================================
-# backtest_s_rank_compare.py [Part 5 / 7]
+# backtest_s_rank_compare.py [Part 9 / 11]
 # ポートフォリオ比較シミュレーション（現行5戦略M4 vs 新7戦略M4）
 # ==============================================================================
 def run_portfolio_simulation(
@@ -924,7 +941,7 @@ def run_portfolio_simulation(
     }
 
 # ==============================================================================
-# backtest_s_rank_compare.py [Part 6 / 7]
+# backtest_s_rank_compare.py [Part 10 / 11]
 # 比較グラフ画像生成・Discord送信
 # ==============================================================================
 def save_and_send_chart(
@@ -964,7 +981,7 @@ def save_and_send_chart(
     }
 
     ax1.plot(df_5.index, df_5["equity_man"], label="Base: 5-Strategy + M4", color="#777777", linestyle="--", linewidth=1.6)
-    ax1.plot(df_7.index, df_7["equity_man"], label="New: 7-Strategy (+S-Rank Patterns) + M4", color="#111111", linewidth=2.1)
+    ax1.plot(df_7.index, df_7["equity_man"], label="New: 7-Strategy (+MA/RSI S-Rank) + M4", color="#111111", linewidth=2.1)
     ax1.axhline(BT_CONFIG["INITIAL_CAPITAL"] / 10000.0, color="black", linestyle=":", linewidth=1.0, alpha=0.5)
 
     for st_key, mk in (("asc_tri", "^"), ("w_bottom", "D")):
@@ -975,7 +992,7 @@ def save_and_send_chart(
                 buy_dates, buy_vals, color=colors[st_key], marker=mk, s=55, zorder=6,
                 label=f"Buy {labels[st_key]}"
             )
-    ax1.set_title(f"Comparison: 5-Strategy M4 vs 7-Strategy (+S-Rank Chart Patterns) M4 [{tf_label}]", fontsize=13, fontweight="bold")
+    ax1.set_title(f"Comparison: 5-Strategy M4 vs 7-Strategy (+MA/RSI S-Rank) M4 [{tf_label}]", fontsize=13, fontweight="bold")
     ax1.set_ylabel("Equity (10k JPY)", fontsize=10)
     ax1.grid(True, linestyle="--", alpha=0.4)
     ax1.legend(loc="upper left", ncol=4, fontsize=8.5)
@@ -1015,7 +1032,7 @@ def save_and_send_chart(
             st6 = res_new7["by_strategy"].get("asc_tri", {"count": 0, "win_rate": 0.0, "pnl": 0.0})
             st7 = res_new7["by_strategy"].get("w_bottom", {"count": 0, "win_rate": 0.0, "pnl": 0.0})
             summary_msg = (
-                f"📊 **S級チャートパターン追加 比較検証 [{tf_label}]**\n"
+                f"📊 **S級改(MA/RSI厳選) 比較検証 [{tf_label}]**\n"
                 f"・基準（現行5戦略＋M4）：PF {res_base5['pf']:.2f} / 勝率 {res_base5['win_rate']:.1f}% / MDD {res_base5['max_dd_pct']:.1f}% / 最終 {res_base5['final_gross']/10000:,.1f}万円\n"
                 f"・検証（新7戦略＋M4）：**PF {res_new7['pf']:.2f} / 勝率 {res_new7['win_rate']:.1f}% / MDD {res_new7['max_dd_pct']:.1f}% / 最終 {res_new7['final_gross']/10000:,.1f}万円**\n"
                 f"　┗ 6位 上昇トライアングル：{st6['count']}回 / 勝率 {st6['win_rate']:.1f}% / {st6['pnl']/10000:+.1f}万円\n"
@@ -1034,7 +1051,7 @@ def save_and_send_chart(
             print(f"[Warn] Discord画像送信失敗: {e}")
 
 # ==============================================================================
-# backtest_s_rank_compare.py [Part 7 / 7]
+# backtest_s_rank_compare.py [Part 11 / 11]
 # サマリー出力・メイン実行
 # ==============================================================================
 def print_summary(title: str, res: dict[str, Any]) -> None:
@@ -1116,7 +1133,7 @@ def main() -> None:
     res_new7 = run_portfolio_simulation(sim_signals_m4, ALL_7_KEYS, pre_panic_by_date, dsc_count_by_date, median_vr_map)
 
     print_summary(f"基準：現行5戦略 ＋ TOPIX連動M4出口 [{tf_label}]", res_base5)
-    print_summary(f"検証：新7戦略（＋上昇トライアングル・ダブルボトム）＋ M4出口 [{tf_label}]", res_new7)
+    print_summary(f"検証：新7戦略（＋MA/RSI厳選S級チャート）＋ M4出口 [{tf_label}]", res_new7)
     save_and_send_chart(res_base5, res_new7)
 
 if __name__ == "__main__":
