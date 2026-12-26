@@ -4,7 +4,7 @@ import pandas as pd
 from bs4 import BeautifulSoup
 
 HEADERS = {"User-Agent": "Mozilla/5.0"}
-JPX_BASE = "https://jpx.co.jp"
+JPX_BASE = "https://" + "www." + "jpx.co.jp"
 
 def test_jpx_margin():
     pages = [
