@@ -7,9 +7,10 @@ HEADERS = {"User-Agent": "Mozilla/5.0"}
 JPX_BASE = "https://" + "www." + "jpx.co.jp"
 
 def test_jpx_margin():
+    # ★個別銘柄別の信用取引残高ページ（margin/06.html）
     pages = [
-        f"{JPX_BASE}/markets/statistics-equities/margin/04.html",
         f"{JPX_BASE}/markets/statistics-equities/margin/06.html",
+        f"{JPX_BASE}/markets/statistics-equities/margin/02.html",
     ]
     xls_links = []
     for p in pages:
@@ -18,6 +19,7 @@ def test_jpx_margin():
         if res.status_code != 200:
             continue
         soup = BeautifulSoup(res.text, "html.parser")
+        print("ページタイトル:", soup.title.string.strip() if soup.title else "")
         for a in soup.find_all("a", href=True):
             href = a["href"]
             if href.endswith((".xls", ".xlsx")):
@@ -40,8 +42,9 @@ def test_jpx_margin():
     print("シート一覧:", xl.sheet_names)
 
     df = xl.parse(xl.sheet_names[0], header=None)
-    print("\n--- Excel先頭10行 ---")
-    print(df.head(10).dropna(how="all"))
+    print("\n--- Excel先頭8行 ---")
+    for idx, row in df.head(8).iterrows():
+        print(f"Row {idx}:", [str(v).strip() for v in row.values[:10]])
 
     print("\n--- サンプル銘柄検索 (3391 / 2212) ---")
     for _, row in df.iterrows():
