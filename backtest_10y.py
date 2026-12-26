@@ -371,6 +371,105 @@ def simulate_trade_outcome_intraday(
     exit_date = None
     trailing_active = False
     peak_high = actual_entry
+
+# ==============================================================================
+# backtest_5strat_atr_scale.py [Part 5 / 12]
+# 約定・出口シミュレーション後半 ＆ 5戦略シグナル抽出（固定%版 & ATR連動版）
+# ==============================================================================
+    for bar_idx, (ts, bar) in enumerate(after_entry.iterrows()):
+        b_open = float(bar["Open"])
+        b_high = float(bar["High"])
+        b_low = float(bar["Low"])
+        b_close = float(bar["Close"])
+        cur_d = ts.date()
+
+        if ts > entry_time:
+            if b_open <= actual_sl:
+                exit_price, exit_date = b_open, pd.Timestamp(cur_d)
+                break
+            if not use_m4 and b_open >= actual_tp:
+                exit_price, exit_date = b_open, pd.Timestamp(cur_d)
+                break
+
+        if b_low <= actual_sl:
+            exit_price, exit_date = actual_sl, pd.Timestamp(cur_d)
+            break
+
+        if use_m4:
+            if not trailing_active and b_high >= trail_trigger:
+                trailing_active = True
+                peak_high = max(peak_high, b_high)
+                actual_sl = max(actual_sl, round_to_tick(peak_high * trail_drop_mult, mode="floor"))
+            elif trailing_active:
+                if b_high > peak_high:
+                    peak_high = b_high
+                    actual_sl = max(actual_sl, round_to_tick(peak_high * trail_drop_mult, mode="floor"))
+                if b_low <= actual_sl:
+                    exit_price, exit_date = actual_sl, pd.Timestamp(cur_d)
+                    break
+
+            is_last_bar_of_day = (
+                bar_idx == len(after_entry) - 1
+                or after_entry.index[bar_idx + 1].date() != cur_d
+            )
+            if day5_date is not None and cur_d == day5_date and is_last_bar_of_day:
+                if b_close < cut5_price:
+                    exit_price, exit_date = b_close, pd.Timestamp(cur_d)
+                    break
+        else:
+            if b_high >= actual_tp:
+                exit_price, exit_date = actual_tp, pd.Timestamp(cur_d)
+                break
+
+    if exit_price is None:
+        last_bar = after_entry.iloc[-1]
+        exit_price = float(last_bar["Close"])
+        exit_date = pd.Timestamp(after_entry.index[-1].date())
+
+    ret_pct = ((exit_price - actual_entry) / actual_entry) * 100
+    return {
+        "entry_date": pd.Timestamp(entry_time.date()),
+        "exit_date": exit_date,
+        "entry_price": actual_entry,
+        "ret_pct": ret_pct,
+    }
+
+def extract_raw_candidates(
+    code: str,
+    name: str,
+    df: pd.DataFrame,
+    universe_count_by_date: dict[Any, int],
+    pre_panic_by_date: dict[Any, int],
+    dsc_count_by_date: dict[Any, int],
+    vol_ratios_by_date: dict[Any, list[float]],
+    cutoff_date: datetime.date,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    if len(df) < 100:
+        return [], []
+
+    close = df["Close"]
+    open_p = df["Open"]
+    high = df["High"]
+    low = df["Low"]
+    vol = df["Volume"]
+
+    ma5 = close.rolling(5).mean()
+    ma20 = close.rolling(20).mean()
+    ma25 = close.rolling(25).mean()
+    ma75 = close.rolling(75).mean()
+    ma25_5d_ago = ma25.shift(5)
+    ma25_slope_5d = ((ma25 - ma25_5d_ago) / ma25_5d_ago) * 100
+    std20 = close.rolling(20).std()
+
+    bb_upper = ma20 + std20 * 2
+    bb_lower = ma20 - std20 * 2
+    bb_width = (bb_upper - bb_lower) / ma20.replace(0, float("nan"))
+    bb_width_q20 = bb_width.rolling(60).quantile(0.20)
+
+    macd = close.ewm(span=12, adjust=False).mean() - close.ewm(span=26, adjust=False).mean()
+    macd_sig = macd.ewm(span=9, adjust=False).mean()
+
+    
 # ==============================================================================
 # backtest_5strat_atr_scale.py [Part 6 / 12]
 # シグナル抽出前半（指標計算〜パターンD固定%版抽出）
