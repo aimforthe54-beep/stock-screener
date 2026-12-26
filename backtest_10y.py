@@ -47,10 +47,10 @@ BT_CONFIG = {
     "MIN_RR_LIMIT": 1.35,
     "MIN_RR_DIRECT": 1.30,
     "MIN_RR_SQUEEZE": 1.35,
-    "MIN_RR_SRANK": 1.80,          # ★高RR化：最低RR 1.80以上に引き上げ
+    "MIN_RR_SRANK": 1.80,
     "ENABLE_SQUEEZE": True,
-    "ENABLE_ASC_TRIANGLE": True,   # S級改①：高RR・上昇トライアングル
-    "ENABLE_DOUBLE_BOTTOM": True,  # S級改②：高RR・ダブルボトム
+    "ENABLE_ASC_TRIANGLE": True,
+    "ENABLE_DOUBLE_BOTTOM": True,
     "MAX_GAP_UP_PCT": 1.5,
     "PANIC_ALERT_COUNT": 8,
     "PRE_PANIC_CRASH_COUNT": 15,
@@ -60,7 +60,6 @@ BT_CONFIG = {
     "EXACT_TOUCH_FILL_PROB": 0.20,
 }
 
-# 時間軸モードに応じた自動設定
 if BT_CONFIG["TIMEFRAME_MODE"] == "5m":
     BT_CONFIG["INTRADAY_PERIOD"] = "60d"
     BT_CONFIG["INTRADAY_INTERVAL"] = "5m"
@@ -224,7 +223,6 @@ def build_topix_m4_map() -> dict[datetime.date, bool]:
     except Exception as e:
         print(f"[Warn] TOPIX(1306.T)のM4判定マップ作成失敗: {e}")
     return m4_map
-
 # ==============================================================================
 # backtest_s_rank_compare.py [Part 3 / 11]
 # 銘柄取得・日中足(1h/5m)取得・約定シミュレーション(前半)
@@ -324,6 +322,7 @@ def simulate_trade_outcome_intraday(
     day1_bars = sub_m[sub_m.index.date == first_day]
     if day1_bars.empty:
         return None
+
     actual_entry = None
     entry_time = None
 
@@ -373,7 +372,6 @@ def simulate_trade_outcome_intraday(
         actual_sl = round_to_tick(sl, mode="floor")
         trail_trigger = round_to_tick(actual_entry * 1.025, mode="ceil")
     elif strategy in ("asc_tri", "w_bottom"):
-        # ★高RR化：リスク幅の2.0倍を利確目標に設定
         risk_sr = max(actual_entry - sl, actual_entry * 0.015)
         actual_tp = round_to_tick(actual_entry + (risk_sr * 2.0), mode="ceil")
         actual_sl = round_to_tick(sl, mode="floor")
@@ -552,6 +550,8 @@ def extract_raw_candidates(
         m25_prev = float(ma25.iloc[i - 1])
         m75 = float(ma75.iloc[i])
         m75_prev = float(ma75.iloc[i - 1])
+
+
         is_rpo = (c_now < m5 < m25 < m75) and (m5 < m5_prev) and (m25 < m25_prev) and (m75 < m75_prev)
         kairi_25 = ((c_now - m25) / m25) * 100
         ma25_slope = ((m25 - m25_prev) / m25_prev) * 100
@@ -654,6 +654,7 @@ def extract_raw_candidates(
         ):
             candidates.append(("rsi", "direct", c_now, sl_direct, rr_direct))
 
+
         # 5位：汎用・三角保ち合いブレイク（逆指値）
         if BT_CONFIG.get("ENABLE_SQUEEZE", True):
             h60 = float(high_60d.iloc[i])
@@ -705,7 +706,6 @@ def extract_raw_candidates(
             stop_buy_asc = round_to_tick(h20 + 0.1, mode="ceil")
             dist_asc = ((stop_buy_asc - c_now) / c_now) * 100
 
-            # ★高RR化：MA5割れ or 最大-2.8%の浅い損切り ＋ リスク幅2.0倍TP
             sl_asc = round_to_tick(max(ll5 * 0.997, m5 * 0.995, stop_buy_asc * 0.972), mode="floor")
             risk_asc = max(stop_buy_asc - sl_asc, atr * 0.5)
             tp_asc = round_to_tick(stop_buy_asc + (risk_asc * 2.0), mode="ceil")
@@ -728,7 +728,6 @@ def extract_raw_candidates(
                 and (rr_asc >= BT_CONFIG["MIN_RR_SRANK"])
             ):
                 candidates.append(("asc_tri", "stop", stop_buy_asc, sl_asc, rr_asc))
-
         # 7位：[高RR] ダブルボトム（浅いSL＋2.0倍TP＋MA/RSI厳選）
         if BT_CONFIG.get("ENABLE_DOUBLE_BOTTOM", True):
             w1_low_s = low.iloc[i - 35 : i - 14]
@@ -745,7 +744,6 @@ def extract_raw_candidates(
                     stop_buy_w = round_to_tick(neckline + 0.1, mode="ceil")
                     dist_w = ((stop_buy_w - c_now) / c_now) * 100
 
-                    # ★高RR化：MA5割れ or 最大-3.0%の浅い損切り ＋ リスク幅2.0倍TP
                     sl_w = round_to_tick(max(b2_val * 0.995, m5 * 0.995, stop_buy_w * 0.970), mode="floor")
                     risk_w = max(stop_buy_w - sl_w, atr * 0.5)
                     tp_w = round_to_tick(stop_buy_w + (risk_w * 2.0), mode="ceil")
@@ -791,6 +789,118 @@ def extract_raw_candidates(
 
     return raw_signals
 
+# ==============================================================================
+# backtest_s_rank_compare.py [Part 9 / 11]
+# ポートフォリオ比較シミュレーション（現行5戦略M4 vs 新7戦略M4）
+# ==============================================================================
+def run_portfolio_simulation(
+    all_signals: list[dict[str, Any]],
+    allowed_strategies: tuple[str, ...],
+    pre_panic_by_date: dict[Any, int],
+    dsc_count_by_date: dict[Any, int],
+    median_vr_map: dict[datetime.date, float],
+) -> dict[str, Any]:
+    if not all_signals:
+        return {}
+
+    best_per_ticker_day: dict[tuple[str, Any], dict[str, Any]] = {}
+    for s in all_signals:
+        if s["strategy"] not in allowed_strategies:
+            continue
+        if s["strategy"] == "dsc":
+            if dsc_count_by_date.get(s["signal_date"], 0) < BT_CONFIG["PANIC_ALERT_COUNT"]:
+                continue
+        else:
+            if pre_panic_by_date.get(s["signal_date"], 0) >= BT_CONFIG["PRE_PANIC_CRASH_COUNT"]:
+                continue
+
+        k = (s["ticker"], s["signal_date"])
+        if k not in best_per_ticker_day or STRATEGY_PRIORITY[s["strategy"]] < STRATEGY_PRIORITY[best_per_ticker_day[k]["strategy"]]:
+            best_per_ticker_day[k] = s
+
+    filtered_sigs = list(best_per_ticker_day.values())
+    if not filtered_sigs:
+        return {}
+
+    sorted_sigs = sorted(
+        filtered_sigs,
+        key=lambda x: (x["entry_date"], STRATEGY_PRIORITY[x["strategy"]], -x["vol_ratio"]),
+    )
+
+    all_dates = sorted(
+        list({s["entry_date"] for s in sorted_sigs} | {s["exit_date"] for s in sorted_sigs})
+    )
+
+    sigs_by_entry: dict[Any, list[dict[str, Any]]] = {}
+    for s in sorted_sigs:
+        sigs_by_entry.setdefault(s["entry_date"], []).append(s)
+
+    cash = float(BT_CONFIG["INITIAL_CAPITAL"])
+    base_max_pos = BT_CONFIG["MAX_POSITIONS"]
+    tax_rate = BT_CONFIG["TAX_RATE"]
+
+    active_positions: list[dict[str, Any]] = []
+    executed_trades: list[dict[str, Any]] = []
+    daily_history: list[dict[str, Any]] = []
+
+    peak_equity = cash
+    max_dd_pct = 0.0
+
+    for current_date in all_dates:
+        remaining = []
+        day_pnl = {k: 0.0 for k in ALL_7_KEYS}
+        day_buys: list[str] = []
+
+        for pos in active_positions:
+            if pos["exit_date"] <= current_date:
+                gross_pnl = pos["invested"] * (pos["ret_pct"] / 100.0)
+                cash += pos["invested"] + gross_pnl
+                st = pos["strategy"]
+                day_pnl[st] += gross_pnl / 10000.0
+                executed_trades.append({**pos, "gross_pnl": gross_pnl})
+            else:
+                remaining.append(pos)
+        active_positions = remaining
+
+        if current_date in sigs_by_entry:
+            sig_d = sigs_by_entry[current_date][0]["signal_date"].date()
+            max_pos = get_backtest_regime(sig_d, median_vr_map.get(sig_d))["max_slots"]
+        else:
+            max_pos = base_max_pos
+
+        total_equity = cash + sum(p["invested"] for p in active_positions)
+        if len(active_positions) < max_pos and current_date in sigs_by_entry:
+            for sig in sigs_by_entry[current_date]:
+                if len(active_positions) >= max_pos:
+                    break
+                if any(p["code"] == sig["code"] for p in active_positions):
+                    continue
+
+                slot_budget = total_equity / base_max_pos
+                unit_cost = sig["entry_price"] * 100
+                lots = int(min(slot_budget, cash) // unit_cost)
+                if lots >= 1:
+                    invested = lots * unit_cost
+                    cash -= invested
+                    day_buys.append(sig["strategy"])
+                    active_positions.append({**sig, "lots": lots, "invested": invested})
+
+        current_equity = cash + sum(p["invested"] for p in active_positions)
+        if current_equity > peak_equity:
+            peak_equity = current_equity
+        dd = ((current_equity - peak_equity) / peak_equity) * 100
+        if dd < max_dd_pct:
+            max_dd_pct = dd
+
+        row_dict: dict[str, Any] = {
+            "date": current_date,
+            "equity_man": current_equity / 10000.0,
+            "dd_pct": dd,
+            "buys": day_buys,
+        }
+        for k in ALL_7_KEYS:
+            row_dict[f"pnl_{k}"] = day_pnl[k]
+        daily_history.append(row_dict)
     for pos in active_positions:
         gross_pnl = pos["invested"] * (pos["ret_pct"] / 100.0)
         cash += pos["invested"] + gross_pnl
