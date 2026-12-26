@@ -33,7 +33,7 @@ logging.getLogger("yfinance").setLevel(logging.CRITICAL)
 
 BT_CONFIG = {
     # ★ここを "1h"（730日・1時間足） または "5m"（60日・5分足） に変えるだけで自動切替
-    "TIMEFRAME_MODE": "1h",
+    "TIMEFRAME_MODE": "5m",
 
     "INITIAL_CAPITAL": 3_000_000,
     "MAX_POSITIONS": 3,
