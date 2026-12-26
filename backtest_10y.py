@@ -1,6 +1,6 @@
 # ==============================================================================
-# backtest_5strat_atr_scale.py [Part 1 / 12]
-# 比較検証：厳選5戦略(固定%版: パターンD) vs 厳選5戦略(ATRボラ連動スケーリング版)
+# backtest_5strat_size_split.py [Part 1 / 12]
+# 比較検証：厳選5戦略(一括版: パターンD) vs 厳選5戦略(単元株30万円2区分版)
 # ==============================================================================
 import datetime
 import io
@@ -38,19 +38,17 @@ BT_CONFIG = {
     "MAX_BUDGET": 1_000_000,
     "UNIVERSE_MIN_TURNOVER_20D": 500_000_000,# 全市場急落率の分母用（プライム流動性基準：5億円固定）
     "MIN_TURNOVER_MULT": 500,                # 全体最低売買代金 ＝ 1枠注文金額 × 500倍（5億円）
+    "HIGH_UNIT_COST_SPLIT": 300_000,         # 単元株金額の境界線（30万円＝株価3,000円以上）
     "DSC_MIN_VOL_MULT": 300,                 # セリクラ最低20日出来高 ＝ 買付予定株数 × 300倍
-    "MIN_RR_LIMIT": 1.35,                    # パターンD採用値
+    "MIN_RR_LIMIT": 1.35,
     "MIN_RR_DIRECT": 1.30,
     "MIN_RR_SQUEEZE": 1.35,
-    "BASE_ATR_PCT": 2.2,                     # プライム平均日次ボラ基準（2.2%）
-    "ATR_SCALE_MIN": 0.65,                   # 大型低ボラ株の下限倍率
-    "ATR_SCALE_MAX": 1.60,                   # 小型高ボラ株の上限倍率
     "MAX_KAIRI_5MA": 5.0,
     "MAX_DAILY_GAIN": 3.5,
     "MAX_DROP_30D_HIGH": -10.0,
     "MAX_GAP_UP_PCT": 1.5,
     "PANIC_ALERT_PCT": 1.0,                  # セリクラ警報：全市場1.0%以上でDSC解禁
-    "PRE_PANIC_CRASH_PCT": 2.5,              # 暴落警戒モード：全市場2.5%以上で新規買い停止（パターンD）
+    "PRE_PANIC_CRASH_PCT": 2.5,              # 暴落警戒モード：全市場2.5%以上で新規買い停止
     "MAX_HOLD_DAYS": 10,
     "TAX_RATE": 0.20315,
     "CHUNK_SIZE": 500,
@@ -63,14 +61,14 @@ if BT_CONFIG["TIMEFRAME_MODE"] == "5m":
     BT_CONFIG["LOOKBACK_DAYS"] = 58
     BT_CONFIG["INTRADAY_CHUNK"] = 60
     BT_CONFIG["TF_LABEL"] = "5M (60d)"
-    BT_CONFIG["OUT_PNG"] = "backtest_5strat_atr_5m.png"
+    BT_CONFIG["OUT_PNG"] = "backtest_5strat_unit_split_5m.png"
 else:
     BT_CONFIG["INTRADAY_PERIOD"] = "730d"
     BT_CONFIG["INTRADAY_INTERVAL"] = "1h"
     BT_CONFIG["LOOKBACK_DAYS"] = 730
     BT_CONFIG["INTRADAY_CHUNK"] = 200
     BT_CONFIG["TF_LABEL"] = "1H (730d)"
-    BT_CONFIG["OUT_PNG"] = "backtest_5strat_atr_1h.png"
+    BT_CONFIG["OUT_PNG"] = "backtest_5strat_unit_split_1h.png"
 
 WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
 HEADERS = {"User-Agent": "Mozilla/5.0"}
@@ -86,7 +84,7 @@ STRATEGY_LABELS = {
     "squeeze": "5位:三角保ち合い(逆指値)",
 }
 # ==============================================================================
-# backtest_5strat_atr_scale.py [Part 2 / 12]
+# backtest_5strat_size_split.py [Part 2 / 12]
 # Tick丸め・地合い判定・データ正規化
 # ==============================================================================
 def round_to_tick(price: float, mode: str = "nearest") -> float:
@@ -176,7 +174,7 @@ def normalize_ohlcv_df(raw_df: pd.DataFrame) -> pd.DataFrame | None:
     df["Volume"] = df["Volume"].fillna(0.0)
     return df if not df.empty else None
 # ==============================================================================
-# backtest_5strat_atr_scale.py [Part 3 / 12]
+# backtest_5strat_size_split.py [Part 3 / 12]
 # TOPIX判定マップ・東証プライム銘柄リスト・日中足データ取得
 # ==============================================================================
 def build_topix_m4_map() -> dict[datetime.date, bool]:
@@ -270,8 +268,8 @@ def fetch_intraday_data(codes: list[str]) -> dict[str, pd.DataFrame]:
         time.sleep(0.5)
     return intraday_map
 # ==============================================================================
-# backtest_5strat_atr_scale.py [Part 4 / 12]
-# 約定・出口シミュレーション（ATRスケーリング対応・前半）
+# backtest_5strat_size_split.py [Part 4 / 12]
+# 約定・出口シミュレーション（単元株30万円2区分対応・前半）
 # ==============================================================================
 def simulate_trade_outcome_intraday(
     df_daily: pd.DataFrame,
@@ -282,8 +280,8 @@ def simulate_trade_outcome_intraday(
     c_now: float,
     limit_buy: float,
     sl: float,
-    atr_scale: float,
-    use_atr_scale: bool,
+    is_high_unit: bool,
+    use_split: bool,
     use_m4: bool,
     rng: np.random.Generator,
 ) -> dict[str, Any] | None:
@@ -309,7 +307,7 @@ def simulate_trade_outcome_intraday(
         return None
     actual_entry = None
     entry_time = None
-    sc = atr_scale if use_atr_scale else 1.0
+    hi_unit_mode = use_split and is_high_unit
 
     for ts, bar in day1_bars.iterrows():
         b_open = float(bar["Open"])
@@ -329,7 +327,7 @@ def simulate_trade_outcome_intraday(
                     entry_time = ts
                     break
         elif mode == "stop":
-            max_stop_open = round_to_tick(limit_buy * (1.0 + 0.03 * sc), mode="floor")
+            max_stop_open = round_to_tick(limit_buy * (1.025 if hi_unit_mode else 1.03), mode="floor")
             if b_open <= sl or b_open > max_stop_open:
                 return None
             if b_high >= limit_buy:
@@ -337,7 +335,8 @@ def simulate_trade_outcome_intraday(
                 entry_time = ts
                 break
         else:
-            max_allowed_open = round_to_tick(c_now * (1.0 + (BT_CONFIG["MAX_GAP_UP_PCT"] * sc) / 100.0), mode="floor")
+            gap_pct = 1.2 if hi_unit_mode else BT_CONFIG["MAX_GAP_UP_PCT"]
+            max_allowed_open = round_to_tick(c_now * (1.0 + gap_pct / 100.0), mode="floor")
             if b_open <= sl or b_open > max_allowed_open:
                 return None
             actual_entry = round_to_tick(b_open, mode="nearest")
@@ -348,21 +347,23 @@ def simulate_trade_outcome_intraday(
         return None
 
     if strategy == "dsc":
-        actual_tp = round_to_tick(actual_entry * (1.0 + 0.07 * sc), mode="ceil")
-        actual_sl = round_to_tick(min(sl, actual_entry * (1.0 - 0.05 * sc)), mode="floor")
+        actual_tp = round_to_tick(actual_entry * 1.07, mode="ceil")
+        actual_sl = round_to_tick(min(sl, actual_entry * 0.95), mode="floor")
         trail_trigger = actual_tp
     elif strategy == "squeeze":
-        risk_sq = max(actual_entry - sl, actual_entry * 0.02 * sc)
+        risk_sq = max(actual_entry - sl, actual_entry * 0.02)
         actual_tp = round_to_tick(actual_entry + (risk_sq * 1.6), mode="ceil")
         actual_sl = round_to_tick(sl, mode="floor")
-        trail_trigger = round_to_tick(actual_entry * (1.0 + 0.025 * sc), mode="ceil")
+        trail_trigger = round_to_tick(actual_entry * (1.020 if hi_unit_mode else 1.025), mode="ceil")
     else:
-        actual_tp = round_to_tick(actual_entry * (1.0 + 0.03 * sc), mode="ceil")
-        actual_sl = round_to_tick(min(sl, actual_entry * (1.0 - 0.018 * sc)), mode="floor")
-        trail_trigger = round_to_tick(actual_entry * (1.0 + 0.025 * sc), mode="ceil")
+        tp_mult = 1.025 if hi_unit_mode else 1.030
+        sl_cap = 0.985 if hi_unit_mode else 0.982
+        actual_tp = round_to_tick(actual_entry * tp_mult, mode="ceil")
+        actual_sl = round_to_tick(min(sl, actual_entry * sl_cap), mode="floor")
+        trail_trigger = round_to_tick(actual_entry * (1.020 if hi_unit_mode else 1.025), mode="ceil")
 
-    trail_drop_mult = 1.0 - (0.010 * sc)
-    cut5_price = round_to_tick(actual_entry * (1.0 + 0.005 * sc), mode="ceil")
+    trail_drop_mult = 0.992 if hi_unit_mode else 0.990
+    cut5_price = round_to_tick(actual_entry * (1.004 if hi_unit_mode else 1.005), mode="ceil")
     after_entry = sub_m.loc[sub_m.index >= entry_time]
     hold_dates = sorted(list({ts.date() for ts in after_entry.index}))
     day5_date = hold_dates[4] if len(hold_dates) >= 5 else None
@@ -371,10 +372,9 @@ def simulate_trade_outcome_intraday(
     exit_date = None
     trailing_active = False
     peak_high = actual_entry
-
 # ==============================================================================
-# backtest_5strat_atr_scale.py [Part 5 / 12]
-# 約定・出口シミュレーション後半 ＆ 5戦略シグナル抽出（固定%版 & ATR連動版）
+# backtest_5strat_size_split.py [Part 5 / 12]
+# 約定・出口シミュレーション後半 ＆ 5戦略シグナル抽出（単元株30万円2区分対応）
 # ==============================================================================
     for bar_idx, (ts, bar) in enumerate(after_entry.iterrows()):
         b_open = float(bar["Open"])
@@ -468,11 +468,9 @@ def extract_raw_candidates(
 
     macd = close.ewm(span=12, adjust=False).mean() - close.ewm(span=26, adjust=False).mean()
     macd_sig = macd.ewm(span=9, adjust=False).mean()
-
-    
 # ==============================================================================
-# backtest_5strat_atr_scale.py [Part 6 / 12]
-# シグナル抽出前半（指標計算〜パターンD固定%版抽出）
+# backtest_5strat_size_split.py [Part 6 / 12]
+# シグナル抽出前半（指標計算〜ループ準備）
 # ==============================================================================
     vol_20d = vol.rolling(20).mean()
     vol_spike_3d = vol.rolling(3).max() / vol_20d.replace(0, float("nan"))
@@ -500,8 +498,8 @@ def extract_raw_candidates(
     recent_high_10d = high.rolling(10).max()
     recent_low_10d = low.rolling(10).min()
 
-    fixed_signals = []
-    atr_signals = []
+    base_signals = []
+    split_signals = []
     dates = df.index
     n = len(df)
     short_code = code.replace(".T", "")
@@ -561,13 +559,11 @@ def extract_raw_candidates(
         if unit_cost > base_budget or t_20 < base_budget * BT_CONFIG["MIN_TURNOVER_MULT"]:
             continue
 
+        is_high_unit = unit_cost >= BT_CONFIG["HIGH_UNIT_COST_SPLIT"]
         atr = float(atr14.iloc[i])
-        atr_pct = (atr / c_now) * 100.0 if c_now > 0 else BT_CONFIG["BASE_ATR_PCT"]
-        raw_scale = atr_pct / BT_CONFIG["BASE_ATR_PCT"]
-        sc = min(max(raw_scale, BT_CONFIG["ATR_SCALE_MIN"]), BT_CONFIG["ATR_SCALE_MAX"])
 # ==============================================================================
-# backtest_5strat_atr_scale.py [Part 7 / 12]
-# シグナル抽出中盤（固定%版 1位〜5位条件）
+# backtest_5strat_size_split.py [Part 7 / 12]
+# シグナル抽出中盤（一括ベース版 1位〜5位条件）
 # ==============================================================================
         daily_gain = ((c_now - c_prev) / c_prev) * 100 if c_prev > 0 else 0.0
         kairi_5 = ((c_now - m5) / m5) * 100 if m5 > 0 else 99.0
@@ -595,7 +591,7 @@ def extract_raw_candidates(
         dist_break = ((stop_buy_sq - c_now) / c_now) * 100
         sl_support = float(recent_low_3d.iloc[i]) * 0.997
 
-        # --- ① 固定%版（パターンD） ---
+        # --- ① 一括ベース版（パターンD） ---
         raw_limit = c_now - (atr * 0.35)
         limit_buy = round_to_tick(min(max(raw_limit, c_now * 0.985), c_now * 0.994), mode="floor")
         tp_limit = round_to_tick(limit_buy * 1.03, mode="ceil")
@@ -609,16 +605,16 @@ def extract_raw_candidates(
         rr_direct = (tp_direct - c_now) / max(c_now - sl_direct, 0.01)
         rr_dsc = (tp_dsc - c_now) / max(c_now - sl_dsc, 0.01)
 
-        cands_fix: list[tuple[str, str, float, float, float]] = []
+        cands_base: list[tuple[str, str, float, float, float]] = []
         if is_dsc_hit:
-            cands_fix.append(("dsc", "direct", c_now, sl_dsc, rr_dsc))
-        no_oh_fix = (daily_gain < BT_CONFIG["MAX_DAILY_GAIN"]) and (kairi_5 < BT_CONFIG["MAX_KAIRI_5MA"])
-        if no_oh_fix and had_recent_gc and macd_now > 0 and macd_now >= macd_prev and l_now < m25 and c_now >= m25 and is_strong_bull_ma25 and is_rebound and float(ma25_slope_5d.iloc[i]) >= -0.1 and m25 > m75 and rr_limit >= BT_CONFIG["MIN_RR_LIMIT"]:
-            cands_fix.append(("ma25", "limit", limit_buy, sl_limit, rr_limit))
+            cands_base.append(("dsc", "direct", c_now, sl_dsc, rr_dsc))
+        no_oh_base = (daily_gain < BT_CONFIG["MAX_DAILY_GAIN"]) and (kairi_5 < BT_CONFIG["MAX_KAIRI_5MA"])
+        if no_oh_base and had_recent_gc and macd_now > 0 and macd_now >= macd_prev and l_now < m25 and c_now >= m25 and is_strong_bull_ma25 and is_rebound and float(ma25_slope_5d.iloc[i]) >= -0.1 and m25 > m75 and rr_limit >= BT_CONFIG["MIN_RR_LIMIT"]:
+            cands_base.append(("ma25", "limit", limit_buy, sl_limit, rr_limit))
         if c_now > m25 > m75 and m25 > m25_prev and m75 > m75_prev and r_now > 42.0 and c_now > o_now and c_now > c_prev and is_rebound and min_k5 <= -3.0 and rr_limit >= BT_CONFIG["MIN_RR_LIMIT"]:
-            cands_fix.append(("ma5", "limit", limit_buy, sl_limit, rr_limit))
-        if no_oh_fix and m75 > m75_prev and m25 > m75 and r_prev <= 42.0 and r_now > r_prev and drop_from_30d >= BT_CONFIG["MAX_DROP_30D_HIGH"] and c_now > o_now and is_rebound and rr_direct >= BT_CONFIG["MIN_RR_DIRECT"]:
-            cands_fix.append(("rsi", "direct", c_now, sl_direct, rr_direct))
+            cands_base.append(("ma5", "limit", limit_buy, sl_limit, rr_limit))
+        if no_oh_base and m75 > m75_prev and m25 > m75 and r_prev <= 42.0 and r_now > r_prev and drop_from_30d >= BT_CONFIG["MAX_DROP_30D_HIGH"] and c_now > o_now and is_rebound and rr_direct >= BT_CONFIG["MIN_RR_DIRECT"]:
+            cands_base.append(("rsi", "direct", c_now, sl_direct, rr_direct))
 
         raw_sl_sq = max(float(recent_low_10d.iloc[i]) * 0.998, stop_buy_sq - (atr * 1.5))
         sl_sq = round_to_tick(min(max(raw_sl_sq, stop_buy_sq * 0.94), stop_buy_sq * 0.975), mode="floor")
@@ -626,59 +622,60 @@ def extract_raw_candidates(
         tp_sq = round_to_tick(stop_buy_sq + (risk_sq * 1.6), mode="ceil")
         rr_sq = (tp_sq - stop_buy_sq) / max(stop_buy_sq - sl_sq, 0.01)
         if pd.notna(bw_q20) and (-50.0 <= drop_60d <= -15.0) and (bw_now <= bw_q20) and (contraction <= 0.55) and (-3.0 <= kairi_25 <= 3.0) and (float(ma25_slope_5d.iloc[i]) >= -1.5) and (vol_dry <= 0.40) and (macd_now > float(macd_sig.iloc[i])) and (0.2 <= dist_break <= 3.5) and (rr_sq >= BT_CONFIG["MIN_RR_SQUEEZE"]):
-            cands_fix.append(("squeeze", "stop", stop_buy_sq, sl_sq, rr_sq))
+            cands_base.append(("squeeze", "stop", stop_buy_sq, sl_sq, rr_sq))
 
-        for st_key, mode, lb, sl_p, rr_val in sorted(cands_fix, key=lambda x: STRATEGY_PRIORITY[x[0]]):
-            fixed_signals.append({"ticker": code, "code": short_code, "name": name, "strategy": st_key, "signal_date": d_key, "sig_idx": i, "mode": mode, "c_now": c_now, "limit_buy": lb, "sl": sl_p, "rr": rr_val, "vol_ratio": vol_ratio, "atr_scale": sc})
+        for st_key, mode, lb, sl_p, rr_val in sorted(cands_base, key=lambda x: STRATEGY_PRIORITY[x[0]]):
+            base_signals.append({"ticker": code, "code": short_code, "name": name, "strategy": st_key, "signal_date": d_key, "sig_idx": i, "mode": mode, "c_now": c_now, "limit_buy": lb, "sl": sl_p, "rr": rr_val, "vol_ratio": vol_ratio, "is_high_unit": is_high_unit})
+
 # ==============================================================================
-# backtest_5strat_atr_scale.py [Part 8 / 12]
-# シグナル抽出後半（ATRスケーリング版 1位〜5位条件）
+# backtest_5strat_size_split.py [Part 8 / 12]
+# シグナル抽出後半（単元株30万円2区分版 1位〜5位条件）
 # ==============================================================================
-        # --- ② ATRスケーリング版（大型は浅く手堅く・小型は深く大きく） ---
-        lim_a = round_to_tick(min(max(c_now - (atr * 0.35), c_now * (1.0 - 0.015 * sc)), c_now * (1.0 - 0.006 * sc)), mode="floor")
-        tp_lim_a = round_to_tick(lim_a * (1.0 + 0.03 * sc), mode="ceil")
-        tp_dir_a = round_to_tick(c_now * (1.0 + 0.03 * sc), mode="ceil")
-        tp_dsc_a = round_to_tick(c_now * (1.0 + 0.07 * sc), mode="ceil")
+        # --- ② 単元株30万円2区分版（30万以上は浅め押し・+2.5%利確、30万未満は従来通り） ---
+        if is_high_unit:
+            lim_s = round_to_tick(min(max(c_now - (atr * 0.30), c_now * 0.988), c_now * 0.995), mode="floor")
+            tp_lim_s = round_to_tick(lim_s * 1.025, mode="ceil")
+            tp_dir_s = round_to_tick(c_now * 1.025, mode="ceil")
+            sl_dir_s = round_to_tick(max(min(max(sl_support, c_now - atr * 1.3), c_now * 0.985), c_now * 0.95), mode="floor")
+            sl_lim_s = round_to_tick(max(min(max(sl_support, lim_s - atr * 1.1), lim_s * 0.985), lim_s * 0.955), mode="floor")
+            k5_thresh_s = -2.2
+            drop30_thresh_s = -8.5
+            oh_gain_s, oh_k5_s = 3.0, 4.2
+        else:
+            lim_s, tp_lim_s, tp_dir_s = limit_buy, tp_limit, tp_direct
+            sl_dir_s, sl_lim_s = sl_direct, sl_limit
+            k5_thresh_s = -3.0
+            drop30_thresh_s = BT_CONFIG["MAX_DROP_30D_HIGH"]
+            oh_gain_s, oh_k5_s = BT_CONFIG["MAX_DAILY_GAIN"], BT_CONFIG["MAX_KAIRI_5MA"]
 
-        sl_dir_a = round_to_tick(max(min(max(sl_support, c_now - atr * 1.5), c_now * (1.0 - 0.018 * sc)), c_now * (1.0 - 0.06 * sc)), mode="floor")
-        sl_lim_a = round_to_tick(max(min(max(sl_support, lim_a - atr * 1.2), lim_a * (1.0 - 0.018 * sc)), lim_a * (1.0 - 0.055 * sc)), mode="floor")
-        sl_dsc_a = round_to_tick(min(max(sl_support, c_now * (1.0 - 0.08 * sc)), c_now * (1.0 - 0.05 * sc)), mode="floor")
+        rr_lim_s = (tp_lim_s - lim_s) / max(lim_s - sl_lim_s, 0.01)
+        rr_dir_s = (tp_dir_s - c_now) / max(c_now - sl_dir_s, 0.01)
 
-        rr_lim_a = (tp_lim_a - lim_a) / max(lim_a - sl_lim_a, 0.01)
-        rr_dir_a = (tp_dir_a - c_now) / max(c_now - sl_dir_a, 0.01)
-        rr_dsc_a = (tp_dsc_a - c_now) / max(c_now - sl_dsc_a, 0.01)
-
-        cands_atr: list[tuple[str, str, float, float, float]] = []
+        cands_split: list[tuple[str, str, float, float, float]] = []
         if is_dsc_hit:
-            cands_atr.append(("dsc", "direct", c_now, sl_dsc_a, rr_dsc_a))
+            cands_split.append(("dsc", "direct", c_now, sl_dsc, rr_dsc))
 
-        no_oh_atr = (daily_gain < BT_CONFIG["MAX_DAILY_GAIN"] * sc) and (kairi_5 < BT_CONFIG["MAX_KAIRI_5MA"] * sc)
-        if no_oh_atr and had_recent_gc and macd_now > 0 and macd_now >= macd_prev and l_now < m25 and c_now >= m25 and is_strong_bull_ma25 and is_rebound and float(ma25_slope_5d.iloc[i]) >= -0.1 and m25 > m75 and rr_lim_a >= BT_CONFIG["MIN_RR_LIMIT"]:
-            cands_atr.append(("ma25", "limit", lim_a, sl_lim_a, rr_lim_a))
+        no_oh_s = (daily_gain < oh_gain_s) and (kairi_5 < oh_k5_s)
+        if no_oh_s and had_recent_gc and macd_now > 0 and macd_now >= macd_prev and l_now < m25 and c_now >= m25 and is_strong_bull_ma25 and is_rebound and float(ma25_slope_5d.iloc[i]) >= -0.1 and m25 > m75 and rr_lim_s >= BT_CONFIG["MIN_RR_LIMIT"]:
+            cands_split.append(("ma25", "limit", lim_s, sl_lim_s, rr_lim_s))
 
-        k5_thresh_atr = -3.0 * sc
-        if c_now > m25 > m75 and m25 > m25_prev and m75 > m75_prev and r_now > 42.0 and c_now > o_now and c_now > c_prev and is_rebound and min_k5 <= k5_thresh_atr and rr_lim_a >= BT_CONFIG["MIN_RR_LIMIT"]:
-            cands_atr.append(("ma5", "limit", lim_a, sl_lim_a, rr_lim_a))
+        if c_now > m25 > m75 and m25 > m25_prev and m75 > m75_prev and r_now > 42.0 and c_now > o_now and c_now > c_prev and is_rebound and min_k5 <= k5_thresh_s and rr_lim_s >= BT_CONFIG["MIN_RR_LIMIT"]:
+            cands_split.append(("ma5", "limit", lim_s, sl_lim_s, rr_lim_s))
 
-        drop30_thresh_atr = BT_CONFIG["MAX_DROP_30D_HIGH"] * sc
-        if no_oh_atr and m75 > m75_prev and m25 > m75 and r_prev <= 42.0 and r_now > r_prev and drop_from_30d >= drop30_thresh_atr and c_now > o_now and is_rebound and rr_dir_a >= BT_CONFIG["MIN_RR_DIRECT"]:
-            cands_atr.append(("rsi", "direct", c_now, sl_dir_a, rr_dir_a))
+        if no_oh_s and m75 > m75_prev and m25 > m75 and r_prev <= 42.0 and r_now > r_prev and drop_from_30d >= drop30_thresh_s and c_now > o_now and is_rebound and rr_dir_s >= BT_CONFIG["MIN_RR_DIRECT"]:
+            cands_split.append(("rsi", "direct", c_now, sl_dir_s, rr_dir_s))
 
-        raw_sl_sq_a = max(float(recent_low_10d.iloc[i]) * 0.998, stop_buy_sq - (atr * 1.5))
-        sl_sq_a = round_to_tick(min(max(raw_sl_sq_a, stop_buy_sq * (1.0 - 0.06 * sc)), stop_buy_sq * (1.0 - 0.025 * sc)), mode="floor")
-        risk_sq_a = max(stop_buy_sq - sl_sq_a, atr * 0.5)
-        tp_sq_a = round_to_tick(stop_buy_sq + (risk_sq_a * 1.6), mode="ceil")
-        rr_sq_a = (tp_sq_a - stop_buy_sq) / max(stop_buy_sq - sl_sq_a, 0.01)
-        if pd.notna(bw_q20) and (-50.0 <= drop_60d <= -15.0) and (bw_now <= bw_q20) and (contraction <= 0.55) and (-3.0 * sc <= kairi_25 <= 3.0 * sc) and (float(ma25_slope_5d.iloc[i]) >= -1.5) and (vol_dry <= 0.40) and (macd_now > float(macd_sig.iloc[i])) and (0.2 <= dist_break <= 3.5 * sc) and (rr_sq_a >= BT_CONFIG["MIN_RR_SQUEEZE"]):
-            cands_atr.append(("squeeze", "stop", stop_buy_sq, sl_sq_a, rr_sq_a))
+        if pd.notna(bw_q20) and (-50.0 <= drop_60d <= -15.0) and (bw_now <= bw_q20) and (contraction <= 0.55) and (-3.0 <= kairi_25 <= 3.0) and (float(ma25_slope_5d.iloc[i]) >= -1.5) and (vol_dry <= 0.40) and (macd_now > float(macd_sig.iloc[i])) and (0.2 <= dist_break <= 3.5) and (rr_sq >= BT_CONFIG["MIN_RR_SQUEEZE"]):
+            cands_split.append(("squeeze", "stop", stop_buy_sq, sl_sq, rr_sq))
 
-        for st_key, mode, lb, sl_p, rr_val in sorted(cands_atr, key=lambda x: STRATEGY_PRIORITY[x[0]]):
-            atr_signals.append({"ticker": code, "code": short_code, "name": name, "strategy": st_key, "signal_date": d_key, "sig_idx": i, "mode": mode, "c_now": c_now, "limit_buy": lb, "sl": sl_p, "rr": rr_val, "vol_ratio": vol_ratio, "atr_scale": sc})
+        for st_key, mode, lb, sl_p, rr_val in sorted(cands_split, key=lambda x: STRATEGY_PRIORITY[x[0]]):
+            split_signals.append({"ticker": code, "code": short_code, "name": name, "strategy": st_key, "signal_date": d_key, "sig_idx": i, "mode": mode, "c_now": c_now, "limit_buy": lb, "sl": sl_p, "rr": rr_val, "vol_ratio": vol_ratio, "is_high_unit": is_high_unit})
 
-    return fixed_signals, atr_signals
+    return base_signals, split_signals
+
 # ==============================================================================
-# backtest_5strat_atr_scale.py [Part 9 / 12]
-# ポートフォリオ比較シミュレーション（固定%版 vs ATR連動版・前半）
+# backtest_5strat_size_split.py [Part 9 / 12]
+# ポートフォリオ比較シミュレーション（前半）
 # ==============================================================================
 def run_portfolio_simulation(
     all_signals: list[dict[str, Any]],
@@ -778,8 +775,8 @@ def run_portfolio_simulation(
                     active_positions.append({**sig, "lots": lots, "invested": invested})
 
 # ==============================================================================
-# backtest_5strat_atr_scale.py [Part 10 / 12]
-# ポートフォリオ比較シミュレーション後半（成績集計）
+# backtest_5strat_size_split.py [Part 10 / 12]
+# ポートフォリオ比較シミュレーション（後半：成績集計）
 # ==============================================================================
         current_equity = cash + sum(p["invested"] for p in active_positions)
         if current_equity > peak_equity:
@@ -842,55 +839,55 @@ def run_portfolio_simulation(
     }
 
 # ==============================================================================
-# backtest_5strat_atr_scale.py [Part 11 / 12]
+# backtest_5strat_size_split.py [Part 11 / 12]
 # 比較グラフ画像生成・Discord送信
 # ==============================================================================
 def save_and_send_chart(
-    res_fix: dict[str, Any],
-    res_atr: dict[str, Any],
+    res_base: dict[str, Any],
+    res_split: dict[str, Any],
 ) -> None:
-    if not res_fix.get("history") or not res_atr.get("history"):
+    if not res_base.get("history") or not res_split.get("history"):
         return
 
     filename = BT_CONFIG["OUT_PNG"]
     tf_label = BT_CONFIG["TF_LABEL"]
 
-    df_fix = pd.DataFrame(res_fix["history"]).set_index("date")
-    df_atr = pd.DataFrame(res_atr["history"]).set_index("date")
+    df_b = pd.DataFrame(res_base["history"]).set_index("date")
+    df_s = pd.DataFrame(res_split["history"]).set_index("date")
 
     fig, (ax1, ax2, ax3) = plt.subplots(
         3, 1, figsize=(14, 10.5), sharex=True, gridspec_kw={"height_ratios": [3, 1.3, 2.2]}
     )
 
-    ax1.plot(df_fix.index, df_fix["equity_man"], label="Base: 5-Strat Fixed% (Pattern D)", color="#6B7280", linestyle="--", linewidth=1.6)
-    ax1.plot(df_atr.index, df_atr["equity_man"], label="New: 5-Strat ATR-Scaled (Approach A)", color="#111827", linewidth=2.1)
+    ax1.plot(df_b.index, df_b["equity_man"], label="Base: 5-Strat Unified (Pattern D)", color="#6B7280", linestyle="--", linewidth=1.6)
+    ax1.plot(df_s.index, df_s["equity_man"], label="New: 5-Strat Unit-Cost 300k Split", color="#111827", linewidth=2.1)
     ax1.axhline(BT_CONFIG["INITIAL_CAPITAL"] / 10000.0, color="black", linestyle=":", linewidth=1.0, alpha=0.5)
-    ax1.set_title(f"Comparison: 5-Strategy Fixed% (D) vs ATR-Scaled (Approach A) [{tf_label}]", fontsize=13, fontweight="bold")
+    ax1.set_title(f"Comparison: 5-Strategy Unified (D) vs Unit-Cost 300k Split [{tf_label}]", fontsize=13, fontweight="bold")
     ax1.set_ylabel("Equity (10k JPY)", fontsize=10)
     ax1.grid(True, linestyle="--", alpha=0.4)
     ax1.legend(loc="upper left", ncol=2, fontsize=9.5)
 
-    ax2.fill_between(df_fix.index, df_fix["dd_pct"], 0, color="#888888", alpha=0.22, label="Fixed% (D) DD (%)")
-    ax2.plot(df_atr.index, df_atr["dd_pct"], color="#DC2626", linewidth=1.4, label="ATR-Scaled (A) DD (%)")
+    ax2.fill_between(df_b.index, df_b["dd_pct"], 0, color="#888888", alpha=0.22, label="Unified (D) DD (%)")
+    ax2.plot(df_s.index, df_s["dd_pct"], color="#DC2626", linewidth=1.4, label="Unit-Split DD (%)")
     ax2.set_ylabel("DD (%)", fontsize=10)
     ax2.grid(True, linestyle="--", alpha=0.4)
     ax2.legend(loc="lower left", fontsize=8.5)
 
     colors = {"dsc": "#d62728", "ma25": "#1f77b4", "ma5": "#9467bd", "rsi": "#2ca02c", "squeeze": "#ff7f0e"}
     labels = {"dsc": "1:DSC", "ma25": "2:MA25", "ma5": "3:MA5", "rsi": "4:RSI", "squeeze": "5:SQUEEZE"}
-    pos_bottom = np.zeros(len(df_atr))
-    neg_bottom = np.zeros(len(df_atr))
+    pos_bottom = np.zeros(len(df_s))
+    neg_bottom = np.zeros(len(df_s))
     for st_key in KEYS_5:
-        vals = df_atr[f"pnl_{st_key}"].values
+        vals = df_s[f"pnl_{st_key}"].values
         pos_vals = np.where(vals > 0, vals, 0.0)
         neg_vals = np.where(vals < 0, vals, 0.0)
-        ax3.bar(df_atr.index, pos_vals, bottom=pos_bottom, color=colors[st_key], width=1.2, alpha=0.85, label=f"ATR PnL {labels[st_key]}")
-        ax3.bar(df_atr.index, neg_vals, bottom=neg_bottom, color=colors[st_key], width=1.2, alpha=0.85)
+        ax3.bar(df_s.index, pos_vals, bottom=pos_bottom, color=colors[st_key], width=1.2, alpha=0.85, label=f"Split PnL {labels[st_key]}")
+        ax3.bar(df_s.index, neg_vals, bottom=neg_bottom, color=colors[st_key], width=1.2, alpha=0.85)
         pos_bottom += pos_vals
         neg_bottom += neg_vals
 
     ax3.axhline(0, color="black", linewidth=0.9)
-    ax3.set_ylabel("Daily Realized PnL [ATR] (10k JPY)", fontsize=10)
+    ax3.set_ylabel("Daily Realized PnL [Split] (10k JPY)", fontsize=10)
     ax3.set_xlabel("Date", fontsize=10)
     ax3.grid(True, linestyle="--", alpha=0.4)
     ax3.legend(loc="upper left", ncol=5, fontsize=8.0)
@@ -905,9 +902,9 @@ def save_and_send_chart(
     if WEBHOOK_URL:
         try:
             summary_msg = (
-                f"📊 **厳選5戦略：固定%版(D) vs ATRボラ連動版(A) [{tf_label}]**\n"
-                f"・基準（固定%版 D）：PF {res_fix['pf']:.2f} / 勝率 {res_fix['win_rate']:.1f}% / MDD {res_fix['max_dd_pct']:.1f}% / 最終 {res_fix['final_gross']/10000:,.1f}万円\n"
-                f"・検証（ATR連動 A）：**PF {res_atr['pf']:.2f} / 勝率 {res_atr['win_rate']:.1f}% / MDD {res_atr['max_dd_pct']:.1f}% / 最終 {res_atr['final_gross']/10000:,.1f}万円**"
+                f"📊 **厳選5戦略：一括版(D) vs 単元株30万円2区分版 [{tf_label}]**\n"
+                f"・基準（一括版 D）：PF {res_base['pf']:.2f} / 勝率 {res_base['win_rate']:.1f}% / MDD {res_base['max_dd_pct']:.1f}% / 最終 {res_base['final_gross']/10000:,.1f}万円\n"
+                f"・検証（30万2区分）：**PF {res_split['pf']:.2f} / 勝率 {res_split['win_rate']:.1f}% / MDD {res_split['max_dd_pct']:.1f}% / 最終 {res_split['final_gross']/10000:,.1f}万円**"
             )
             with open(filename, "rb") as f:
                 res = requests.post(WEBHOOK_URL, data={"content": summary_msg}, files={"file": (filename, f, "image/png")}, timeout=25)
@@ -915,9 +912,8 @@ def save_and_send_chart(
             print("Discordに比較グラフ画像を送信しました")
         except Exception as e:
             print(f"[Warn] Discord画像送信失敗: {e}")
-
 # ==============================================================================
-# backtest_5strat_atr_scale.py [Part 12 / 12]
+# backtest_5strat_size_split.py [Part 12 / 12]
 # サマリー出力・メイン実行
 # ==============================================================================
 def print_summary(title: str, res: dict[str, Any]) -> None:
@@ -968,51 +964,51 @@ def main() -> None:
     pre_panic_by_date: dict[Any, int] = {}
     dsc_count_by_date: dict[Any, int] = {}
     vol_ratios_by_date: dict[Any, list[float]] = {}
-    raw_fix: list[dict[str, Any]] = []
-    raw_atr: list[dict[str, Any]] = []
+    raw_base: list[dict[str, Any]] = []
+    raw_split: list[dict[str, Any]] = []
 
     for code, df_d in daily_map.items():
-        sigs_f, sigs_a = extract_raw_candidates(
+        sigs_b, sigs_s = extract_raw_candidates(
             code, tickers[code], df_d,
             universe_count_by_date, pre_panic_by_date, dsc_count_by_date,
             vol_ratios_by_date, cutoff_date,
         )
-        raw_fix.extend(sigs_f)
-        raw_atr.extend(sigs_a)
+        raw_base.extend(sigs_b)
+        raw_split.extend(sigs_s)
 
-    hit_codes = sorted(list({s["ticker"] for s in raw_fix} | {s["ticker"] for s in raw_atr}))
-    print(f"シグナル候補抽出完了: 固定%={len(raw_fix)}件 / ATR連動={len(raw_atr)}件（対象 {len(hit_codes)}銘柄）→ 日中足取得中...")
+    hit_codes = sorted(list({s["ticker"] for s in raw_base} | {s["ticker"] for s in raw_split}))
+    print(f"シグナル候補抽出完了: 一括版={len(raw_base)}件 / 30万2区分版={len(raw_split)}件（対象 {len(hit_codes)}銘柄）→ 日中足取得中...")
     intraday_map = fetch_intraday_data(hit_codes)
 
     rng = np.random.default_rng(42)
-    sim_fix = [
+    sim_base = [
         {**s, **sim}
-        for s in raw_fix
+        for s in raw_base
         if (sim := simulate_trade_outcome_intraday(
             daily_map[s["ticker"]], intraday_map.get(s["ticker"]),
             s["sig_idx"], s["strategy"], s["mode"], s["c_now"],
-            s["limit_buy"], s["sl"], s["atr_scale"], False,
+            s["limit_buy"], s["sl"], s["is_high_unit"], False,
             topix_m4_map.get(s["signal_date"].date(), False), rng,
         )) is not None
     ]
-    sim_atr = [
+    sim_split = [
         {**s, **sim}
-        for s in raw_atr
+        for s in raw_split
         if (sim := simulate_trade_outcome_intraday(
             daily_map[s["ticker"]], intraday_map.get(s["ticker"]),
             s["sig_idx"], s["strategy"], s["mode"], s["c_now"],
-            s["limit_buy"], s["sl"], s["atr_scale"], True,
+            s["limit_buy"], s["sl"], s["is_high_unit"], True,
             topix_m4_map.get(s["signal_date"].date(), False), rng,
         )) is not None
     ]
 
     median_vr_map = {dt: float(np.median(vrs)) for dt, vrs in vol_ratios_by_date.items() if vrs}
-    res_fix = run_portfolio_simulation(sim_fix, universe_count_by_date, pre_panic_by_date, dsc_count_by_date, median_vr_map)
-    res_atr = run_portfolio_simulation(sim_atr, universe_count_by_date, pre_panic_by_date, dsc_count_by_date, median_vr_map)
+    res_base = run_portfolio_simulation(sim_base, universe_count_by_date, pre_panic_by_date, dsc_count_by_date, median_vr_map)
+    res_split = run_portfolio_simulation(sim_split, universe_count_by_date, pre_panic_by_date, dsc_count_by_date, median_vr_map)
 
-    print_summary(f"基準：厳選5戦略・固定%版(D) [{BT_CONFIG['TF_LABEL']}]", res_fix)
-    print_summary(f"検証：厳選5戦略・ATRボラ連動版(A) [{BT_CONFIG['TF_LABEL']}]", res_atr)
-    save_and_send_chart(res_fix, res_atr)
+    print_summary(f"基準：厳選5戦略・一括版(D) [{BT_CONFIG['TF_LABEL']}]", res_base)
+    print_summary(f"検証：厳選5戦略・単元株30万円2区分版 [{BT_CONFIG['TF_LABEL']}]", res_split)
+    save_and_send_chart(res_base, res_split)
 
 if __name__ == "__main__":
     main()
