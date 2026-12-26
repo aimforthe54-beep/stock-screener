@@ -1,6 +1,6 @@
 # ==============================================================================
 # screen.py [Part 1 / 12]
-# 本番用スクリーニングスクリプト（新6本体制・TOPIX連動ダブルボトム追加・除外基準自動フィルター）
+# 本番用スクリーニングスクリプト（新6本体制・最終シンプル表示版）
 # ==============================================================================
 import argparse
 import csv
@@ -36,7 +36,7 @@ JST = ZoneInfo("Asia/Tokyo")
 
 # ★休日スキップ設定（True: 土日祝はスキップ / False: 土日祝でも強制実行）
 # ※Trueのままでも、GitHub Actionsの「Run workflow(手動実行)」時は自動で実行されます
-SKIP_HOLIDAY = False
+SKIP_HOLIDAY = True
 
 CONFIG = {
     # --- 資金・全体基本条件 ---
@@ -225,6 +225,7 @@ def fetch_today_market_events(target_date: datetime.date) -> tuple[list[str], bo
                 print(f"[Warn] Yahoo経済カレンダー取得失敗 ({dt}): {e}")
 
     return list(dict.fromkeys(detected)), fetch_ok
+
 # ==============================================================================
 # screen.py [Part 3 / 12]
 # ==============================================================================
@@ -326,110 +327,6 @@ def extract_ticker_df(data: pd.DataFrame, code: str, chunk_len: int) -> pd.DataF
         return normalize_ohlcv_df(sub)
     except Exception:
         return None
-
-# ==============================================================================
-# screen.py [Part 4 / 12]
-# ==============================================================================
-def get_nikkei_status() -> tuple[str, bool]:
-    try:
-        raw = yf.download("^N225", period="6mo", progress=False)
-        df = normalize_ohlcv_df(raw)
-        if df is None or len(df) < 80:
-            return "日経平均: 取得不可", True
-        c = df["Close"]
-        ma5 = c.rolling(5).mean().iloc[-1]
-        ma25 = c.rolling(25).mean().iloc[-1]
-        ma75 = c.rolling(75).mean().iloc[-1]
-        now = float(c.iloc[-1])
-        is_bull = now > ma25
-        if now > ma5 > ma25 > ma75:
-            trend = "強い上昇トレンド（順張り・押し目有利）"
-        elif is_bull:
-            trend = "上昇基調（押し目買い有効）"
-        elif now < ma5 < ma25 < ma75:
-            trend = "強い下落トレンド（逆張り厳選・セリクラ待ち）"
-        else:
-            trend = "調整・レンジ相場（反転確認重視）"
-        return f"日経平均: {now:,.0f}円（25MA:{ma25:,.0f}円 / {trend}）", is_bull
-    except Exception:
-        return "日経平均: 取得エラー", True
-
-def get_topix_exit_regime() -> tuple[bool, bool, str]:
-    try:
-        raw = yf.download("1306.T", period="3mo", progress=False)
-        df = normalize_ohlcv_df(raw)
-        if df is None or len(df) < 30:
-            return False, False, "出口モード: 通常(+3%指値) [TOPIX取得不可]"
-
-        c = df["Close"]
-        now = float(c.iloc[-1])
-        ma5 = float(c.rolling(5).mean().iloc[-1])
-        ma20 = float(c.rolling(20).mean().iloc[-1])
-        std20 = float(c.rolling(20).std().iloc[-1])
-        ma25 = float(c.rolling(25).mean().iloc[-1])
-        bb_upper_15 = ma20 + std20 * 1.5
-
-        delta = c.diff()
-        gain = delta.clip(lower=0).rolling(14).mean()
-        loss = (-delta.clip(upper=0)).rolling(14).mean()
-        rsi14 = 100 - (100 / (1 + (gain / loss.replace(0, float("nan")))))
-        topix_rsi = float(rsi14.iloc[-1]) if pd.notna(rsi14.iloc[-1]) else 50.0
-
-        is_m4 = (now > ma5) and (ma5 > ma25) and (now < bb_upper_15)
-        is_w_bottom_ok = is_m4 and (topix_rsi <= CONFIG["TOPIX_MAX_RSI"])
-
-        if is_m4:
-            wb_note = (
-                f"ダブルボトム稼働(RSI:{topix_rsi:.1f})"
-                if is_w_bottom_ok
-                else f"ダブルボトム自重(RSI:{topix_rsi:.1f}>{CONFIG['TOPIX_MAX_RSI']:.0f})"
-            )
-            return (
-                True,
-                is_w_bottom_ok,
-                f"出口モード: 🔥**M4追従モード**（TOPIX連動ETF {now:,.1f}円 > 5MA:{ma5:,.1f} > 25MA:{ma25:,.1f} / {wb_note}）",
-            )
-        reason = "過熱圏(BB+1.5σ超)" if now >= bb_upper_15 else "調整・非トレンド圏"
-        return (
-            False,
-            False,
-            f"出口モード: 🛡️**通常(+3%指値)**（TOPIX連動ETF {now:,.1f}円 / {reason} / ダブルボトム停止）",
-        )
-    except Exception:
-        return False, False, "出口モード: 通常(+3%指値) [TOPIX取得エラー]"
-
-def get_prime_tickers() -> dict[str, tuple[str, str]]:
-    try:
-        url = f"{JPX_BASE}/markets/statistics-equities/misc/01.html"
-        res = requests.get(url, headers=HEADERS, timeout=25)
-        res.encoding = res.apparent_encoding
-        soup = BeautifulSoup(res.text, "html.parser")
-        xls_url = next(
-            (
-                a["href"] if a["href"].startswith("http") else JPX_BASE + a["href"]
-                for a in soup.find_all("a", href=True)
-                if "data_j" in a["href"] and a["href"].endswith((".xls", ".xlsx"))
-            ),
-            f"{JPX_BASE}/markets/statistics-equities/misc/tvdivq0000001vg2-att/data_j.xls",
-        )
-        xls_data = requests.get(xls_url, headers=HEADERS, timeout=25).content
-        df = pd.read_excel(io.BytesIO(xls_data))
-        tickers = {}
-        for _, row in df.iterrows():
-            vals = [str(v).strip() for v in row.values]
-            if any("プライム" in v for v in vals):
-                for i, v in enumerate(vals):
-                    if len(v) == 4 and v.isdigit():
-                        name = vals[i + 1] if i + 1 < len(vals) else ""
-                        sector = vals[i + 3] if i + 3 < len(vals) else ""
-                        if sector in ("-", "nan", "None"):
-                            sector = ""
-                        tickers[f"{v}.T"] = (name, sector)
-                        break
-        return tickers
-    except Exception as e:
-        print(f"銘柄一覧取得エラー: {e}")
-        return {}
 # ==============================================================================
 # screen.py [Part 5 / 12]
 # ==============================================================================
@@ -660,7 +557,6 @@ def calc_indicators(
     close_pos = ((close_p - low_p) / bar_range) if bar_range > 0 else 0.5
     is_strong_bull = (close_p > open_p) and (close_pos >= 0.60)
     is_rebound_bar = (close_p > open_p) or ((close_p - low_p) > (high_p - close_p))
-
 # ==============================================================================
 # screen.py [Part 8 / 12]
 # ==============================================================================
@@ -880,19 +776,16 @@ def send_discord(messages: list[str]) -> None:
         res.raise_for_status()
         if idx < len(chunks) - 1:
             time.sleep(0.8)
-
 # ==============================================================================
 # screen.py [Part 10 / 12]
 # ==============================================================================
 def build_trade_guide(
     item: dict[str, Any],
-    next_td: datetime.date,
     day5_td: datetime.date,
     day10_td: datetime.date,
     is_m4_mode: bool,
 ) -> str:
     st = item["strategy_key"]
-    next_str = f"{next_td.month}/{next_td.day}({WEEKDAY_JP[next_td.weekday()]})"
     day5_str = f"{day5_td.month}/{day5_td.day}({WEEKDAY_JP[day5_td.weekday()]})"
     day10_str = f"{day10_td.month}/{day10_td.day}({WEEKDAY_JP[day10_td.weekday()]})"
 
@@ -903,47 +796,36 @@ def build_trade_guide(
 
     if st in ("squeeze", "w_bottom"):
         max_stop_open = round_to_tick(item["entry_price"] * 1.03, mode="floor")
-        pattern_label = "ネックライン上抜け" if st == "w_bottom" else "直近10日高値上抜け"
         entry_line = (
-            f"   ┣ 🛒 **エントリー（{next_str} 逆指値買い）**：**{fmt_price(item['entry_price'])}円** 以上になったら成行買い"
-            f"（{pattern_label} / 寄付きが{fmt_price(max_stop_open)}円超のGU時は見送り / 終値未突破なら取消）"
+            f"🛒 **買い**：**逆指値 {fmt_price(item['entry_price'])}円以上 成行**"
+            f"（上限 {fmt_price(max_stop_open)}円 / 当日限り）"
         )
     elif item["order_type"] == "limit":
         entry_line = (
-            f"   ┣ 🛒 **エントリー（{next_str} 朝8:55までに注文）**：**{fmt_price(item['entry_price'])}円** で指値買い"
-            f"（前日終値比 {item['limit_disc_pct']:+.2f}% / 当日未約定なら取消）"
+            f"🛒 **買い**：**指値 {fmt_price(item['entry_price'])}円**"
+            f"（前日比 {item['limit_disc_pct']:+.2f}% / 当日限り）"
         )
     else:
         entry_line = (
-            f"   ┣ 🛒 **エントリー（{next_str} 朝8:55までに注文）**：**成行買い**（前日終値 {fmt_price(item['close'])}円 / "
-            f"寄付きが **{fmt_price(item['max_gap_open'])}円** 超なら高値掴み回避で見送り）"
+            f"🛒 **買い**：**寄付指値 {fmt_price(item['max_gap_open'])}円**"
         )
 
     if is_m4_mode:
-        if st == "dsc":
-            exit_lines = (
-                f"   ┣ 🎯 **利確・追従（M4モード）**：**+{tp_pct:.1f}%（{fmt_price(item['tp_price'])}円）** 到達でトレーリング開始（高値から **-1.0%** で利確）\n"
-                f"   ┣ 🛑 **損切り・5日撤退**：**{fmt_price(item['sl_price'])}円（{sl_pct:.1f}%）** で逆指値損切り / "
-                f"**{day5_str}大引け時点で {fmt_price(cut5_line)}円（+0.5%）未満なら成行撤退**\n"
-                f"   ┗ ⏰ **最終期限**：**{day10_str}** 大引け成行決済（リスクリワード **1 : {item['rr']:.2f}**）"
-            )
-        else:
-            exit_lines = (
-                f"   ┣ 🎯 **利確・追従（M4モード）**：**+2.5%（{fmt_price(trail_trig)}円）** 到達でトレーリング開始（高値から **-1.0%** で利確）\n"
-                f"   ┣ 🛑 **損切り・5日撤退**：**{fmt_price(item['sl_price'])}円（{sl_pct:.1f}%）** で逆指値損切り / "
-                f"**{day5_str}大引け時点で {fmt_price(cut5_line)}円（+0.5%）未満なら成行撤退**\n"
-                f"   ┗ ⏰ **最終期限**：**{day10_str}** 大引け成行決済（参考RR **1 : {item['rr']:.2f}**）"
-            )
+        trig_p = item["tp_price"] if st == "dsc" else trail_trig
+        trig_pct = tp_pct if st == "dsc" else 2.5
+        exit_lines = (
+            f"🎯 **利確**：**{fmt_price(trig_p)}円（+{trig_pct:.1f}%）** 超えたら、高値 **-1.0%** で**逆指値成売り**（上限なし）\n"
+            f"🛑 **損切り**：**{fmt_price(item['sl_price'])}円（{sl_pct:.1f}%）** 割れで**逆指値成売り**\n"
+            f"⏰ **撤退**：{day5_str} **{fmt_price(cut5_line)}円** 未満で引成｜最終 {day10_str} 引成"
+        )
     else:
         exit_lines = (
-            f"   ┣ 🎯 **利確（通常モード）**：約定直後に **{fmt_price(item['tp_price'])}円（+{tp_pct:.1f}%）** で指値売り\n"
-            f"   ┣ 🛑 **損切り（OCO逆指値）**：**{fmt_price(item['sl_price'])}円（{sl_pct:.1f}%）** 割れで成行売り\n"
-            f"   ┗ ⏰ **最終期限**：**{day10_str}** 大引け成行決済（リスクリワード **1 : {item['rr']:.2f}**）"
+            f"🎯 **利確**：**{fmt_price(item['tp_price'])}円（+{tp_pct:.1f}%）** で**指値売り**\n"
+            f"🛑 **損切り**：**{fmt_price(item['sl_price'])}円（{sl_pct:.1f}%）** 割れで**逆指値成売り**\n"
+            f"⏰ **期限**：{day10_str} 引成（RR 1:{item['rr']:.2f}）"
         )
 
     return f"{entry_line}\n{exit_lines}"
-
-
 
 # ==============================================================================
 # screen.py [Part 11 / 12]
@@ -1035,7 +917,6 @@ def main() -> None:
         "w_bottom": 6,
     }
     raw_hits: list[dict[str, Any]] = []
-
 # ==============================================================================
 # screen.py [Part 12 / 12]
 # ==============================================================================
@@ -1191,11 +1072,11 @@ def main() -> None:
         lines.append("・本日の条件合致銘柄はありません（無理なエントリーは見送り推奨）")
     else:
         for idx, it in enumerate(final_hits, 1):
-            dtc_str = f"{it['days_to_cover']:.1f}日" if it["days_to_cover"] is not None else "-"
+            dtc_part = f"｜信用買残/出来高: {it['days_to_cover']:.1f}日" if it["days_to_cover"] is not None else ""
             lines.append(
                 f"\n**{idx}. [{it['code']}] {it['name']}**（{it['sector']}）｜{it['strategy_label']}\n"
-                f"   ┣ 終値: **{fmt_price(it['close'])}円**（前日比 {it['daily_gain_pct']:+.1f}%）｜RSI: {it['rsi']:.1f}｜信用消化: {dtc_str}｜{it['note']}\n"
-                f"{build_trade_guide(it, next_td, day5_td, day10_td, is_m4_mode)}"
+                f"前日終値: **{fmt_price(it['close'])}円** ({it['daily_gain_pct']:+.1f}%)｜RSI: {it['rsi']:.1f}{dtc_part}｜{it['note']}\n"
+                f"{build_trade_guide(it, day5_td, day10_td, is_m4_mode)}"
             )
 
     send_discord(lines)
