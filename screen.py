@@ -1,6 +1,6 @@
 # ==============================================================================
-# screen.py [Part 1 / 11]
-# 本番用スクリーニングスクリプト（新6本体制・Yahoo信用残前週比・チャンネル分離表画像版）
+# screen.py [Part 1 / 12]
+# 本番用スクリーニングスクリプト（新6本体制・Yahoo信用残前週比・優先発注表画像版）
 # ==============================================================================
 import argparse
 import csv
@@ -39,7 +39,6 @@ logging.getLogger("yfinance").setLevel(logging.CRITICAL)
 JST = ZoneInfo("Asia/Tokyo")
 
 # ★休日スキップ設定（True: 土日祝はスキップ / False: 土日祝でも強制実行）
-# ※Trueのままでも、GitHub Actionsの「Run workflow(手動実行)」時は自動で実行されます
 SKIP_HOLIDAY = False
 
 CONFIG = {
@@ -85,7 +84,9 @@ CONFIG_CHANNEL_ID = os.environ.get("DISCORD_CONFIG_CHANNEL_ID", "").strip()
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 JPX_BASE = "https://" + "www." + "jpx.co.jp"
 WEEKDAY_JP = ["月", "火", "水", "木", "金", "土", "日"]
-
+# ==============================================================================
+# screen.py [Part 2 / 12]
+# ==============================================================================
 def parse_budget_text(text: str) -> int | None:
     cleaned = text.strip().replace(",", "").replace("円", "").replace(" ", "").replace("　", "")
     m = re.search(r"(\d+(?:\.\d+)?)\s*(万)?", cleaned)
@@ -117,9 +118,7 @@ def fetch_budget_from_discord(default_budget: int) -> tuple[int, str]:
         print(f"[Warn] Discord上限設定の取得に失敗（デフォルト値を使用）: {e}")
 
     return default_budget, "デフォルト設定(取得失敗)"
-# ==============================================================================
-# screen.py [Part 2 / 11]
-# ==============================================================================
+
 def jst_now() -> datetime.datetime:
     return datetime.datetime.now(JST)
 
@@ -174,7 +173,9 @@ def fmt_price(price: float) -> str:
     if price <= 3000 and (price % 1 != 0):
         return f"{price:,.1f}"
     return f"{price:,.0f}"
-
+# ==============================================================================
+# screen.py [Part 3 / 12]
+# ==============================================================================
 def fetch_today_market_events(target_date: datetime.date) -> tuple[list[str], bool]:
     keywords = ("FOMC", "日銀", "金融政策決定会合", "米雇用統計", "消費者物価指数", "CPI", "非農業部門雇用者数")
     detected: list[str] = []
@@ -230,9 +231,7 @@ def fetch_today_market_events(target_date: datetime.date) -> tuple[list[str], bo
                 print(f"[Warn] Yahoo経済カレンダー取得失敗 ({dt}): {e}")
 
     return list(dict.fromkeys(detected)), fetch_ok
-# ==============================================================================
-# screen.py [Part 3 / 11]
-# ==============================================================================
+
 def is_major_sq_week(target_date: datetime.date) -> bool:
     if target_date.month not in (3, 6, 9, 12):
         return False
@@ -279,7 +278,9 @@ def get_auto_market_regime(
         "reason": " / ".join(reasons) if reasons else "通常相場",
         "max_slots": max_slots,
     }
-
+# ==============================================================================
+# screen.py [Part 4 / 12]
+# ==============================================================================
 def normalize_ohlcv_df(raw_df: pd.DataFrame) -> pd.DataFrame | None:
     if raw_df is None or raw_df.empty:
         return None
@@ -331,9 +332,7 @@ def extract_ticker_df(data: pd.DataFrame, code: str, chunk_len: int) -> pd.DataF
         return normalize_ohlcv_df(sub)
     except Exception:
         return None
-# ==============================================================================
-# screen.py [Part 4 / 11]
-# ==============================================================================
+
 def get_nikkei_status() -> tuple[str, bool]:
     try:
         raw = yf.download("^N225", period="6mo", progress=False)
@@ -357,7 +356,9 @@ def get_nikkei_status() -> tuple[str, bool]:
         return f"日経平均: {now:,.0f}円（25MA:{ma25:,.0f}円 / {trend}）", is_bull
     except Exception:
         return "日経平均: 取得エラー", True
-
+# ==============================================================================
+# screen.py [Part 5 / 12]
+# ==============================================================================
 def get_topix_exit_regime() -> tuple[bool, bool, str]:
     try:
         raw = yf.download("1306.T", period="3mo", progress=False)
@@ -434,9 +435,7 @@ def get_prime_tickers() -> dict[str, tuple[str, str]]:
     except Exception as e:
         print(f"銘柄一覧取得エラー: {e}")
         return {}
-# ==============================================================================
-# screen.py [Part 5 / 11]
-# ==============================================================================
+
 def fetch_yahoo_margin_for_ticker(ticker_code: str) -> tuple[float | None, float | None, float | None]:
     url = "https://" + "finance.yahoo.co.jp" + f"/quote/{ticker_code}"
     headers = {
@@ -465,6 +464,9 @@ def fetch_yahoo_margin_for_ticker(ticker_code: str) -> tuple[float | None, float
     except Exception:
         return None, None, None
 
+# ==============================================================================
+# screen.py [Part 6 / 12]
+# ==============================================================================
 def is_perfect_order(df: pd.DataFrame, reverse: bool = False) -> bool:
     if len(df) < 80:
         return False
@@ -481,9 +483,7 @@ def is_perfect_order(df: pd.DataFrame, reverse: bool = False) -> bool:
     if reverse:
         return (c_now < m5 < m25 < m75) and (m5 < m5_prev) and (m25 < m25_prev) and (m75 < m75_prev)
     return (c_now > m5 > m25 > m75) and (m5 > m5_prev) and (m25 > m25_prev) and (m75 > m75_prev)
-# ==============================================================================
-# screen.py [Part 6 / 11]
-# ==============================================================================
+
 def calc_indicators(df: pd.DataFrame) -> dict[str, Any] | None:
     if len(df) < 100:
         return None
@@ -554,8 +554,9 @@ def calc_indicators(df: pd.DataFrame) -> dict[str, Any] | None:
     ).max(axis=1)
     atr14 = float(tr.rolling(14).mean().iloc[-1])
     recent_low_3d = float(low_s.iloc[-3:].min())
+
 # ==============================================================================
-# screen.py [Part 7 / 11]
+# screen.py [Part 7 / 12]
 # ==============================================================================
     # --- 5位：急落後の三角保ち合い（スクイーズ）ブレイク用指標 ---
     high_60d = float(high_s.iloc[-60:].max())
@@ -624,6 +625,9 @@ def calc_indicators(df: pd.DataFrame) -> dict[str, Any] | None:
     sl_limit = round_to_tick(max(min(max(sl_support, limit_buy - atr14 * 1.2), limit_buy * 0.982), limit_buy * 0.945), mode="floor")
     sl_dsc = round_to_tick(min(max(sl_support, close_p * 0.92), close_p * 0.95), mode="floor")
 
+# ==============================================================================
+# screen.py [Part 8 / 12]
+# ==============================================================================
     bar_range = high_p - low_p
     close_pos = ((close_p - low_p) / bar_range) if bar_range > 0 else 0.5
     is_strong_bull = (close_p > open_p) and (close_pos >= 0.60)
@@ -667,9 +671,6 @@ def calc_indicators(df: pd.DataFrame) -> dict[str, Any] | None:
         "is_po": is_perfect_order(df, reverse=False), "is_rpo": is_perfect_order(df, reverse=True),
     }
 
-# ==============================================================================
-# screen.py [Part 8 / 11]
-# ==============================================================================
 def fetch_next_earnings_date(ticker_code: str) -> datetime.date | None:
     try:
         t = yf.Ticker(ticker_code)
@@ -693,6 +694,9 @@ def fetch_next_earnings_date(ticker_code: str) -> datetime.date | None:
         pass
     return None
 
+# ==============================================================================
+# screen.py [Part 9 / 12]
+# ==============================================================================
 def filter_out_upcoming_earnings(
     items: list[dict[str, Any]],
     base_date: datetime.date,
@@ -768,9 +772,7 @@ def apply_margin_filter(items: list[dict[str, Any]]) -> tuple[list[dict[str, Any
         passed.append(it)
 
     return passed, excluded
-# ==============================================================================
-# screen.py [Part 9 / 11]
-# ==============================================================================
+
 def save_log_csv(date_str: str, items: list[dict[str, Any]]) -> None:
     if not items:
         return
@@ -797,6 +799,10 @@ def save_log_csv(date_str: str, items: list[dict[str, Any]]) -> None:
                 "earnings_date": it.get("earnings_date", "-"),
             })
 
+
+# ==============================================================================
+# screen.py [Part 10 / 12]
+# ==============================================================================
 def send_discord(messages: list[str]) -> None:
     if not WEBHOOK_URL:
         print("\n".join(messages))
@@ -819,16 +825,17 @@ def send_discord(messages: list[str]) -> None:
 
 def send_discord_table_image(
     items: list[dict[str, Any]], date_str: str, next_str: str,
-    day5_td: datetime.date, day10_td: datetime.date, is_m4_mode: bool,
+    day5_td: datetime.date, day10_td: datetime.date, is_m4_mode: bool, max_slots: int,
 ) -> None:
-    if not TABLE_WEBHOOK_URL or not items:
+    target_items = items[:max_slots]
+    if not TABLE_WEBHOOK_URL or not target_items:
         return
     out_path = "screening_table.png"
     day5_str = f"{day5_td.month}/{day5_td.day}"
     day10_str = f"{day10_td.month}/{day10_td.day}"
-    headers = ["戦略", "銘柄", "前日終値", "買い注文", "利確ライン", "損切り", "撤退 / 期限"]
+    headers = ["戦略", "銘柄", "前日終値", "信用残", "買い注文", "利確ライン", "損切り", "撤退 / 期限"]
     rows = []
-    for idx, it in enumerate(items, 1):
+    for idx, it in enumerate(target_items, 1):
         st = it["strategy_key"]
         tp_pct = ((it["tp_price"] - it["entry_price"]) / it["entry_price"]) * 100
         sl_pct = ((it["sl_price"] - it["entry_price"]) / it["entry_price"]) * 100
@@ -838,6 +845,11 @@ def send_discord_table_image(
         col_st = f"{idx}. {st_short}"
         col_name = f"{it['name'][:8]}\n({it['code']})"
         col_close = f"{fmt_price(it['close'])}円\n({it['daily_gain_pct']:+.1f}%)"
+        if it.get("days_to_cover") is not None:
+            chg_txt = f"\n(前週比{it['buy_change_pct']:+.1f}%)" if it.get("buy_change_pct") is not None else ""
+            col_margin = f"{it['days_to_cover']:.1f}日{chg_txt}"
+        else:
+            col_margin = "-"
         if st in ("squeeze", "w_bottom"):
             max_open = round_to_tick(it["entry_price"] * 1.03, mode="floor")
             col_buy = f"逆指値 {fmt_price(it['entry_price'])}円\n(上限 {fmt_price(max_open)}円)"
@@ -854,19 +866,19 @@ def send_discord_table_image(
             col_tp = f"指値 {fmt_price(it['tp_price'])}円\n(+{tp_pct:.1f}%)"
             col_end = f"最終 {day10_str} 引成\n(RR 1:{it['rr']:.2f})"
         col_sl = f"{fmt_price(it['sl_price'])}円\n({sl_pct:.1f}%)"
-        rows.append([col_st, col_name, col_close, col_buy, col_tp, col_sl, col_end])
+        rows.append([col_st, col_name, col_close, col_margin, col_buy, col_tp, col_sl, col_end])
 
-    fig_h = max(2.2, 1.1 + len(rows) * 0.72)
-    fig, ax = plt.subplots(figsize=(12.5, fig_h))
+    fig_h = max(2.4, 1.15 + len(rows) * 0.78)
+    fig, ax = plt.subplots(figsize=(14.5, fig_h), dpi=300)
     ax.axis("off")
     title_mode = "利益追従モード" if is_m4_mode else "固定利確モード"
-    ax.set_title(f"日本株スイングスクリーニング一覧  {date_str} → 翌営業日 {next_str} 向け【{title_mode}】", fontsize=13, fontweight="bold", loc="left", pad=12)
-    table = ax.table(cellText=rows, colLabels=headers, colWidths=[0.14, 0.14, 0.11, 0.16, 0.17, 0.12, 0.16], loc="center", cellLoc="center")
+    ax.set_title(f"優先発注リスト（推奨上限 {max_slots}枠） {date_str} → {next_str} 向け【{title_mode}】", fontsize=14, fontweight="bold", loc="left", pad=14)
+    table = ax.table(cellText=rows, colLabels=headers, colWidths=[0.125, 0.125, 0.10, 0.10, 0.15, 0.155, 0.105, 0.14], loc="center", cellLoc="center")
     table.auto_set_font_size(False)
     table.set_fontsize(9.5)
-    table.scale(1.0, 2.3)
+    table.scale(1.0, 2.4)
     for (r, c), cell in table.get_celld().items():
-        cell.set_edgecolor("#CCCCCC")
+        cell.set_edgecolor("#CBD5E1")
         cell.set_linewidth(0.8)
         if r == 0:
             cell.set_facecolor("#1E293B")
@@ -874,20 +886,26 @@ def send_discord_table_image(
             cell.get_text().set_weight("bold")
         else:
             cell.set_facecolor("#F8FAFC" if r % 2 == 1 else "#FFFFFF")
-            if c in (1, 3):
+            if c in (1, 4):
                 cell.get_text().set_weight("bold")
-            if c == 4:
-                cell.get_text().set_color("#B91C1C")
+            if c == 3 and target_items[r - 1].get("days_to_cover") is not None and target_items[r - 1]["days_to_cover"] >= 2.0:
+                cell.get_text().set_color("#B45309")
             elif c == 5:
+                cell.get_text().set_color("#B91C1C")
+            elif c == 6:
                 cell.get_text().set_color("#1D4ED8")
     plt.tight_layout()
-    plt.savefig(out_path, dpi=180, bbox_inches="tight")
+    plt.savefig(out_path, dpi=300, bbox_inches="tight", pad_inches=0.15)
     plt.close(fig)
-    caption = f"📊 **{date_str} → {next_str} 向け 抽出一覧（{len(items)}銘柄 / {title_mode}）**"
+    caption = f"📊 **{date_str} → {next_str} 向け 優先発注表（上位{len(target_items)}銘柄 / 推奨上限{max_slots}枠 / {title_mode}）**"
     with open(out_path, "rb") as f:
         res = requests.post(TABLE_WEBHOOK_URL, data={"content": caption}, files={"file": (out_path, f, "image/png")}, timeout=25)
         res.raise_for_status()
 
+
+# ==============================================================================
+# screen.py [Part 11 / 12]
+# ==============================================================================
 def build_trade_guide(item: dict[str, Any], day5_td: datetime.date, day10_td: datetime.date, is_m4_mode: bool) -> str:
     st = item["strategy_key"]
     day5_str = f"{day5_td.month}/{day5_td.day}({WEEKDAY_JP[day5_td.weekday()]})"
@@ -918,9 +936,7 @@ def build_trade_guide(item: dict[str, Any], day5_td: datetime.date, day10_td: da
             f"⏰ **期限**：{day10_str} 引成（RR 1:{item['rr']:.2f}）"
         )
     return f"{entry_line}\n{exit_lines}"
-# ==============================================================================
-# screen.py [Part 10 / 11]
-# ==============================================================================
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--force", action="store_true", help="休日でも強制実行")
@@ -998,6 +1014,10 @@ def main() -> None:
     regime = get_auto_market_regime(next_td, median_vr)
     is_pre_panic_crash = pre_panic_crash_count >= CONFIG["PRE_PANIC_CRASH_COUNT"]
 
+
+# ==============================================================================
+# screen.py [Part 12 / 12]
+# ==============================================================================
     strategy_priority = {
         "dsc": 1,
         "ma25": 2,
@@ -1007,9 +1027,7 @@ def main() -> None:
         "w_bottom": 6,
     }
     raw_hits: list[dict[str, Any]] = []
-# ==============================================================================
-# screen.py [Part 11 / 11]
-# ==============================================================================
+
     for ind in analyzed:
         cands: list[tuple[str, str, str, float, float, float, str]] = []
 
@@ -1173,8 +1191,9 @@ def main() -> None:
             )
 
     send_discord(lines)
-    send_discord_table_image(final_hits, date_str, next_str, day5_td, day10_td, is_m4_mode)
+    send_discord_table_image(final_hits, date_str, next_str, day5_td, day10_td, is_m4_mode, regime["max_slots"])
     print(f"[{date_str}] スクリーニング完了: {len(final_hits)}件通知")
 
 if __name__ == "__main__":
     main()
+
