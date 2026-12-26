@@ -1,6 +1,6 @@
 # ==============================================================================
 # screen.py [Part 1 / 12]
-# 本番用スクリーニングスクリプト（新6本体制・優先発注表画像・外部データ鮮度点検版）
+# 本番用スクリーニングスクリプト（新6本体制・全市場割合暴落判定・優先発注表画像版）
 # ==============================================================================
 import argparse
 import csv
@@ -63,8 +63,8 @@ CONFIG = {
     "MAX_DAILY_GAIN": 3.5,
     "MAX_DROP_30D_HIGH": -10.0,
     "MAX_GAP_UP_PCT": 1.5,
-    "PANIC_ALERT_COUNT": 8,
-    "PRE_PANIC_CRASH_COUNT": 15,
+    "PANIC_ALERT_PCT": 1.0,                  # セリクラ警報：プライム全流動性銘柄の1.0%以上でDSC解禁
+    "PRE_PANIC_CRASH_PCT": 2.0,              # 暴落警戒モード：プライム全流動性銘柄の2.0%以上で新規買い停止
     "TOPIX_MAX_RSI": 70.0,                   # TOPIXのRSIが70超（上がりすぎ）の日はダブルボトム自重
     "CHUNK_SIZE": 500,
     "HISTORY_PERIOD": "1y",
@@ -473,7 +473,6 @@ def fetch_yahoo_margin_for_ticker(ticker_code: str) -> tuple[float | None, float
         return buy_bal, diff_val, ratio_val
     except Exception:
         return None, None, None
-
 # ==============================================================================
 # screen.py [Part 6 / 12]
 # ==============================================================================
@@ -510,7 +509,7 @@ def calc_indicators(df: pd.DataFrame) -> dict[str, Any] | None:
     high_p = float(high_s.iloc[-1])
     low_p = float(low_s.iloc[-1])
 
-    if close_p <= 0 or close_p * 100 > CONFIG["MAX_BUDGET"]:
+    if close_p <= 0:
         return None
 
     turnover_20d = float((close_s * vol).rolling(20).mean().iloc[-1])
@@ -564,7 +563,6 @@ def calc_indicators(df: pd.DataFrame) -> dict[str, Any] | None:
     ).max(axis=1)
     atr14 = float(tr.rolling(14).mean().iloc[-1])
     recent_low_3d = float(low_s.iloc[-3:].min())
-
 # ==============================================================================
 # screen.py [Part 7 / 12]
 # ==============================================================================
@@ -634,7 +632,6 @@ def calc_indicators(df: pd.DataFrame) -> dict[str, Any] | None:
     sl_direct = round_to_tick(max(min(max(sl_support, close_p - atr14 * 1.5), close_p * 0.982), close_p * 0.94), mode="floor")
     sl_limit = round_to_tick(max(min(max(sl_support, limit_buy - atr14 * 1.2), limit_buy * 0.982), limit_buy * 0.945), mode="floor")
     sl_dsc = round_to_tick(min(max(sl_support, close_p * 0.92), close_p * 0.95), mode="floor")
-
 # ==============================================================================
 # screen.py [Part 8 / 12]
 # ==============================================================================
@@ -661,6 +658,7 @@ def calc_indicators(df: pd.DataFrame) -> dict[str, Any] | None:
 
     return {
         "close": close_p, "prev_close": prev_close, "open": open_p, "high": high_p, "low": low_p,
+        "within_budget": (close_p * 100 <= CONFIG["MAX_BUDGET"]),
         "daily_gain_pct": daily_gain_pct, "drop_from_30d": drop_from_30d, "drop_from_60d": drop_from_60d,
         "turnover_20d": turnover_20d, "vol_20d": vol_20d, "vol_today_ratio": vol_today_ratio,
         "vol_spike_3d": vol_spike_3d, "ma5": ma5_now, "ma5_prev": ma5_prev, "ma20": ma20_now,
@@ -703,7 +701,6 @@ def fetch_next_earnings_date(ticker_code: str) -> datetime.date | None:
     except Exception:
         pass
     return None
-
 # ==============================================================================
 # screen.py [Part 9 / 12]
 # ==============================================================================
@@ -1007,18 +1004,30 @@ def main() -> None:
             print(f"[Warn] チャンク取得エラー ({i}〜): {e}")
         time.sleep(0.5)
 
+    market_universe_count = len(analyzed)
+    pre_panic_crash_pct = (pre_panic_crash_count / market_universe_count * 100.0) if market_universe_count > 0 else 0.0
     median_vr = float(np.median(vol_ratios)) if vol_ratios else None
     regime = get_auto_market_regime(next_td, median_vr)
-    is_pre_panic_crash = pre_panic_crash_count >= CONFIG["PRE_PANIC_CRASH_COUNT"]
+    is_pre_panic_crash = pre_panic_crash_pct >= CONFIG["PRE_PANIC_CRASH_PCT"]
 # ==============================================================================
 # screen.py [Part 12 / 12]
 # ==============================================================================
     strategy_priority = {"dsc": 1, "ma25": 2, "ma5": 3, "rsi": 4, "squeeze": 5, "w_bottom": 6}
+    market_dsc_count = 0
     raw_hits: list[dict[str, Any]] = []
 
     for ind in analyzed:
+        is_dsc_hit = (
+            ind["vol_20d"] >= CONFIG["MIN_VOL_SELLCLIMAX"] and ind["is_rpo"] and ind["low"] <= ind["bb_lower"]
+            and ind["vol_spike_3d"] >= 1.8 and ind["is_rebound_bar"] and ind["ma25_slope"] <= -0.5 and ind["kairi_25"] <= -15.0
+        )
+        if is_dsc_hit:
+            market_dsc_count += 1
+        if not ind["within_budget"]:
+            continue
+
         cands: list[tuple[str, str, str, float, float, float, str]] = []
-        if ind["vol_20d"] >= CONFIG["MIN_VOL_SELLCLIMAX"] and ind["is_rpo"] and ind["low"] <= ind["bb_lower"] and ind["vol_spike_3d"] >= 1.8 and ind["is_rebound_bar"] and ind["ma25_slope"] <= -0.5 and ind["kairi_25"] <= -15.0:
+        if is_dsc_hit:
             cands.append(("dsc", "🔥1位:ディープセリクラ", "direct", ind["close"], ind["tp_dsc"], ind["sl_dsc"], f"25MA乖離:{ind['kairi_25']:.1f}%"))
 
         no_overheat = (ind["daily_gain_pct"] < CONFIG["MAX_DAILY_GAIN"]) and (ind["kairi_5"] < CONFIG["MAX_KAIRI_5MA"])
@@ -1050,8 +1059,8 @@ def main() -> None:
                 continue
             raw_hits.append({**ind, "strategy_key": st_key, "strategy_label": st_label, "order_type": o_type, "entry_price": ep, "tp_price": tp_p, "sl_price": sl_p, "rr": rr, "note": note})
 
-    dsc_count = sum(1 for h in raw_hits if h["strategy_key"] == "dsc")
-    is_panic_alert = dsc_count >= CONFIG["PANIC_ALERT_COUNT"]
+    market_dsc_pct = (market_dsc_count / market_universe_count * 100.0) if market_universe_count > 0 else 0.0
+    is_panic_alert = market_dsc_pct >= CONFIG["PANIC_ALERT_PCT"]
     filtered_hits = [h for h in raw_hits if (h["strategy_key"] == "dsc" and is_panic_alert) or (h["strategy_key"] != "dsc" and not is_pre_panic_crash)]
 
     ear_passed, excluded_earnings, ear_ok_cnt = filter_out_upcoming_earnings(filtered_hits, next_td)
@@ -1059,7 +1068,6 @@ def main() -> None:
     final_hits.sort(key=lambda x: (strategy_priority[x["strategy_key"]], -x["vol_today_ratio"], -x["rr"]))
     save_log_csv(date_str, final_hits)
 
-    # --- 外部データ鮮度・仕様変更ヘルスチェック ---
     health_alerts: list[str] = []
     mode_bar_date = Counter(latest_bar_dates).most_common(1)[0][0] if latest_bar_dates else None
     bar_date_str = f"{mode_bar_date.month}/{mode_bar_date.day}" if mode_bar_date else "不明"
@@ -1079,6 +1087,7 @@ def main() -> None:
         f"・{nikkei_msg}",
         f"・{topix_exit_msg}",
         f"・相場判定: **{regime['reason']}**（推奨同時保有上限: **{regime['max_slots']}銘柄** / 予算上限: **{CONFIG['MAX_BUDGET']//10000:,}万円** [{budget_src}]）",
+        f"・全市場急落率: 暴落警戒 **{pre_panic_crash_pct:.2f}%** ({pre_panic_crash_count}/{market_universe_count}社, 閾値{CONFIG['PRE_PANIC_CRASH_PCT']:.1f}%)｜セリクラ **{market_dsc_pct:.2f}%** ({market_dsc_count}/{market_universe_count}社, 閾値{CONFIG['PANIC_ALERT_PCT']:.1f}%)",
     ]
     if health_alerts:
         lines.append("🚨 **【要システム点検】外部データ取得・鮮度アラート**")
@@ -1088,9 +1097,9 @@ def main() -> None:
         lines.append(f"・取得データ点検: ✅ 全ソース最新・正常（株価基準日: `{bar_date_str}` / 決算取得: `{ear_ok_cnt}/{len(filtered_hits)}件` / 信用残取得: `{margin_ok_cnt}/{len(ear_passed)}件`）")
 
     if is_panic_alert:
-        lines.append(f"🚨 **セリクラ警報発令中**（暴落検知 {dsc_count}銘柄）：ディープセリクラ成行買い解禁！")
+        lines.append(f"🚨 **セリクラ警報発令中**（全市場 {market_dsc_pct:.2f}% / {market_dsc_count}社）：ディープセリクラ成行買い解禁！")
     elif is_pre_panic_crash:
-        lines.append(f"⚠️ **暴落警戒モード**（急落銘柄 {pre_panic_crash_count}件）：通常押し目・ブレイク新規見送り中")
+        lines.append(f"⚠️ **暴落警戒モード**（全市場 {pre_panic_crash_pct:.2f}% / {pre_panic_crash_count}社）：2〜6位の新規エントリー見送り中")
     if excluded_earnings:
         lines.append(f"🗓️ 決算直前除外（{CONFIG['EXCLUDE_EARNINGS_DAYS']}日以内）: " + ", ".join(f"{e['code']}{e['name']}({e['earnings_date']})" for e in excluded_earnings))
     if excluded_margin:
