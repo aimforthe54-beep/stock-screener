@@ -30,6 +30,7 @@ jobs:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
           DISCORD_CONFIG_CHANNEL_ID: ${{ secrets.DISCORD_CONFIG_CHANNEL_ID }}
+          DISCORD_TABLE_WEBHOOK_URL: ${{ secrets.DISCORD_TABLE_WEBHOOK_URL }}
         run: python screen.py
 
       - name: Save screening log CSV
