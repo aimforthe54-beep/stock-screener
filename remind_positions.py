@@ -1,6 +1,7 @@
 import os
 import re
 import json
+import math
 import datetime
 import requests
 import yfinance as yf
@@ -23,6 +24,34 @@ JP_HOLIDAYS = {
     "2027-05-05", "2027-07-19", "2027-08-11", "2027-09-20", "2027-09-23",
     "2027-10-11", "2027-11-03", "2027-11-23", "2027-12-31",
 }
+
+def round_to_tick(price: float, mode: str = "nearest") -> float:
+    if price <= 0:
+        return 0.0
+    if price <= 3000:
+        tick = 0.5
+    elif price <= 5000:
+        tick = 1.0
+    elif price <= 30000:
+        tick = 5.0
+    elif price <= 50000:
+        tick = 10.0
+    else:
+        tick = 50.0
+
+    ratio = price / tick
+    if mode == "floor":
+        rounded = math.floor(ratio + 1e-9) * tick
+    elif mode == "ceil":
+        rounded = math.ceil(ratio - 1e-9) * tick
+    else:
+        rounded = round(ratio) * tick
+    return round(rounded, 1)
+
+def fmt_price(price: float) -> str:
+    if price <= 3000 and (price % 1 != 0):
+        return f"{price:,.1f}"
+    return f"{price:,.0f}"
 
 def is_tse_business_day(d: datetime.date) -> bool:
     if d.weekday() >= 5:
@@ -58,7 +87,6 @@ def load_state() -> dict:
 def save_state(state: dict):
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
-
 def fetch_discord_messages(channel_id: str, limit: int = 50) -> list:
     host = "discord.com"
     url = f"https://{host}/api/v10/channels/{channel_id}/messages?limit={limit}"
@@ -131,6 +159,7 @@ def get_stock_info(code: str, entry_date_str: str):
     except Exception:
         pass
     return name, current_price, high_since_entry, earnings_date
+
 def parse_and_update(state: dict, messages: list, today: datetime.date):
     processed = set(state.get("processed_msg_ids", []))
     positions = state.get("positions", [])
@@ -171,9 +200,9 @@ def parse_and_update(state: dict, messages: list, today: datetime.date):
                 elif d_md:
                     mo, da = int(d_md.group(1)), int(d_md.group(2))
                     entry_date_str = datetime.date(today.year, mo, da).strftime("%Y-%m-%d")
-                if re.search(r"M4", rest, re.IGNORECASE):
+                if re.search(r"M4|追従", rest, re.IGNORECASE):
                     mode = "M4"
-                elif re.search(r"通常", rest):
+                elif re.search(r"通常|固定", rest):
                     mode = "通常"
                 else:
                     mode = judge_topix_mode(entry_date_str)
@@ -194,14 +223,15 @@ def parse_and_update(state: dict, messages: list, today: datetime.date):
         processed.add(msg_id)
     state["processed_msg_ids"] = list(processed)[-200:]
     state["positions"] = positions
-
 def build_report(state: dict, today: datetime.date) -> str:
     today_str = today.strftime("%Y-%m-%d")
     positions = state.get("positions", [])
     if not positions:
         return f"📋 **【15:10 ポジション管理】({today_str})**\n現在保有中の登録銘柄はありません。"
+
     urgent_alerts = []
     status_lines = []
+
     for p in positions:
         code = p["code"]
         entry = float(p["entry_price"])
@@ -209,44 +239,64 @@ def build_report(state: dict, today: datetime.date) -> str:
         entry_dt = datetime.date.fromisoformat(p["entry_date"])
         hold_days = count_tse_business_days(entry_dt, today)
         name, cur_price, high_since, earnings_date = get_stock_info(code, p["entry_date"])
+
         if high_since is not None and high_since > p.get("max_high", entry):
             p["max_high"] = high_since
         max_high = max(float(p.get("max_high", entry)), entry)
+
         pnl_pct = ((cur_price - entry) / entry * 100) if cur_price else 0.0
-        cur_str = f"{cur_price:,.1f}円 ({pnl_pct:+.2f}%)" if cur_price else "取得中"
+        cur_str = f"{fmt_price(cur_price)}円 ({pnl_pct:+.2f}%)" if cur_price else "取得中"
+
         if earnings_date:
             ed_dt = datetime.date.fromisoformat(earnings_date)
             d_chk = ed_dt - datetime.timedelta(days=1)
             while not is_tse_business_day(d_chk):
                 d_chk -= datetime.timedelta(days=1)
             if today_str == d_chk.strftime("%Y-%m-%d"):
-                urgent_alerts.append(f"🚨 **[{code} {name}] 明日({earnings_date})が決算発表日です！本日15:20〜大引けで手仕舞いしてください。**")
+                urgent_alerts.append(
+                    f"🚨 **[{code} {name}] 明日({earnings_date})が決算発表日です！本日大引け（引成）で手仕舞いしてください。**"
+                )
+
         if today_str >= p["day10_date"] or hold_days >= 10:
-            urgent_alerts.append(f"⏰ **[{code} {name}] 10営業日目満期（{p['day10_date']}）です！本日大引けで強制手仕舞いしてください。**")
+            urgent_alerts.append(
+                f"⏰ **[{code} {name}] 10営業日目満期（{p['day10_date']}）です！本日大引け（引成）で強制手仕舞いしてください。**"
+            )
+
         if mode == "M4":
-            alert_line = round(entry * 1.025, 1)
-            day5_line = round(entry * 1.005, 1)
+            alert_line = round_to_tick(entry * 1.025, mode="ceil")
+            day5_line = round_to_tick(entry * 1.005, mode="ceil")
+
             if today_str == p["day5_date"]:
                 if cur_price is not None and cur_price < day5_line:
-                    urgent_alerts.append(f"⚠️ **[{code} {name}] M4・5営業日目撤退ライン（{day5_line:,.1f}円）未満です！15:20時点で条件未達なら撤退してください。**")
+                    urgent_alerts.append(
+                        f"⚠️ **[{code} {name}] 5営業日目撤退ライン（{fmt_price(day5_line)}円）未満です！大引け（引成）で撤退してください。**"
+                    )
                 else:
-                    urgent_alerts.append(f"✅ **[{code} {name}] M4・5営業日目クリア（現在値 {cur_str} >= {day5_line:,.1f}円）。継続保有OK！**")
+                    urgent_alerts.append(
+                        f"✅ **[{code} {name}] 5営業日目クリア（現在値 {cur_str} >= {fmt_price(day5_line)}円）。継続保有OK！**"
+                    )
+
             if max_high >= alert_line:
-                p["alert_triggered"] = True
-                trail_stop = round(max_high * 0.99, 1)
-                urgent_alerts.append(f"🔔 **[{code} {name}] M4利確アラート到達！（高値 {max_high:,.1f}円）→ 逆指値を {trail_stop:,.1f}円（最高値-1.0%）へ引き上げ！**")
-                mode_detail = f"🚀M4（🔔到達済 / 追従逆指値: **{trail_stop:,.1f}円** / 満期: {p['day10_date']}）"
+                trail_stop = round_to_tick(max_high * 0.99, mode="floor")
+                if not p.get("alert_triggered", False):
+                    p["alert_triggered"] = True
+                    urgent_alerts.append(
+                        f"🔔 **[{code} {name}] +2.5%到達！（高値 {fmt_price(max_high)}円）→ 楽天証券でトレーリングストップ（幅1.0% / 逆指値成売り {fmt_price(trail_stop)}円）へ切替！**"
+                    )
+                mode_detail = f"🚀利益追従（🔔到達済 / 逆指値成売り目安: **{fmt_price(trail_stop)}円** / 満期: {p['day10_date']}）"
             else:
-                mode_detail = f"🚀M4（🔔アラート: {alert_line:,.1f}円 / 5日目({p['day5_date']})撤退ライン: {day5_line:,.1f}円 / 満期: {p['day10_date']}）"
+                mode_detail = f"🚀利益追従（🔔目標: {fmt_price(alert_line)}円 / 5日目({p['day5_date']})撤退: {fmt_price(day5_line)}円 / 満期: {p['day10_date']}）"
         else:
-            tp_line = round(entry * 1.03, 1)
-            mode_detail = f"🎯通常（+3%利確: {tp_line:,.1f}円 / 満期: {p['day10_date']}）"
+            tp_line = round_to_tick(entry * 1.03, mode="ceil")
+            mode_detail = f"🎯固定利確（+3%指値売り: {fmt_price(tp_line)}円 / 満期: {p['day10_date']}）"
+
         ed_info = f" / 決算予定: {earnings_date}" if earnings_date else ""
         status_lines.append(
             f"・**{code} {name}**（{hold_days}営業日目）\n"
-            f"  約定: {entry:,.1f}円 → 現在: {cur_str}\n"
+            f"  約定: {fmt_price(entry)}円 → 現在: {cur_str}\n"
             f"  {mode_detail}{ed_info}"
         )
+
     header = f"📊 **【15:10 ポジション管理リマインド】({today_str})**"
     parts = [header]
     if urgent_alerts:
