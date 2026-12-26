@@ -1,6 +1,6 @@
 # ==============================================================================
 # backtest_s_rank_compare.py [Part 1 / 11]
-# 比較検証用：現行5戦略(M4) vs 新7戦略(+高RR・MA/RSI厳選S級チャート / M4)
+# 比較検証用：現行5戦略(M4) vs 新7戦略(+TOPIX連動＆過熱自重・高RR S級チャート / M4)
 # ※ TIMEFRAME_MODE を "1h" または "5m" に変えるだけで自動切替
 # ==============================================================================
 import datetime
@@ -51,6 +51,7 @@ BT_CONFIG = {
     "ENABLE_SQUEEZE": True,
     "ENABLE_ASC_TRIANGLE": True,
     "ENABLE_DOUBLE_BOTTOM": True,
+    "TOPIX_MAX_RSI": 70.0,         # ★TOPIXのRSIが70超（上がりすぎ）の日はS級エントリーを自重
     "MAX_GAP_UP_PCT": 1.5,
     "PANIC_ALERT_COUNT": 8,
     "PRE_PANIC_CRASH_COUNT": 15,
@@ -98,12 +99,12 @@ STRATEGY_LABELS = {
     "ma5": "3位:MA5乖離押し目(指値)",
     "rsi": "4位:RSI押し目(成行)",
     "squeeze": "5位:三角保ち合い(逆指値)",
-    "asc_tri": "6位:[高RR]上昇トライアングル",
-    "w_bottom": "7位:[高RR]ダブルボトム",
+    "asc_tri": "6位:[TOPIX連動]上昇トライアングル",
+    "w_bottom": "7位:[TOPIX連動]ダブルボトム",
 }
 # ==============================================================================
 # backtest_s_rank_compare.py [Part 2 / 11]
-# Tick丸め・地合い判定・データ正規化・TOPIX M4判定マップ
+# Tick丸め・地合い判定・データ正規化・TOPIX判定マップ(M4＆過熱自重)
 # ==============================================================================
 def round_to_tick(price: float, mode: str = "nearest") -> float:
     if price <= 0:
@@ -195,13 +196,14 @@ def normalize_ohlcv_df(raw_df: pd.DataFrame) -> pd.DataFrame | None:
     df["Volume"] = df["Volume"].fillna(0.0)
     return df if not df.empty else None
 
-def build_topix_m4_map() -> dict[datetime.date, bool]:
+def build_topix_maps() -> tuple[dict[datetime.date, bool], dict[datetime.date, bool]]:
     m4_map: dict[datetime.date, bool] = {}
+    srank_ok_map: dict[datetime.date, bool] = {}
     try:
         raw = yf.download("1306.T", period=BT_CONFIG["DAILY_PERIOD"], progress=False)
         df = normalize_ohlcv_df(raw)
         if df is None or len(df) < 30:
-            return m4_map
+            return m4_map, srank_ok_map
 
         cl = df["Close"]
         m5 = cl.rolling(5).mean()
@@ -210,19 +212,32 @@ def build_topix_m4_map() -> dict[datetime.date, bool]:
         m25 = cl.rolling(25).mean()
         bb15 = m20 + std20 * 1.5
 
+        delta = cl.diff()
+        gain = delta.clip(lower=0).rolling(14).mean()
+        loss = (-delta.clip(upper=0)).rolling(14).mean()
+        rsi = 100 - (100 / (1 + (gain / loss.replace(0, float("nan")))))
+
         for idx, dt in enumerate(df.index):
             if idx < 25:
                 m4_map[dt.date()] = False
+                srank_ok_map[dt.date()] = False
                 continue
             c_v = float(cl.iloc[idx])
             m5_v = float(m5.iloc[idx])
             m25_v = float(m25.iloc[idx])
             bb_v = float(bb15.iloc[idx])
+            r_v = float(rsi.iloc[idx]) if pd.notna(rsi.iloc[idx]) else 50.0
+
+            # 上昇トレンド かつ BB+1.5σ未満（M4モード）
             is_m4 = (c_v > m5_v) and (m5_v > m25_v) and (c_v < bb_v)
             m4_map[dt.date()] = bool(is_m4)
+
+            # さらにTOPIXのRSIが70以下（上がりすぎ自重）のときだけS級ブレイクを許可
+            is_srank_ok = is_m4 and (r_v <= BT_CONFIG["TOPIX_MAX_RSI"])
+            srank_ok_map[dt.date()] = bool(is_srank_ok)
     except Exception as e:
-        print(f"[Warn] TOPIX(1306.T)のM4判定マップ作成失敗: {e}")
-    return m4_map
+        print(f"[Warn] TOPIX(1306.T)の判定マップ作成失敗: {e}")
+    return m4_map, srank_ok_map
 # ==============================================================================
 # backtest_s_rank_compare.py [Part 3 / 11]
 # 銘柄取得・日中足(1h/5m)取得・約定シミュレーション(前半)
@@ -322,7 +337,6 @@ def simulate_trade_outcome_intraday(
     day1_bars = sub_m[sub_m.index.date == first_day]
     if day1_bars.empty:
         return None
-
     actual_entry = None
     entry_time = None
 
@@ -449,10 +463,9 @@ def simulate_trade_outcome_intraday(
         "entry_price": actual_entry,
         "ret_pct": ret_pct,
     }
-
 # ==============================================================================
 # backtest_s_rank_compare.py [Part 5 / 11]
-# 7戦略シグナル抽出（前半：指標計算〜ループ開始）
+# 7戦略シグナル抽出（前半：指標計算〜ループ開始・TOPIX地合い連動）
 # ==============================================================================
 def extract_raw_candidates(
     code: str,
@@ -461,6 +474,7 @@ def extract_raw_candidates(
     pre_panic_by_date: dict[Any, int],
     dsc_count_by_date: dict[Any, int],
     vol_ratios_by_date: dict[Any, list[float]],
+    topix_srank_map: dict[datetime.date, bool],
     cutoff_date: datetime.date,
 ) -> list[dict[str, Any]]:
     if len(df) < 100:
@@ -550,7 +564,6 @@ def extract_raw_candidates(
         m25_prev = float(ma25.iloc[i - 1])
         m75 = float(ma75.iloc[i])
         m75_prev = float(ma75.iloc[i - 1])
-
 
         is_rpo = (c_now < m5 < m25 < m75) and (m5 < m5_prev) and (m25 < m25_prev) and (m75 < m75_prev)
         kairi_25 = ((c_now - m25) / m25) * 100
@@ -654,7 +667,6 @@ def extract_raw_candidates(
         ):
             candidates.append(("rsi", "direct", c_now, sl_direct, rr_direct))
 
-
         # 5位：汎用・三角保ち合いブレイク（逆指値）
         if BT_CONFIG.get("ENABLE_SQUEEZE", True):
             h60 = float(high_60d.iloc[i])
@@ -693,8 +705,11 @@ def extract_raw_candidates(
             ):
                 candidates.append(("squeeze", "stop", stop_buy_sq, sl_sq, rr_sq))
 
-        # 6位：[高RR] 上昇トライアングル（浅いSL＋2.0倍TP＋MA/RSI厳選）
-        if BT_CONFIG.get("ENABLE_ASC_TRIANGLE", True):
+        # ★TOPIX地合いフィルター（上昇トレンド中 かつ 上がりすぎていない日のみ許可）
+        is_topix_srank_ok = topix_srank_map.get(d_key.date(), False)
+
+        # 6位：[TOPIX連動] 上昇トライアングル（浅いSL＋2.0倍TP＋MA/RSI厳選）
+        if is_topix_srank_ok and BT_CONFIG.get("ENABLE_ASC_TRIANGLE", True):
             h20 = float(high_20d.iloc[i])
             hf10 = float(high_first10.iloc[i])
             hl10 = float(recent_high_10d.iloc[i])
@@ -728,8 +743,8 @@ def extract_raw_candidates(
                 and (rr_asc >= BT_CONFIG["MIN_RR_SRANK"])
             ):
                 candidates.append(("asc_tri", "stop", stop_buy_asc, sl_asc, rr_asc))
-        # 7位：[高RR] ダブルボトム（浅いSL＋2.0倍TP＋MA/RSI厳選）
-        if BT_CONFIG.get("ENABLE_DOUBLE_BOTTOM", True):
+        # 7位：[TOPIX連動] ダブルボトム（浅いSL＋2.0倍TP＋MA/RSI厳選）
+        if is_topix_srank_ok and BT_CONFIG.get("ENABLE_DOUBLE_BOTTOM", True):
             w1_low_s = low.iloc[i - 35 : i - 14]
             w2_low_s = low.iloc[i - 12 : i]
             if len(w1_low_s) >= 10 and len(w2_low_s) >= 5:
@@ -788,7 +803,6 @@ def extract_raw_candidates(
                 })
 
     return raw_signals
-
 # ==============================================================================
 # backtest_s_rank_compare.py [Part 9 / 11]
 # ポートフォリオ比較シミュレーション（現行5戦略M4 vs 新7戦略M4）
@@ -985,7 +999,7 @@ def save_and_send_chart(
     }
 
     ax1.plot(df_5.index, df_5["equity_man"], label="Base: 5-Strategy + M4", color="#777777", linestyle="--", linewidth=1.6)
-    ax1.plot(df_7.index, df_7["equity_man"], label="New: 7-Strategy (+High-RR S-Rank) + M4", color="#111111", linewidth=2.1)
+    ax1.plot(df_7.index, df_7["equity_man"], label="New: 7-Strategy (+TOPIX Filtered S-Rank) + M4", color="#111111", linewidth=2.1)
     ax1.axhline(BT_CONFIG["INITIAL_CAPITAL"] / 10000.0, color="black", linestyle=":", linewidth=1.0, alpha=0.5)
 
     for st_key, mk in (("asc_tri", "^"), ("w_bottom", "D")):
@@ -996,7 +1010,7 @@ def save_and_send_chart(
                 buy_dates, buy_vals, color=colors[st_key], marker=mk, s=55, zorder=6,
                 label=f"Buy {labels[st_key]}"
             )
-    ax1.set_title(f"Comparison: 5-Strategy M4 vs 7-Strategy (+High-RR S-Rank) M4 [{tf_label}]", fontsize=13, fontweight="bold")
+    ax1.set_title(f"Comparison: 5-Strategy M4 vs 7-Strategy (+TOPIX Filtered S-Rank) M4 [{tf_label}]", fontsize=13, fontweight="bold")
     ax1.set_ylabel("Equity (10k JPY)", fontsize=10)
     ax1.grid(True, linestyle="--", alpha=0.4)
     ax1.legend(loc="upper left", ncol=4, fontsize=8.5)
@@ -1036,7 +1050,7 @@ def save_and_send_chart(
             st6 = res_new7["by_strategy"].get("asc_tri", {"count": 0, "win_rate": 0.0, "pnl": 0.0})
             st7 = res_new7["by_strategy"].get("w_bottom", {"count": 0, "win_rate": 0.0, "pnl": 0.0})
             summary_msg = (
-                f"📊 **S級高RR版(MA/RSI厳選＋浅SL) 比較検証 [{tf_label}]**\n"
+                f"📊 **S級TOPIX連動＋過熱自重版 比較検証 [{tf_label}]**\n"
                 f"・基準（現行5戦略＋M4）：PF {res_base5['pf']:.2f} / 勝率 {res_base5['win_rate']:.1f}% / MDD {res_base5['max_dd_pct']:.1f}% / 最終 {res_base5['final_gross']/10000:,.1f}万円\n"
                 f"・検証（新7戦略＋M4）：**PF {res_new7['pf']:.2f} / 勝率 {res_new7['win_rate']:.1f}% / MDD {res_new7['max_dd_pct']:.1f}% / 最終 {res_new7['final_gross']/10000:,.1f}万円**\n"
                 f"　┗ 6位 上昇トライアングル：{st6['count']}回 / 勝率 {st6['win_rate']:.1f}% / {st6['pnl']/10000:+.1f}万円\n"
@@ -1082,7 +1096,7 @@ def main() -> None:
     tickers = get_prime_tickers()
     if not tickers:
         return
-    topix_m4_map = build_topix_m4_map()
+    topix_m4_map, topix_srank_map = build_topix_maps()
     codes = list(tickers.keys())
 
     daily_map: dict[str, pd.DataFrame] = {}
@@ -1106,7 +1120,7 @@ def main() -> None:
                     if df_d is not None and not df_d.empty:
                         daily_map[code] = df_d
                         raw_signals.extend(extract_raw_candidates(
-                            code, tickers[code], df_d, pre_panic_by_date, dsc_count_by_date, vol_ratios_by_date, cutoff_date
+                            code, tickers[code], df_d, pre_panic_by_date, dsc_count_by_date, vol_ratios_by_date, topix_srank_map, cutoff_date
                         ))
                 except Exception:
                     continue
@@ -1137,7 +1151,7 @@ def main() -> None:
     res_new7 = run_portfolio_simulation(sim_signals_m4, ALL_7_KEYS, pre_panic_by_date, dsc_count_by_date, median_vr_map)
 
     print_summary(f"基準：現行5戦略 ＋ TOPIX連動M4出口 [{tf_label}]", res_base5)
-    print_summary(f"検証：新7戦略（＋高RR S級チャート）＋ M4出口 [{tf_label}]", res_new7)
+    print_summary(f"検証：新7戦略（＋TOPIX連動＆過熱自重S級）＋ M4出口 [{tf_label}]", res_new7)
     save_and_send_chart(res_base5, res_new7)
 
 if __name__ == "__main__":
