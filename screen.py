@@ -443,9 +443,13 @@ def fetch_yahoo_margin_for_ticker(ticker_code: str) -> tuple[float | None, float
         if res.status_code != 200:
             return None, None, None
         text = BeautifulSoup(res.text, "html.parser").get_text(" ", strip=True)
-        m_buy = re.search(r"信用買残[^\d]{0,15}([\d,]+)\s*株", text)
-        m_diff = re.search(r"前週比[^\d\-+]{0,15}([+\-▲△]?[\d,]+)\s*株", text)
-        m_ratio = re.search(r"信用倍率[^\d]{0,15}([\d.]+)\s*倍", text)
+        # 信用買残から信用売残の手前までを切り出して抽出
+        m_sec = re.search(r"信用買残(.*?)信用売残", text)
+        sec = m_sec.group(1) if m_sec else text[:300]
+
+        m_buy = re.search(r"([\d,]+)\s*株", sec)
+        m_diff = re.search(r"前週比\D{0,25}([+\-▲△]?[\d,]+)\s*株", sec)
+        m_ratio = re.search(r"信用倍率\D{0,25}([\d.]+)\s*倍", sec)
 
         buy_bal = float(m_buy.group(1).replace(",", "")) if m_buy else None
         diff_val = None
@@ -456,7 +460,7 @@ def fetch_yahoo_margin_for_ticker(ticker_code: str) -> tuple[float | None, float
         return buy_bal, diff_val, ratio_val
     except Exception:
         return None, None, None
-
+        
 def is_perfect_order(df: pd.DataFrame, reverse: bool = False) -> bool:
     if len(df) < 80:
         return False
