@@ -1,6 +1,6 @@
 # ==============================================================================
 # screen.py [Part 1 / 12]
-# 本番用スクリーニングスクリプト（新6本体制・全市場割合暴落判定・優先発注表画像版）
+# 本番用スクリーニングスクリプト（新6本体制・全市場割合暴落判定・予算連動流動性版）
 # ==============================================================================
 import argparse
 import csv
@@ -43,17 +43,18 @@ JST = ZoneInfo("Asia/Tokyo")
 SKIP_HOLIDAY = False
 
 CONFIG = {
-    # --- 資金・全体基本条件 ---
+    # --- 資金・流動性基本条件（MAX_BUDGETに自動連動する倍率式） ---
     "MAX_BUDGET": int(os.environ.get("MAX_BUDGET", 1_000_000)),
-    "MIN_TURNOVER_20D": 500_000_000,         # 全体最低売買代金（5億円）
-    "MIN_VOL_SELLCLIMAX": 500_000,           # セリクラ最低出来高
+    "UNIVERSE_MIN_TURNOVER_20D": 500_000_000,# 全市場急落率の分母用（プライム流動性基準：5億円固定）
+    "MIN_TURNOVER_MULT": 500,                # 全体最低売買代金 ＝ MAX_BUDGET × 500倍（100万円時＝5億円）
+    "LIMIT_TURNOVER_MULT": 1000,             # 指値戦略最低売買代金 ＝ MAX_BUDGET × 1,000倍（100万円時＝10億円）
+    "DSC_MIN_VOL_MULT": 300,                 # セリクラ最低20日平均出来高 ＝ 自分の買付予定株数 × 300倍
     "MAX_DAYS_TO_COVER": 3.0,                # 信用買残の最大消化日数（20日平均出来高の3.0日分超を自動除外）
 
     # --- 除外基準（自動フィルター設定：ここから外れる銘柄は最初から除外） ---
     "EXCLUDE_EARNINGS_DAYS": 7,              # 決算発表が○日以内の銘柄を自動除外（0で無効）
     "LIMIT_MIN_VOL_RATIO": 0.60,             # 指値戦略(MA25/MA5)の最低出来高倍率（0.6倍未満除外）
     "LIMIT_MIN_RR": 1.50,                    # 指値戦略(MA25/MA5)の最低リスクリワード（1.50未満除外）
-    "LIMIT_MIN_TURNOVER_20D": 1_000_000_000, # 指値戦略(MA25/MA5)の最低売買代金（10億円未満除外）
     "MIN_RR_DIRECT": 1.30,                   # 成行戦略(RSI)の最低RR
     "MIN_RR_SQUEEZE": 1.35,                  # 逆指値戦略(三角保ち合い)の最低RR
     "MIN_RR_W_BOTTOM": 1.80,                 # 6位：[TOPIX連動]ダブルボトムの最低RR
@@ -513,7 +514,7 @@ def calc_indicators(df: pd.DataFrame) -> dict[str, Any] | None:
         return None
 
     turnover_20d = float((close_s * vol).rolling(20).mean().iloc[-1])
-    if turnover_20d < CONFIG["MIN_TURNOVER_20D"]:
+    if turnover_20d < CONFIG["UNIVERSE_MIN_TURNOVER_20D"]:
         return None
 
     vol_20d = float(vol.rolling(20).mean().iloc[-1])
@@ -656,9 +657,15 @@ def calc_indicators(df: pd.DataFrame) -> dict[str, Any] | None:
     rsi_now = float(rsi14.iloc[-1]) if pd.notna(rsi14.iloc[-1]) else 50.0
     rsi_prev = float(rsi14.iloc[-2]) if pd.notna(rsi14.iloc[-2]) else 50.0
 
+    budget = CONFIG["MAX_BUDGET"]
+    unit_cost = close_p * 100
+    est_shares = max(100, math.floor(budget / unit_cost) * 100) if unit_cost <= budget else 100
+    min_turnover_req = budget * CONFIG["MIN_TURNOVER_MULT"]
+    is_tradable = (unit_cost <= budget) and (turnover_20d >= min_turnover_req)
+
     return {
         "close": close_p, "prev_close": prev_close, "open": open_p, "high": high_p, "low": low_p,
-        "within_budget": (close_p * 100 <= CONFIG["MAX_BUDGET"]),
+        "within_budget": (unit_cost <= budget), "is_tradable": is_tradable, "est_shares": est_shares,
         "daily_gain_pct": daily_gain_pct, "drop_from_30d": drop_from_30d, "drop_from_60d": drop_from_60d,
         "turnover_20d": turnover_20d, "vol_20d": vol_20d, "vol_today_ratio": vol_today_ratio,
         "vol_spike_3d": vol_spike_3d, "ma5": ma5_now, "ma5_prev": ma5_prev, "ma20": ma20_now,
@@ -996,7 +1003,7 @@ def main() -> None:
                 if ind is None:
                     continue
                 vol_ratios.append(ind["vol_today_ratio"])
-                if ind["is_rpo"] and ind["kairi_25"] <= -7.0 and ind["vol_20d"] >= CONFIG["MIN_VOL_SELLCLIMAX"]:
+                if ind["is_rpo"] and ind["kairi_25"] <= -7.0 and ind["vol_20d"] >= ind["est_shares"] * CONFIG["DSC_MIN_VOL_MULT"]:
                     pre_panic_crash_count += 1
                 name, sector = tickers[code]
                 analyzed.append({"ticker": code, "code": code.replace(".T", ""), "name": name, "sector": sector, **ind})
@@ -1015,15 +1022,16 @@ def main() -> None:
     strategy_priority = {"dsc": 1, "ma25": 2, "ma5": 3, "rsi": 4, "squeeze": 5, "w_bottom": 6}
     market_dsc_count = 0
     raw_hits: list[dict[str, Any]] = []
+    limit_min_turnover = CONFIG["MAX_BUDGET"] * CONFIG["LIMIT_TURNOVER_MULT"]
 
     for ind in analyzed:
         is_dsc_hit = (
-            ind["vol_20d"] >= CONFIG["MIN_VOL_SELLCLIMAX"] and ind["is_rpo"] and ind["low"] <= ind["bb_lower"]
+            ind["vol_20d"] >= ind["est_shares"] * CONFIG["DSC_MIN_VOL_MULT"] and ind["is_rpo"] and ind["low"] <= ind["bb_lower"]
             and ind["vol_spike_3d"] >= 1.8 and ind["is_rebound_bar"] and ind["ma25_slope"] <= -0.5 and ind["kairi_25"] <= -15.0
         )
         if is_dsc_hit:
             market_dsc_count += 1
-        if not ind["within_budget"]:
+        if not ind["is_tradable"]:
             continue
 
         cands: list[tuple[str, str, str, float, float, float, str]] = []
@@ -1031,7 +1039,7 @@ def main() -> None:
             cands.append(("dsc", "🔥1位:ディープセリクラ", "direct", ind["close"], ind["tp_dsc"], ind["sl_dsc"], f"25MA乖離:{ind['kairi_25']:.1f}%"))
 
         no_overheat = (ind["daily_gain_pct"] < CONFIG["MAX_DAILY_GAIN"]) and (ind["kairi_5"] < CONFIG["MAX_KAIRI_5MA"])
-        limit_filter_ok = ind["vol_today_ratio"] >= CONFIG["LIMIT_MIN_VOL_RATIO"] and ind["turnover_20d"] >= CONFIG["LIMIT_MIN_TURNOVER_20D"]
+        limit_filter_ok = ind["vol_today_ratio"] >= CONFIG["LIMIT_MIN_VOL_RATIO"] and ind["turnover_20d"] >= limit_min_turnover
 
         if no_overheat and limit_filter_ok and ind["had_recent_gc"] and ind["macd"] > 0 and ind["macd"] >= ind["macd_prev"] and ind["low"] < ind["ma25"] and ind["close"] >= ind["ma25"] and ind["is_strong_bull"] and ind["is_rebound_bar"] and ind["ma25_slope_5d"] >= -0.1 and ind["ma25"] > ind["ma75"]:
             cands.append(("ma25", "📈2位:新MA25押し目(指値)", "limit", ind["limit_buy"], ind["tp_from_limit"], ind["sl_limit"], f"出来高:{ind['vol_today_ratio']:.2f}倍"))
