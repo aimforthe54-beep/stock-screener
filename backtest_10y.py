@@ -1,6 +1,6 @@
 # ==============================================================================
-# backtest_6strat_compare.py [Part 1 / 10]
-# 比較検証用：現行5戦略(M4) vs 新6戦略(+TOPIX連動＆過熱自重ダブルボトム / M4)
+# backtest_7strat_ihs.py [Part 1 / 10]
+# 比較検証用：現行6戦略(M4) vs 新7戦略(+TOPIX連動・逆三尊 / M4)
 # ※ TIMEFRAME_MODE を "1h" または "5m" に変えるだけで自動切替
 # ==============================================================================
 import datetime
@@ -33,7 +33,7 @@ logging.getLogger("yfinance").setLevel(logging.CRITICAL)
 
 BT_CONFIG = {
     # ★ここを "1h"（730日・1時間足） または "5m"（60日・5分足） に変えるだけで自動切替
-    "TIMEFRAME_MODE": "5m",
+    "TIMEFRAME_MODE": "1h",
 
     "INITIAL_CAPITAL": 3_000_000,
     "MAX_POSITIONS": 3,
@@ -47,9 +47,11 @@ BT_CONFIG = {
     "MIN_RR_LIMIT": 1.35,
     "MIN_RR_DIRECT": 1.30,
     "MIN_RR_SQUEEZE": 1.35,
-    "MIN_RR_W_BOTTOM": 1.80,       # 6位：TOPIX連動ダブルボトムの最低RR
+    "MIN_RR_W_BOTTOM": 1.80,
+    "MIN_RR_IHS": 1.80,            # 7位：TOPIX連動・逆三尊の最低RR
     "ENABLE_SQUEEZE": True,
-    "ENABLE_DOUBLE_BOTTOM": True,  # 6位：TOPIX連動＆過熱自重ダブルボトム
+    "ENABLE_DOUBLE_BOTTOM": True,
+    "ENABLE_INV_HS": True,         # 7位：TOPIX連動＆過熱自重 逆三尊
     "TOPIX_MAX_RSI": 70.0,         # TOPIXのRSIが70超（上がりすぎ）の日は自重
     "MAX_GAP_UP_PCT": 1.5,
     "PANIC_ALERT_COUNT": 8,
@@ -66,21 +68,21 @@ if BT_CONFIG["TIMEFRAME_MODE"] == "5m":
     BT_CONFIG["LOOKBACK_DAYS"] = 58
     BT_CONFIG["INTRADAY_CHUNK"] = 60
     BT_CONFIG["TF_LABEL"] = "5M (60d)"
-    BT_CONFIG["OUT_PNG"] = "backtest_6strat_5m.png"
+    BT_CONFIG["OUT_PNG"] = "backtest_7strat_ihs_5m.png"
 else:
     BT_CONFIG["INTRADAY_PERIOD"] = "730d"
     BT_CONFIG["INTRADAY_INTERVAL"] = "1h"
     BT_CONFIG["LOOKBACK_DAYS"] = 730
     BT_CONFIG["INTRADAY_CHUNK"] = 200
     BT_CONFIG["TF_LABEL"] = "1H (730d)"
-    BT_CONFIG["OUT_PNG"] = "backtest_6strat_1h.png"
+    BT_CONFIG["OUT_PNG"] = "backtest_7strat_ihs_1h.png"
 
 WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 JPX_BASE = "https://" + "www." + "jpx.co.jp"
 
-BASE_5_KEYS = ("dsc", "ma25", "ma5", "rsi", "squeeze")
-ALL_6_KEYS = ("dsc", "ma25", "ma5", "rsi", "squeeze", "w_bottom")
+BASE_6_KEYS = ("dsc", "ma25", "ma5", "rsi", "squeeze", "w_bottom")
+ALL_7_KEYS = ("dsc", "ma25", "ma5", "rsi", "squeeze", "w_bottom", "inv_hs")
 
 STRATEGY_PRIORITY = {
     "dsc": 1,
@@ -89,6 +91,7 @@ STRATEGY_PRIORITY = {
     "rsi": 4,
     "squeeze": 5,
     "w_bottom": 6,
+    "inv_hs": 7,
 }
 
 STRATEGY_LABELS = {
@@ -98,9 +101,10 @@ STRATEGY_LABELS = {
     "rsi": "4位:RSI押し目(成行)",
     "squeeze": "5位:三角保ち合い(逆指値)",
     "w_bottom": "6位:[TOPIX連動]ダブルボトム",
+    "inv_hs": "7位:[TOPIX連動]逆三尊",
 }
 # ==============================================================================
-# backtest_6strat_compare.py [Part 2 / 10]
+# backtest_7strat_ihs.py [Part 2 / 10]
 # Tick丸め・地合い判定・データ正規化・TOPIX判定マップ(M4＆過熱自重)
 # ==============================================================================
 def round_to_tick(price: float, mode: str = "nearest") -> float:
@@ -234,7 +238,7 @@ def build_topix_maps() -> tuple[dict[datetime.date, bool], dict[datetime.date, b
         print(f"[Warn] TOPIX(1306.T)の判定マップ作成失敗: {e}")
     return m4_map, srank_ok_map
 # ==============================================================================
-# backtest_6strat_compare.py [Part 3 / 10]
+# backtest_7strat_ihs.py [Part 3 / 10]
 # 銘柄取得・日中足(1h/5m)取得・約定シミュレーション(前半)
 # ==============================================================================
 def get_prime_tickers() -> dict[str, str]:
@@ -380,7 +384,7 @@ def simulate_trade_outcome_intraday(
         actual_tp = round_to_tick(actual_entry + (risk_sq * 1.6), mode="ceil")
         actual_sl = round_to_tick(sl, mode="floor")
         trail_trigger = round_to_tick(actual_entry * 1.025, mode="ceil")
-    elif strategy == "w_bottom":
+    elif strategy in ("w_bottom", "inv_hs"):
         risk_sr = max(actual_entry - sl, actual_entry * 0.015)
         actual_tp = round_to_tick(actual_entry + (risk_sr * 2.0), mode="ceil")
         actual_sl = round_to_tick(sl, mode="floor")
@@ -459,8 +463,8 @@ def simulate_trade_outcome_intraday(
         "ret_pct": ret_pct,
     }
 # ==============================================================================
-# backtest_6strat_compare.py [Part 5 / 10]
-# 6戦略シグナル抽出（前半：指標計算〜ループ開始・TOPIX地合い連動）
+# backtest_7strat_ihs.py [Part 5 / 10]
+# 7戦略シグナル抽出（前半：指標計算〜ループ開始・TOPIX地合い連動）
 # ==============================================================================
 def extract_raw_candidates(
     code: str,
@@ -553,6 +557,7 @@ def extract_raw_candidates(
         m25_prev = float(ma25.iloc[i - 1])
         m75 = float(ma75.iloc[i])
         m75_prev = float(ma75.iloc[i - 1])
+
         is_rpo = (c_now < m5 < m25 < m75) and (m5 < m5_prev) and (m25 < m25_prev) and (m75 < m75_prev)
         kairi_25 = ((c_now - m25) / m25) * 100
         ma25_slope = ((m25 - m25_prev) / m25_prev) * 100
@@ -654,6 +659,7 @@ def extract_raw_candidates(
             and rr_direct >= BT_CONFIG["MIN_RR_DIRECT"]
         ):
             candidates.append(("rsi", "direct", c_now, sl_direct, rr_direct))
+
         # 5位：汎用・三角保ち合いブレイク（逆指値）
         if BT_CONFIG.get("ENABLE_SQUEEZE", True):
             h60 = float(high_60d.iloc[i])
@@ -736,6 +742,57 @@ def extract_raw_candidates(
                     ):
                         candidates.append(("w_bottom", "stop", stop_buy_w, sl_w, rr_w))
 
+        # 7位：[TOPIX連動] 逆三尊（ヘッドアンドショルダーズ・ボトム）
+        if is_topix_srank_ok and BT_CONFIG.get("ENABLE_INV_HS", True):
+            ls_s = low.iloc[i - 52 : i - 30]   # 左肩区間
+            hd_s = low.iloc[i - 30 : i - 14]   # 頭（最安値）区間
+            rs_s = low.iloc[i - 14 : i]        # 右肩区間
+            if len(ls_s) >= 10 and len(hd_s) >= 8 and len(rs_s) >= 6:
+                ls_val = float(ls_s.min())
+                hd_val = float(hd_s.min())
+                rs_val = float(rs_s.min())
+                ls_pos = int(np.argmin(ls_s.values)) + (i - 52)
+                hd_pos = int(np.argmin(hd_s.values)) + (i - 30)
+                rs_pos = int(np.argmin(rs_s.values)) + (i - 14)
+
+                if (hd_pos - ls_pos >= 5) and (rs_pos - hd_pos >= 5):
+                    p1_high = float(high.iloc[ls_pos : hd_pos + 1].max())
+                    p2_high = float(high.iloc[hd_pos : rs_pos + 1].max())
+                    neckline_ihs = max(p1_high, p2_high)
+
+                    # 頭が両肩より3.5%以上深く、左肩と右肩の底が揃っている（右肩切り上げ許容）
+                    deep_head = (hd_val <= min(ls_val, rs_val) * 0.965) if min(ls_val, rs_val) > 0 else False
+                    shoulders_ok = (abs(ls_val - rs_val) / ls_val <= 0.025) and (rs_val >= ls_val * 0.980) if ls_val > 0 else False
+                    peaks_ok = (abs(p1_high - p2_high) / neckline_ihs <= 0.025) and (neckline_ihs >= max(ls_val, rs_val) * 1.03) if neckline_ihs > 0 else False
+
+                    stop_buy_ihs = round_to_tick(neckline_ihs + 0.1, mode="ceil")
+                    dist_ihs = ((stop_buy_ihs - c_now) / c_now) * 100
+                    sl_ihs = round_to_tick(max(rs_val * 0.995, m5 * 0.995, stop_buy_ihs * 0.970), mode="floor")
+                    risk_ihs = max(stop_buy_ihs - sl_ihs, atr * 0.5)
+                    tp_ihs = round_to_tick(stop_buy_ihs + (risk_ihs * 2.0), mode="ceil")
+                    rr_ihs = (tp_ihs - stop_buy_ihs) / max(stop_buy_ihs - sl_ihs, 0.01)
+
+                    ma_rsi_ok_ihs = (
+                        (c_now > m5)
+                        and (c_now > m25)
+                        and (m5 > m5_prev)
+                        and (ma25_slope >= -0.15)
+                        and (kairi_5 <= 3.5)
+                        and (45.0 <= r_now <= 65.0)
+                        and (r_now > r_prev)
+                    )
+
+                    if (
+                        deep_head
+                        and shoulders_ok
+                        and peaks_ok
+                        and ma_rsi_ok_ihs
+                        and (0.2 <= dist_ihs <= 2.0)
+                        and (c_now > o_now)
+                        and (rr_ihs >= BT_CONFIG["MIN_RR_IHS"])
+                    ):
+                        candidates.append(("inv_hs", "stop", stop_buy_ihs, sl_ihs, rr_ihs))
+
         if candidates:
             candidates.sort(key=lambda x: STRATEGY_PRIORITY[x[0]])
             for st_key, mode, lb, sl_p, rr_val in candidates:
@@ -755,10 +812,9 @@ def extract_raw_candidates(
                 })
 
     return raw_signals
-
 # ==============================================================================
-# backtest_6strat_compare.py [Part 8 / 10]
-# ポートフォリオ比較シミュレーション（現行5戦略M4 vs 新6戦略M4）
+# backtest_7strat_ihs.py [Part 8 / 10]
+# ポートフォリオ比較シミュレーション（現行6戦略M4 vs 新7戦略M4）
 # ==============================================================================
 def run_portfolio_simulation(
     all_signals: list[dict[str, Any]],
@@ -815,7 +871,7 @@ def run_portfolio_simulation(
 
     for current_date in all_dates:
         remaining = []
-        day_pnl = {k: 0.0 for k in ALL_6_KEYS}
+        day_pnl = {k: 0.0 for k in ALL_7_KEYS}
         day_buys: list[str] = []
 
         for pos in active_positions:
@@ -865,7 +921,7 @@ def run_portfolio_simulation(
             "dd_pct": dd,
             "buys": day_buys,
         }
-        for k in ALL_6_KEYS:
+        for k in ALL_7_KEYS:
             row_dict[f"pnl_{k}"] = day_pnl[k]
         daily_history.append(row_dict)
     for pos in active_positions:
@@ -912,21 +968,21 @@ def run_portfolio_simulation(
     }
 
 # ==============================================================================
-# backtest_6strat_compare.py [Part 9 / 10]
+# backtest_7strat_ihs.py [Part 9 / 10]
 # 比較グラフ画像生成・Discord送信
 # ==============================================================================
 def save_and_send_chart(
-    res_base5: dict[str, Any],
-    res_new6: dict[str, Any],
+    res_base6: dict[str, Any],
+    res_new7: dict[str, Any],
 ) -> None:
-    if not res_base5.get("history") or not res_new6.get("history"):
+    if not res_base6.get("history") or not res_new7.get("history"):
         return
 
     filename = BT_CONFIG["OUT_PNG"]
     tf_label = BT_CONFIG["TF_LABEL"]
 
-    df_5 = pd.DataFrame(res_base5["history"]).set_index("date")
-    df_6 = pd.DataFrame(res_new6["history"]).set_index("date")
+    df_6 = pd.DataFrame(res_base6["history"]).set_index("date")
+    df_7 = pd.DataFrame(res_new7["history"]).set_index("date")
 
     fig, (ax1, ax2, ax3) = plt.subplots(
         3, 1, figsize=(14, 10.5), sharex=True, gridspec_kw={"height_ratios": [3, 1.3, 2.2]}
@@ -939,6 +995,7 @@ def save_and_send_chart(
         "rsi": "#2ca02c",
         "squeeze": "#ff7f0e",
         "w_bottom": "#17becf",
+        "inv_hs": "#e377c2",
     }
     labels = {
         "dsc": "1:DSC",
@@ -946,39 +1003,40 @@ def save_and_send_chart(
         "ma5": "3:MA5",
         "rsi": "4:RSI",
         "squeeze": "5:SQUEEZE",
-        "w_bottom": "6:W_BTM(TOPIX)",
+        "w_bottom": "6:W_BTM",
+        "inv_hs": "7:INV_HS(TOPIX)",
     }
 
-    ax1.plot(df_5.index, df_5["equity_man"], label="Base: 5-Strategy + M4", color="#777777", linestyle="--", linewidth=1.6)
-    ax1.plot(df_6.index, df_6["equity_man"], label="New: 6-Strategy (+TOPIX W-Bottom) + M4", color="#111111", linewidth=2.1)
+    ax1.plot(df_6.index, df_6["equity_man"], label="Base: 6-Strategy + M4", color="#777777", linestyle="--", linewidth=1.6)
+    ax1.plot(df_7.index, df_7["equity_man"], label="New: 7-Strategy (+TOPIX Inv-H&S) + M4", color="#111111", linewidth=2.1)
     ax1.axhline(BT_CONFIG["INITIAL_CAPITAL"] / 10000.0, color="black", linestyle=":", linewidth=1.0, alpha=0.5)
 
-    buy_dates = [dt for dt, row in df_6.iterrows() if "w_bottom" in row["buys"]]
+    buy_dates = [dt for dt, row in df_7.iterrows() if "inv_hs" in row["buys"]]
     if buy_dates:
-        buy_vals = [df_6.loc[dt, "equity_man"] for dt in buy_dates]
+        buy_vals = [df_7.loc[dt, "equity_man"] for dt in buy_dates]
         ax1.scatter(
-            buy_dates, buy_vals, color=colors["w_bottom"], marker="D", s=60, zorder=6,
-            label="Buy 6:W_BTM(TOPIX)"
+            buy_dates, buy_vals, color=colors["inv_hs"], marker="*", s=95, zorder=6,
+            label="Buy 7:INV_HS(TOPIX)"
         )
-    ax1.set_title(f"Comparison: 5-Strategy M4 vs 6-Strategy (+TOPIX W-Bottom) M4 [{tf_label}]", fontsize=13, fontweight="bold")
+    ax1.set_title(f"Comparison: 6-Strategy M4 vs 7-Strategy (+TOPIX Inv-H&S) M4 [{tf_label}]", fontsize=13, fontweight="bold")
     ax1.set_ylabel("Equity (10k JPY)", fontsize=10)
     ax1.grid(True, linestyle="--", alpha=0.4)
     ax1.legend(loc="upper left", ncol=4, fontsize=8.5)
 
-    ax2.fill_between(df_5.index, df_5["dd_pct"], 0, color="#888888", alpha=0.22, label="Base 5-Strategy DD (%)")
-    ax2.plot(df_6.index, df_6["dd_pct"], color="#d62728", linewidth=1.3, label="New 6-Strategy DD (%)")
+    ax2.fill_between(df_6.index, df_6["dd_pct"], 0, color="#888888", alpha=0.22, label="Base 6-Strategy DD (%)")
+    ax2.plot(df_7.index, df_7["dd_pct"], color="#d62728", linewidth=1.3, label="New 7-Strategy DD (%)")
     ax2.set_ylabel("DD (%)", fontsize=10)
     ax2.grid(True, linestyle="--", alpha=0.4)
     ax2.legend(loc="lower left", fontsize=8.5)
 
-    pos_bottom = np.zeros(len(df_6))
-    neg_bottom = np.zeros(len(df_6))
-    for st_key in ALL_6_KEYS:
-        vals = df_6[f"pnl_{st_key}"].values
+    pos_bottom = np.zeros(len(df_7))
+    neg_bottom = np.zeros(len(df_7))
+    for st_key in ALL_7_KEYS:
+        vals = df_7[f"pnl_{st_key}"].values
         pos_vals = np.where(vals > 0, vals, 0.0)
         neg_vals = np.where(vals < 0, vals, 0.0)
-        ax3.bar(df_6.index, pos_vals, bottom=pos_bottom, color=colors[st_key], width=1.2, alpha=0.85, label=f"PnL {labels[st_key]}")
-        ax3.bar(df_6.index, neg_vals, bottom=neg_bottom, color=colors[st_key], width=1.2, alpha=0.85)
+        ax3.bar(df_7.index, pos_vals, bottom=pos_bottom, color=colors[st_key], width=1.2, alpha=0.85, label=f"PnL {labels[st_key]}")
+        ax3.bar(df_7.index, neg_vals, bottom=neg_bottom, color=colors[st_key], width=1.2, alpha=0.85)
         pos_bottom += pos_vals
         neg_bottom += neg_vals
 
@@ -986,7 +1044,7 @@ def save_and_send_chart(
     ax3.set_ylabel("Daily Realized PnL (10k JPY)", fontsize=10)
     ax3.set_xlabel("Date", fontsize=10)
     ax3.grid(True, linestyle="--", alpha=0.4)
-    ax3.legend(loc="upper left", ncol=3, fontsize=8.0)
+    ax3.legend(loc="upper left", ncol=4, fontsize=8.0)
 
     ax3.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m" if BT_CONFIG["TIMEFRAME_MODE"] == "1h" else "%m-%d"))
     fig.autofmt_xdate()
@@ -997,12 +1055,12 @@ def save_and_send_chart(
 
     if WEBHOOK_URL:
         try:
-            st6 = res_new6["by_strategy"].get("w_bottom", {"count": 0, "win_rate": 0.0, "pnl": 0.0})
+            st7 = res_new7["by_strategy"].get("inv_hs", {"count": 0, "win_rate": 0.0, "pnl": 0.0})
             summary_msg = (
-                f"📊 **新6本体制（＋TOPIX連動ダブルボトム）比較検証 [{tf_label}]**\n"
-                f"・基準（現行5戦略＋M4）：PF {res_base5['pf']:.2f} / 勝率 {res_base5['win_rate']:.1f}% / MDD {res_base5['max_dd_pct']:.1f}% / 最終 {res_base5['final_gross']/10000:,.1f}万円\n"
-                f"・検証（新6戦略＋M4）：**PF {res_new6['pf']:.2f} / 勝率 {res_new6['win_rate']:.1f}% / MDD {res_new6['max_dd_pct']:.1f}% / 最終 {res_new6['final_gross']/10000:,.1f}万円**\n"
-                f"　┗ 6位 ダブルボトム：{st6['count']}回 / 勝率 {st6['win_rate']:.1f}% / {st6['pnl']/10000:+.1f}万円"
+                f"📊 **新7本体制（＋TOPIX連動・逆三尊）比較検証 [{tf_label}]**\n"
+                f"・基準（現行6戦略＋M4）：PF {res_base6['pf']:.2f} / 勝率 {res_base6['win_rate']:.1f}% / MDD {res_base6['max_dd_pct']:.1f}% / 最終 {res_base6['final_gross']/10000:,.1f}万円\n"
+                f"・検証（新7戦略＋M4）：**PF {res_new7['pf']:.2f} / 勝率 {res_new7['win_rate']:.1f}% / MDD {res_new7['max_dd_pct']:.1f}% / 最終 {res_new7['final_gross']/10000:,.1f}万円**\n"
+                f"　┗ 7位 逆三尊：{st7['count']}回 / 勝率 {st7['win_rate']:.1f}% / {st7['pnl']/10000:+.1f}万円"
             )
             with open(filename, "rb") as f:
                 res = requests.post(
@@ -1017,7 +1075,7 @@ def save_and_send_chart(
             print(f"[Warn] Discord画像送信失敗: {e}")
 
 # ==============================================================================
-# backtest_6strat_compare.py [Part 10 / 10]
+# backtest_7strat_ihs.py [Part 10 / 10]
 # サマリー出力・メイン実行
 # ==============================================================================
 def print_summary(title: str, res: dict[str, Any]) -> None:
@@ -1095,12 +1153,12 @@ def main() -> None:
         if out is not None:
             sim_signals_m4.append({**s, **out})
 
-    res_base5 = run_portfolio_simulation(sim_signals_m4, BASE_5_KEYS, pre_panic_by_date, dsc_count_by_date, median_vr_map)
-    res_new6 = run_portfolio_simulation(sim_signals_m4, ALL_6_KEYS, pre_panic_by_date, dsc_count_by_date, median_vr_map)
+    res_base6 = run_portfolio_simulation(sim_signals_m4, BASE_6_KEYS, pre_panic_by_date, dsc_count_by_date, median_vr_map)
+    res_new7 = run_portfolio_simulation(sim_signals_m4, ALL_7_KEYS, pre_panic_by_date, dsc_count_by_date, median_vr_map)
 
-    print_summary(f"基準：現行5戦略 ＋ TOPIX連動M4出口 [{tf_label}]", res_base5)
-    print_summary(f"検証：新6戦略（＋TOPIX連動ダブルボトム）＋ M4出口 [{tf_label}]", res_new6)
-    save_and_send_chart(res_base5, res_new6)
+    print_summary(f"基準：現行6戦略 ＋ TOPIX連動M4出口 [{tf_label}]", res_base6)
+    print_summary(f"検証：新7戦略（＋TOPIX連動・逆三尊）＋ M4出口 [{tf_label}]", res_new7)
+    save_and_send_chart(res_base6, res_new7)
 
 if __name__ == "__main__":
     main()
