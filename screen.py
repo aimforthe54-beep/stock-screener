@@ -1,6 +1,6 @@
 # ==============================================================================
 # screen.py [Part 1 / 11]
-# 本番用スクリーニングスクリプト（新6本体制・Yahoo信用残ピンポイント取得・最終シンプル表示版）
+# 本番用スクリーニングスクリプト（新6本体制・Yahoo信用残前週比・チャンネル分離表画像版）
 # ==============================================================================
 import argparse
 import csv
@@ -17,13 +17,17 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from zoneinfo import ZoneInfo
 
-for pkg in ("openpyxl", "xlrd", "jpholiday"):
+for pkg in ("openpyxl", "xlrd", "jpholiday", "matplotlib", "japanize-matplotlib"):
     try:
-        __import__(pkg)
+        __import__(pkg.replace("-", "_"))
     except ImportError:
         subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", pkg])
 
+import japanize_matplotlib
 import jpholiday
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import requests
@@ -36,7 +40,7 @@ JST = ZoneInfo("Asia/Tokyo")
 
 # ★休日スキップ設定（True: 土日祝はスキップ / False: 土日祝でも強制実行）
 # ※Trueのままでも、GitHub Actionsの「Run workflow(手動実行)」時は自動で実行されます
-SKIP_HOLIDAY = True
+SKIP_HOLIDAY = False
 
 CONFIG = {
     # --- 資金・全体基本条件 ---
@@ -74,6 +78,7 @@ CONFIG = {
 }
 
 WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
+TABLE_WEBHOOK_URL = os.environ.get("DISCORD_TABLE_WEBHOOK_URL", "").strip()
 BOT_TOKEN = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
 CONFIG_CHANNEL_ID = os.environ.get("DISCORD_CONFIG_CHANNEL_ID", "").strip()
 
@@ -443,7 +448,6 @@ def fetch_yahoo_margin_for_ticker(ticker_code: str) -> tuple[float | None, float
         if res.status_code != 200:
             return None, None, None
         text = BeautifulSoup(res.text, "html.parser").get_text(" ", strip=True)
-        # 信用買残から信用売残の手前までを切り出して抽出
         m_sec = re.search(r"信用買残(.*?)信用売残", text)
         sec = m_sec.group(1) if m_sec else text[:300]
 
@@ -460,7 +464,7 @@ def fetch_yahoo_margin_for_ticker(ticker_code: str) -> tuple[float | None, float
         return buy_bal, diff_val, ratio_val
     except Exception:
         return None, None, None
-        
+
 def is_perfect_order(df: pd.DataFrame, reverse: bool = False) -> bool:
     if len(df) < 80:
         return False
@@ -477,7 +481,6 @@ def is_perfect_order(df: pd.DataFrame, reverse: bool = False) -> bool:
     if reverse:
         return (c_now < m5 < m25 < m75) and (m5 < m5_prev) and (m25 < m25_prev) and (m75 < m75_prev)
     return (c_now > m5 > m25 > m75) and (m5 > m5_prev) and (m25 > m25_prev) and (m75 > m75_prev)
-
 # ==============================================================================
 # screen.py [Part 6 / 11]
 # ==============================================================================
@@ -551,7 +554,6 @@ def calc_indicators(df: pd.DataFrame) -> dict[str, Any] | None:
     ).max(axis=1)
     atr14 = float(tr.rolling(14).mean().iloc[-1])
     recent_low_3d = float(low_s.iloc[-3:].min())
-
 # ==============================================================================
 # screen.py [Part 7 / 11]
 # ==============================================================================
@@ -775,56 +777,30 @@ def save_log_csv(date_str: str, items: list[dict[str, Any]]) -> None:
     path = CONFIG["LOG_CSV_PATH"]
     file_exists = os.path.exists(path)
     fieldnames = [
-        "date",
-        "code",
-        "name",
-        "sector",
-        "strategy",
-        "close",
-        "order_type",
-        "entry_price",
-        "tp_price",
-        "sl_price",
-        "rr",
-        "rsi",
-        "kairi_5",
-        "kairi_25",
-        "days_to_cover",
-        "buy_change_pct",
-        "earnings_date",
+        "date", "code", "name", "sector", "strategy", "close", "order_type",
+        "entry_price", "tp_price", "sl_price", "rr", "rsi", "kairi_5", "kairi_25",
+        "days_to_cover", "buy_change_pct", "earnings_date",
     ]
     with open(path, "a", newline="", encoding="utf-8-sig") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         if not file_exists:
             writer.writeheader()
         for it in items:
-            writer.writerow(
-                {
-                    "date": date_str,
-                    "code": it["code"],
-                    "name": it["name"],
-                    "sector": it["sector"],
-                    "strategy": it["strategy_key"],
-                    "close": it["close"],
-                    "order_type": it["order_type"],
-                    "entry_price": it["entry_price"],
-                    "tp_price": it["tp_price"],
-                    "sl_price": it["sl_price"],
-                    "rr": round(it["rr"], 2),
-                    "rsi": round(it["rsi"], 1),
-                    "kairi_5": round(it["kairi_5"], 2),
-                    "kairi_25": round(it["kairi_25"], 2),
-                    "days_to_cover": round(it["days_to_cover"], 2) if it["days_to_cover"] is not None else "",
-                    "buy_change_pct": round(it["buy_change_pct"], 2) if it["buy_change_pct"] is not None else "",
-                    "earnings_date": it.get("earnings_date", "-"),
-                }
-            )
+            writer.writerow({
+                "date": date_str, "code": it["code"], "name": it["name"], "sector": it["sector"],
+                "strategy": it["strategy_key"], "close": it["close"], "order_type": it["order_type"],
+                "entry_price": it["entry_price"], "tp_price": it["tp_price"], "sl_price": it["sl_price"],
+                "rr": round(it["rr"], 2), "rsi": round(it["rsi"], 1),
+                "kairi_5": round(it["kairi_5"], 2), "kairi_25": round(it["kairi_25"], 2),
+                "days_to_cover": round(it["days_to_cover"], 2) if it["days_to_cover"] is not None else "",
+                "buy_change_pct": round(it["buy_change_pct"], 2) if it["buy_change_pct"] is not None else "",
+                "earnings_date": it.get("earnings_date", "-"),
+            })
 
 def send_discord(messages: list[str]) -> None:
     if not WEBHOOK_URL:
         print("\n".join(messages))
         return
-
     chunks: list[str] = []
     cur = ""
     for line in messages:
@@ -835,44 +811,98 @@ def send_discord(messages: list[str]) -> None:
             cur = f"{cur}\n{line}" if cur else line
     if cur:
         chunks.append(cur)
-
     for idx, chunk in enumerate(chunks):
         res = requests.post(WEBHOOK_URL, json={"content": chunk}, timeout=20)
         res.raise_for_status()
         if idx < len(chunks) - 1:
             time.sleep(0.8)
 
-def build_trade_guide(
-    item: dict[str, Any],
-    day5_td: datetime.date,
-    day10_td: datetime.date,
-    is_m4_mode: bool,
-) -> str:
+def send_discord_table_image(
+    items: list[dict[str, Any]], date_str: str, next_str: str,
+    day5_td: datetime.date, day10_td: datetime.date, is_m4_mode: bool,
+) -> None:
+    if not TABLE_WEBHOOK_URL or not items:
+        return
+    out_path = "screening_table.png"
+    day5_str = f"{day5_td.month}/{day5_td.day}"
+    day10_str = f"{day10_td.month}/{day10_td.day}"
+    headers = ["戦略", "銘柄", "前日終値", "買い注文", "利確ライン", "損切り", "撤退 / 期限"]
+    rows = []
+    for idx, it in enumerate(items, 1):
+        st = it["strategy_key"]
+        tp_pct = ((it["tp_price"] - it["entry_price"]) / it["entry_price"]) * 100
+        sl_pct = ((it["sl_price"] - it["entry_price"]) / it["entry_price"]) * 100
+        trail_trig = round_to_tick(it["entry_price"] * 1.025, mode="ceil")
+        cut5_line = round_to_tick(it["entry_price"] * 1.005, mode="ceil")
+        st_short = it["strategy_label"].split(":", 1)[-1].replace("(指値)", "").replace("(成行)", "").replace("(逆指値)", "")
+        col_st = f"{idx}. {st_short}"
+        col_name = f"{it['name'][:8]}\n({it['code']})"
+        col_close = f"{fmt_price(it['close'])}円\n({it['daily_gain_pct']:+.1f}%)"
+        if st in ("squeeze", "w_bottom"):
+            max_open = round_to_tick(it["entry_price"] * 1.03, mode="floor")
+            col_buy = f"逆指値 {fmt_price(it['entry_price'])}円\n(上限 {fmt_price(max_open)}円)"
+        elif it["order_type"] == "limit":
+            col_buy = f"指値 {fmt_price(it['entry_price'])}円\n({it['limit_disc_pct']:+.1f}%)"
+        else:
+            col_buy = f"寄付指値\n{fmt_price(it['max_gap_open'])}円"
+        if is_m4_mode:
+            trig_p = it["tp_price"] if st == "dsc" else trail_trig
+            trig_pct = tp_pct if st == "dsc" else 2.5
+            col_tp = f"{fmt_price(trig_p)}円(+{trig_pct:.1f}%)\n超→高値-1%逆指"
+            col_end = f"{day5_str} {fmt_price(cut5_line)}未満引成\n最終 {day10_str} 引成"
+        else:
+            col_tp = f"指値 {fmt_price(it['tp_price'])}円\n(+{tp_pct:.1f}%)"
+            col_end = f"最終 {day10_str} 引成\n(RR 1:{it['rr']:.2f})"
+        col_sl = f"{fmt_price(it['sl_price'])}円\n({sl_pct:.1f}%)"
+        rows.append([col_st, col_name, col_close, col_buy, col_tp, col_sl, col_end])
+
+    fig_h = max(2.2, 1.1 + len(rows) * 0.72)
+    fig, ax = plt.subplots(figsize=(12.5, fig_h))
+    ax.axis("off")
+    title_mode = "利益追従モード" if is_m4_mode else "固定利確モード"
+    ax.set_title(f"日本株スイングスクリーニング一覧  {date_str} → 翌営業日 {next_str} 向け【{title_mode}】", fontsize=13, fontweight="bold", loc="left", pad=12)
+    table = ax.table(cellText=rows, colLabels=headers, colWidths=[0.14, 0.14, 0.11, 0.16, 0.17, 0.12, 0.16], loc="center", cellLoc="center")
+    table.auto_set_font_size(False)
+    table.set_fontsize(9.5)
+    table.scale(1.0, 2.3)
+    for (r, c), cell in table.get_celld().items():
+        cell.set_edgecolor("#CCCCCC")
+        cell.set_linewidth(0.8)
+        if r == 0:
+            cell.set_facecolor("#1E293B")
+            cell.get_text().set_color("white")
+            cell.get_text().set_weight("bold")
+        else:
+            cell.set_facecolor("#F8FAFC" if r % 2 == 1 else "#FFFFFF")
+            if c in (1, 3):
+                cell.get_text().set_weight("bold")
+            if c == 4:
+                cell.get_text().set_color("#B91C1C")
+            elif c == 5:
+                cell.get_text().set_color("#1D4ED8")
+    plt.tight_layout()
+    plt.savefig(out_path, dpi=180, bbox_inches="tight")
+    plt.close(fig)
+    caption = f"📊 **{date_str} → {next_str} 向け 抽出一覧（{len(items)}銘柄 / {title_mode}）**"
+    with open(out_path, "rb") as f:
+        res = requests.post(TABLE_WEBHOOK_URL, data={"content": caption}, files={"file": (out_path, f, "image/png")}, timeout=25)
+        res.raise_for_status()
+
+def build_trade_guide(item: dict[str, Any], day5_td: datetime.date, day10_td: datetime.date, is_m4_mode: bool) -> str:
     st = item["strategy_key"]
     day5_str = f"{day5_td.month}/{day5_td.day}({WEEKDAY_JP[day5_td.weekday()]})"
     day10_str = f"{day10_td.month}/{day10_td.day}({WEEKDAY_JP[day10_td.weekday()]})"
-
     tp_pct = ((item["tp_price"] - item["entry_price"]) / item["entry_price"]) * 100
     sl_pct = ((item["sl_price"] - item["entry_price"]) / item["entry_price"]) * 100
     trail_trig = round_to_tick(item["entry_price"] * 1.025, mode="ceil")
     cut5_line = round_to_tick(item["entry_price"] * 1.005, mode="ceil")
-
     if st in ("squeeze", "w_bottom"):
         max_stop_open = round_to_tick(item["entry_price"] * 1.03, mode="floor")
-        entry_line = (
-            f"🛒 **買い**：**逆指値 {fmt_price(item['entry_price'])}円以上 成行**"
-            f"（上限 {fmt_price(max_stop_open)}円 / 当日限り）"
-        )
+        entry_line = f"🛒 **買い**：**逆指値 {fmt_price(item['entry_price'])}円以上 成行**（上限 {fmt_price(max_stop_open)}円 / 当日限り）"
     elif item["order_type"] == "limit":
-        entry_line = (
-            f"🛒 **買い**：**指値 {fmt_price(item['entry_price'])}円**"
-            f"（前日比 {item['limit_disc_pct']:+.2f}% / 当日限り）"
-        )
+        entry_line = f"🛒 **買い**：**指値 {fmt_price(item['entry_price'])}円**（前日比 {item['limit_disc_pct']:+.2f}% / 当日限り）"
     else:
-        entry_line = (
-            f"🛒 **買い**：**寄付指値 {fmt_price(item['max_gap_open'])}円**"
-        )
-
+        entry_line = f"🛒 **買い**：**寄付指値 {fmt_price(item['max_gap_open'])}円**"
     if is_m4_mode:
         trig_p = item["tp_price"] if st == "dsc" else trail_trig
         trig_pct = tp_pct if st == "dsc" else 2.5
@@ -887,7 +917,6 @@ def build_trade_guide(
             f"🛑 **損切り**：**{fmt_price(item['sl_price'])}円（{sl_pct:.1f}%）** 割れで**逆指値成売り**\n"
             f"⏰ **期限**：{day10_str} 引成（RR 1:{item['rr']:.2f}）"
         )
-
     return f"{entry_line}\n{exit_lines}"
 # ==============================================================================
 # screen.py [Part 10 / 11]
@@ -1144,6 +1173,7 @@ def main() -> None:
             )
 
     send_discord(lines)
+    send_discord_table_image(final_hits, date_str, next_str, day5_td, day10_td, is_m4_mode)
     print(f"[{date_str}] スクリーニング完了: {len(final_hits)}件通知")
 
 if __name__ == "__main__":
