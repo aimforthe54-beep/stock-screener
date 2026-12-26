@@ -742,56 +742,60 @@ def extract_raw_candidates(
                     ):
                         candidates.append(("w_bottom", "stop", stop_buy_w, sl_w, rr_w))
 
-        # 7位：[TOPIX連動] 逆三尊（ヘッドアンドショルダーズ・ボトム）
+        # 7位：[TOPIX連動] 逆三尊（実戦向けに区間・深さ・MA条件を適正化）
         if is_topix_srank_ok and BT_CONFIG.get("ENABLE_INV_HS", True):
-            ls_s = low.iloc[i - 52 : i - 30]   # 左肩区間
-            hd_s = low.iloc[i - 30 : i - 14]   # 頭（最安値）区間
-            rs_s = low.iloc[i - 14 : i]        # 右肩区間
-            if len(ls_s) >= 10 and len(hd_s) >= 8 and len(rs_s) >= 6:
-                ls_val = float(ls_s.min())
-                hd_val = float(hd_s.min())
-                rs_val = float(rs_s.min())
-                ls_pos = int(np.argmin(ls_s.values)) + (i - 52)
-                hd_pos = int(np.argmin(hd_s.values)) + (i - 30)
-                rs_pos = int(np.argmin(rs_s.values)) + (i - 14)
+            win_low = low.iloc[i - 45 : i]
+            win_high = high.iloc[i - 45 : i]
+            if len(win_low) >= 35:
+                # 過去45日間の最安値を「頭（Head）」とする
+                hd_rel = int(np.argmin(win_low.values))
+                # 頭の左右にそれぞれ最低6営業日以上の余白があること
+                if 6 <= hd_rel <= len(win_low) - 7:
+                    ls_sub = win_low.iloc[: hd_rel - 2]
+                    rs_sub = win_low.iloc[hd_rel + 3 :]
+                    if len(ls_sub) >= 4 and len(rs_sub) >= 4:
+                        ls_val = float(ls_sub.min())
+                        hd_val = float(win_low.iloc[hd_rel])
+                        rs_val = float(rs_sub.min())
+                        ls_rel = int(np.argmin(ls_sub.values))
+                        rs_rel = hd_rel + 3 + int(np.argmin(rs_sub.values))
 
-                if (hd_pos - ls_pos >= 5) and (rs_pos - hd_pos >= 5):
-                    p1_high = float(high.iloc[ls_pos : hd_pos + 1].max())
-                    p2_high = float(high.iloc[hd_pos : rs_pos + 1].max())
-                    neckline_ihs = max(p1_high, p2_high)
+                        p1_high = float(win_high.iloc[ls_rel : hd_rel + 1].max())
+                        p2_high = float(win_high.iloc[hd_rel : rs_rel + 1].max())
+                        neckline_ihs = max(p1_high, p2_high)
 
-                    # 頭が両肩より3.5%以上深く、左肩と右肩の底が揃っている（右肩切り上げ許容）
-                    deep_head = (hd_val <= min(ls_val, rs_val) * 0.965) if min(ls_val, rs_val) > 0 else False
-                    shoulders_ok = (abs(ls_val - rs_val) / ls_val <= 0.025) and (rs_val >= ls_val * 0.980) if ls_val > 0 else False
-                    peaks_ok = (abs(p1_high - p2_high) / neckline_ihs <= 0.025) and (neckline_ihs >= max(ls_val, rs_val) * 1.03) if neckline_ihs > 0 else False
+                        # 頭が両肩より2.0%以上深く、右肩が左肩を大きく割り込んでいない（-3%以内）
+                        deep_head = (hd_val <= min(ls_val, rs_val) * 0.980) if min(ls_val, rs_val) > 0 else False
+                        shoulders_ok = (rs_val >= ls_val * 0.970) and (abs(ls_val - rs_val) / ls_val <= 0.045) if ls_val > 0 else False
+                        peaks_ok = (neckline_ihs >= max(ls_val, rs_val) * 1.03) if neckline_ihs > 0 else False
 
-                    stop_buy_ihs = round_to_tick(neckline_ihs + 0.1, mode="ceil")
-                    dist_ihs = ((stop_buy_ihs - c_now) / c_now) * 100
-                    sl_ihs = round_to_tick(max(rs_val * 0.995, m5 * 0.995, stop_buy_ihs * 0.970), mode="floor")
-                    risk_ihs = max(stop_buy_ihs - sl_ihs, atr * 0.5)
-                    tp_ihs = round_to_tick(stop_buy_ihs + (risk_ihs * 2.0), mode="ceil")
-                    rr_ihs = (tp_ihs - stop_buy_ihs) / max(stop_buy_ihs - sl_ihs, 0.01)
+                        stop_buy_ihs = round_to_tick(neckline_ihs + 0.1, mode="ceil")
+                        dist_ihs = ((stop_buy_ihs - c_now) / c_now) * 100
+                        sl_ihs = round_to_tick(max(rs_val * 0.995, m5 * 0.992, stop_buy_ihs * 0.968), mode="floor")
+                        risk_ihs = max(stop_buy_ihs - sl_ihs, atr * 0.5)
+                        tp_ihs = round_to_tick(stop_buy_ihs + (risk_ihs * 2.0), mode="ceil")
+                        rr_ihs = (tp_ihs - stop_buy_ihs) / max(stop_buy_ihs - sl_ihs, 0.01)
 
-                    ma_rsi_ok_ihs = (
-                        (c_now > m5)
-                        and (c_now > m25)
-                        and (m5 > m5_prev)
-                        and (ma25_slope >= -0.15)
-                        and (kairi_5 <= 3.5)
-                        and (45.0 <= r_now <= 65.0)
-                        and (r_now > r_prev)
-                    )
+                        # 底値圏からの転換初動のため MA25 未満でも許容（5MA上向き＆RSI 45〜68）
+                        ma_rsi_ok_ihs = (
+                            (c_now > m5)
+                            and (m5 > m5_prev)
+                            and (kairi_5 <= 4.0)
+                            and (45.0 <= r_now <= 68.0)
+                            and (r_now > r_prev)
+                        )
 
-                    if (
-                        deep_head
-                        and shoulders_ok
-                        and peaks_ok
-                        and ma_rsi_ok_ihs
-                        and (0.2 <= dist_ihs <= 2.0)
-                        and (c_now > o_now)
-                        and (rr_ihs >= BT_CONFIG["MIN_RR_IHS"])
-                    ):
-                        candidates.append(("inv_hs", "stop", stop_buy_ihs, sl_ihs, rr_ihs))
+                        if (
+                            deep_head
+                            and shoulders_ok
+                            and peaks_ok
+                            and ma_rsi_ok_ihs
+                            and (0.2 <= dist_ihs <= 2.5)
+                            and (c_now > o_now)
+                            and (rr_ihs >= BT_CONFIG["MIN_RR_IHS"])
+                        ):
+                            candidates.append(("inv_hs", "stop", stop_buy_ihs, sl_ihs, rr_ihs))
+
 
         if candidates:
             candidates.sort(key=lambda x: STRATEGY_PRIORITY[x[0]])
