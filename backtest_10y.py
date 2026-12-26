@@ -1,6 +1,6 @@
 # ==============================================================================
-# backtest_7strat_ihs.py [Part 1 / 10]
-# 比較検証用：現行6戦略(M4) vs 新7戦略(+TOPIX連動・逆三尊 / M4)
+# backtest_7strat_ihs.py [Part 1 / 12]
+# 比較検証用：最新本番仕様・新6戦略(M4) vs 新7戦略(+TOPIX連動・逆三尊 / M4)
 # ※ TIMEFRAME_MODE を "1h" または "5m" に変えるだけで自動切替
 # ==============================================================================
 import datetime
@@ -38,24 +38,27 @@ BT_CONFIG = {
     "INITIAL_CAPITAL": 3_000_000,
     "MAX_POSITIONS": 3,
     "DAILY_PERIOD": "3y",
-    "MAX_BUDGET": 1_000_000,
-    "MIN_TURNOVER_20D": 500_000_000,
-    "MIN_VOL_SELLCLIMAX": 500_000,
+    "MAX_BUDGET": 1_000_000,                 # 基準1枠注文上限（複利時は資産÷3に連動）
+    "UNIVERSE_MIN_TURNOVER_20D": 500_000_000,# 全市場急落率の分母用（プライム流動性基準：5億円固定）
+    "MIN_TURNOVER_MULT": 500,                # 全体最低売買代金 ＝ 1枠注文金額 × 500倍
+    "LIMIT_TURNOVER_MULT": 1000,             # 指値戦略最低売買代金 ＝ 1枠注文金額 × 1,000倍
+    "DSC_MIN_VOL_MULT": 300,                 # セリクラ最低20日出来高 ＝ 買付予定株数 × 300倍
+    "LIMIT_MIN_VOL_RATIO": 0.60,             # 指値戦略(MA25/MA5)の最低出来高倍率（本番同期）
+    "MIN_RR_LIMIT": 1.50,                    # 指値戦略(MA25/MA5)の最低RR（本番同期）
+    "MIN_RR_DIRECT": 1.30,                   # 4位：RSI押し目の最低RR
+    "MIN_RR_SQUEEZE": 1.35,                  # 5位：三角保ち合いの最低RR
+    "MIN_RR_W_BOTTOM": 1.80,                 # 6位：TOPIX連動・ダブルボトムの最低RR
+    "MIN_RR_IHS": 1.80,                      # 7位：TOPIX連動・逆三尊の最低RR
     "MAX_KAIRI_5MA": 5.0,
     "MAX_DAILY_GAIN": 3.5,
     "MAX_DROP_30D_HIGH": -10.0,
-    "MIN_RR_LIMIT": 1.35,
-    "MIN_RR_DIRECT": 1.30,
-    "MIN_RR_SQUEEZE": 1.35,
-    "MIN_RR_W_BOTTOM": 1.80,
-    "MIN_RR_IHS": 1.80,            # 7位：TOPIX連動・逆三尊の最低RR
     "ENABLE_SQUEEZE": True,
     "ENABLE_DOUBLE_BOTTOM": True,
-    "ENABLE_INV_HS": True,         # 7位：TOPIX連動＆過熱自重 逆三尊
-    "TOPIX_MAX_RSI": 70.0,         # TOPIXのRSIが70超（上がりすぎ）の日は自重
+    "ENABLE_INV_HS": True,
+    "TOPIX_MAX_RSI": 70.0,
     "MAX_GAP_UP_PCT": 1.5,
-    "PANIC_ALERT_COUNT": 8,
-    "PRE_PANIC_CRASH_COUNT": 15,
+    "PANIC_ALERT_PCT": 1.0,                  # セリクラ警報：プライム全流動性銘柄の1.0%以上でDSC解禁
+    "PRE_PANIC_CRASH_PCT": 2.0,              # 暴落警戒モード：プライム全流動性銘柄の2.0%以上で新規買い停止
     "MAX_HOLD_DAYS": 10,
     "TAX_RATE": 0.20315,
     "CHUNK_SIZE": 500,
@@ -85,13 +88,7 @@ BASE_6_KEYS = ("dsc", "ma25", "ma5", "rsi", "squeeze", "w_bottom")
 ALL_7_KEYS = ("dsc", "ma25", "ma5", "rsi", "squeeze", "w_bottom", "inv_hs")
 
 STRATEGY_PRIORITY = {
-    "dsc": 1,
-    "ma25": 2,
-    "ma5": 3,
-    "rsi": 4,
-    "squeeze": 5,
-    "w_bottom": 6,
-    "inv_hs": 7,
+    "dsc": 1, "ma25": 2, "ma5": 3, "rsi": 4, "squeeze": 5, "w_bottom": 6, "inv_hs": 7,
 }
 
 STRATEGY_LABELS = {
@@ -104,7 +101,7 @@ STRATEGY_LABELS = {
     "inv_hs": "7位:[TOPIX連動]逆三尊",
 }
 # ==============================================================================
-# backtest_7strat_ihs.py [Part 2 / 10]
+# backtest_7strat_ihs.py [Part 2 / 12]
 # Tick丸め・地合い判定・データ正規化・TOPIX判定マップ(M4＆過熱自重)
 # ==============================================================================
 def round_to_tick(price: float, mode: str = "nearest") -> float:
@@ -196,7 +193,10 @@ def normalize_ohlcv_df(raw_df: pd.DataFrame) -> pd.DataFrame | None:
     df = df.dropna(subset=["Open", "High", "Low", "Close"])
     df["Volume"] = df["Volume"].fillna(0.0)
     return df if not df.empty else None
-
+# ==============================================================================
+# backtest_7strat_ihs.py [Part 3 / 12]
+# TOPIX判定マップ・東証プライム銘柄リスト・日中足データ取得
+# ==============================================================================
 def build_topix_maps() -> tuple[dict[datetime.date, bool], dict[datetime.date, bool]]:
     m4_map: dict[datetime.date, bool] = {}
     srank_ok_map: dict[datetime.date, bool] = {}
@@ -237,10 +237,7 @@ def build_topix_maps() -> tuple[dict[datetime.date, bool], dict[datetime.date, b
     except Exception as e:
         print(f"[Warn] TOPIX(1306.T)の判定マップ作成失敗: {e}")
     return m4_map, srank_ok_map
-# ==============================================================================
-# backtest_7strat_ihs.py [Part 3 / 10]
-# 銘柄取得・日中足(1h/5m)取得・約定シミュレーション(前半)
-# ==============================================================================
+
 def get_prime_tickers() -> dict[str, str]:
     try:
         url = f"{JPX_BASE}/markets/statistics-equities/misc/01.html"
@@ -303,7 +300,10 @@ def fetch_intraday_data(codes: list[str]) -> dict[str, pd.DataFrame]:
             continue
         time.sleep(0.5)
     return intraday_map
-
+# ==============================================================================
+# backtest_7strat_ihs.py [Part 4 / 12]
+# 約定・利確・損切り・トレーリング・5日目撤退シミュレーション（日中足）
+# ==============================================================================
 def simulate_trade_outcome_intraday(
     df_daily: pd.DataFrame,
     df_intra: pd.DataFrame | None,
@@ -395,7 +395,6 @@ def simulate_trade_outcome_intraday(
         trail_trigger = round_to_tick(actual_entry * 1.025, mode="ceil")
 
     cut5_price = round_to_tick(actual_entry * 1.005, mode="ceil")
-
     after_entry = sub_m.loc[sub_m.index >= entry_time]
     hold_dates = sorted(list({ts.date() for ts in after_entry.index}))
     day5_date = hold_dates[4] if len(hold_dates) >= 5 else None
@@ -404,7 +403,10 @@ def simulate_trade_outcome_intraday(
     exit_date = None
     trailing_active = False
     peak_high = actual_entry
-
+# ==============================================================================
+# backtest_7strat_ihs.py [Part 5 / 12]
+# 約定・出口シミュレーション後半 ＆ 7戦略シグナル抽出（指標計算〜ループ準備）
+# ==============================================================================
     for bar_idx, (ts, bar) in enumerate(after_entry.iterrows()):
         b_open = float(bar["Open"])
         b_high = float(bar["High"])
@@ -462,14 +464,12 @@ def simulate_trade_outcome_intraday(
         "entry_price": actual_entry,
         "ret_pct": ret_pct,
     }
-# ==============================================================================
-# backtest_7strat_ihs.py [Part 5 / 10]
-# 7戦略シグナル抽出（前半：指標計算〜ループ開始・TOPIX地合い連動）
-# ==============================================================================
+
 def extract_raw_candidates(
     code: str,
     name: str,
     df: pd.DataFrame,
+    universe_count_by_date: dict[Any, int],
     pre_panic_by_date: dict[Any, int],
     dsc_count_by_date: dict[Any, int],
     vol_ratios_by_date: dict[Any, list[float]],
@@ -500,7 +500,10 @@ def extract_raw_candidates(
 
     macd = close.ewm(span=12, adjust=False).mean() - close.ewm(span=26, adjust=False).mean()
     macd_sig = macd.ewm(span=9, adjust=False).mean()
-
+# ==============================================================================
+# backtest_7strat_ihs.py [Part 6 / 12]
+# 7戦略シグナル抽出（全市場割合カウント・注文金額按分流動性・1位〜5位条件）
+# ==============================================================================
     vol_20d = vol.rolling(20).mean()
     vol_spike_3d = vol.rolling(3).max() / vol_20d.replace(0, float("nan"))
     turnover_20d = (close * vol).rolling(20).mean()
@@ -531,6 +534,7 @@ def extract_raw_candidates(
     dates = df.index
     n = len(df)
     short_code = code.replace(".T", "")
+    base_budget = BT_CONFIG["MAX_BUDGET"]
 
     for i in range(80, n - 1):
         d_key = dates[i]
@@ -544,10 +548,13 @@ def extract_raw_candidates(
         l_now = float(low.iloc[i])
         v_now = float(vol.iloc[i])
         v_20 = float(vol_20d.iloc[i])
+        t_20 = float(turnover_20d.iloc[i])
 
-        if c_now * 100 > BT_CONFIG["MAX_BUDGET"] or float(turnover_20d.iloc[i]) < BT_CONFIG["MIN_TURNOVER_20D"]:
+        if c_now <= 0 or t_20 < BT_CONFIG["UNIVERSE_MIN_TURNOVER_20D"]:
             continue
 
+        # ★全市場急落率（%）の母集団（プライム全流動性銘柄：売買代金5億円以上）
+        universe_count_by_date[d_key] = universe_count_by_date.get(d_key, 0) + 1
         vol_ratio = v_now / v_20 if v_20 > 0 else 0.0
         vol_ratios_by_date.setdefault(d_key.date(), []).append(vol_ratio)
 
@@ -566,9 +573,32 @@ def extract_raw_candidates(
         close_pos = ((c_now - l_now) / bar_range) if bar_range > 0 else 0.5
         is_strong_bull_ma25 = (c_now > o_now) and (close_pos >= 0.60)
 
-        if is_rpo and kairi_25 <= -7.0 and v_20 >= BT_CONFIG["MIN_VOL_SELLCLIMAX"]:
+        unit_cost = c_now * 100
+        est_shares = max(100, math.floor(base_budget / unit_cost) * 100) if unit_cost <= base_budget else 100
+        dsc_vol_ok = v_20 >= (est_shares * BT_CONFIG["DSC_MIN_VOL_MULT"])
+
+        if is_rpo and kairi_25 <= -7.0 and dsc_vol_ok:
             pre_panic_by_date[d_key] = pre_panic_by_date.get(d_key, 0) + 1
 
+        is_dsc_hit = (
+            dsc_vol_ok
+            and is_rpo
+            and l_now <= float(bb_lower.iloc[i])
+            and float(vol_spike_3d.iloc[i]) >= 1.8
+            and is_rebound
+            and ma25_slope <= -0.5
+            and kairi_25 <= -15.0
+        )
+        if is_dsc_hit:
+            dsc_count_by_date[d_key] = dsc_count_by_date.get(d_key, 0) + 1
+
+        # 注文上限内 かつ 注文金額×500倍以上の流動性がある銘柄のみ候補抽出
+        if unit_cost > base_budget or t_20 < base_budget * BT_CONFIG["MIN_TURNOVER_MULT"]:
+            continue
+# ==============================================================================
+# backtest_7strat_ihs.py [Part 7 / 12]
+# 7戦略シグナル抽出（1位〜6位条件）
+# ==============================================================================
         atr = float(atr14.iloc[i])
         raw_limit = c_now - (atr * 0.35)
         limit_buy = round_to_tick(min(max(raw_limit, c_now * 0.985), c_now * 0.994), mode="floor")
@@ -588,22 +618,17 @@ def extract_raw_candidates(
         candidates: list[tuple[str, str, float, float, float]] = []
 
         # 1位：ディープセリクラ（DSC）
-        if (
-            v_20 >= BT_CONFIG["MIN_VOL_SELLCLIMAX"]
-            and is_rpo
-            and l_now <= float(bb_lower.iloc[i])
-            and float(vol_spike_3d.iloc[i]) >= 1.8
-            and is_rebound
-            and ma25_slope <= -0.5
-            and kairi_25 <= -15.0
-        ):
-            dsc_count_by_date[d_key] = dsc_count_by_date.get(d_key, 0) + 1
+        if is_dsc_hit:
             candidates.append(("dsc", "direct", c_now, sl_dsc, rr_dsc))
 
         daily_gain = ((c_now - c_prev) / c_prev) * 100 if c_prev > 0 else 0.0
         kairi_5 = ((c_now - m5) / m5) * 100 if m5 > 0 else 99.0
         kairi_5_prev = ((c_prev - m5_prev) / m5_prev) * 100 if m5_prev > 0 else 99.0
         no_overheat = (daily_gain < BT_CONFIG["MAX_DAILY_GAIN"]) and (kairi_5 < BT_CONFIG["MAX_KAIRI_5MA"])
+        limit_filter_ok = (
+            vol_ratio >= BT_CONFIG["LIMIT_MIN_VOL_RATIO"]
+            and t_20 >= base_budget * BT_CONFIG["LIMIT_TURNOVER_MULT"]
+        )
 
         r_now = float(rsi.iloc[i]) if pd.notna(rsi.iloc[i]) else 50.0
         r_prev = float(rsi.iloc[i - 1]) if pd.notna(rsi.iloc[i - 1]) else 50.0
@@ -615,32 +640,18 @@ def extract_raw_candidates(
             float(ma5.iloc[i - d]) <= float(ma25.iloc[i - d]) for d in range(1, 13)
         )
         if (
-            no_overheat
-            and had_recent_gc
-            and macd_now > 0
-            and macd_now >= macd_prev
-            and l_now < m25
-            and c_now >= m25
-            and is_strong_bull_ma25
-            and is_rebound
-            and float(ma25_slope_5d.iloc[i]) >= -0.1
-            and m25 > m75
-            and rr_limit >= BT_CONFIG["MIN_RR_LIMIT"]
+            no_overheat and limit_filter_ok and had_recent_gc and macd_now > 0 and macd_now >= macd_prev
+            and l_now < m25 and c_now >= m25 and is_strong_bull_ma25 and is_rebound
+            and float(ma25_slope_5d.iloc[i]) >= -0.1 and m25 > m75 and rr_limit >= BT_CONFIG["MIN_RR_LIMIT"]
         ):
             candidates.append(("ma25", "limit", limit_buy, sl_limit, rr_limit))
 
         # 3位：MA5乖離押し目
         min_k5 = min(kairi_5, kairi_5_prev)
         if (
-            c_now > m25 > m75
-            and m25 > m25_prev
-            and m75 > m75_prev
-            and r_now > 42.0
-            and c_now > o_now
-            and c_now > c_prev
-            and is_rebound
-            and min_k5 <= -3.0
-            and rr_limit >= BT_CONFIG["MIN_RR_LIMIT"]
+            limit_filter_ok and c_now > m25 > m75 and m25 > m25_prev and m75 > m75_prev
+            and r_now > 42.0 and c_now > o_now and c_now > c_prev and is_rebound
+            and min_k5 <= -3.0 and rr_limit >= BT_CONFIG["MIN_RR_LIMIT"]
         ):
             candidates.append(("ma5", "limit", limit_buy, sl_limit, rr_limit))
 
@@ -648,19 +659,13 @@ def extract_raw_candidates(
         h30 = float(high_30d.iloc[i])
         drop_from_30d = ((c_now - h30) / h30) * 100 if h30 > 0 else -99.0
         if (
-            no_overheat
-            and m75 > m75_prev
-            and m25 > m75
-            and r_prev <= 42.0
-            and r_now > r_prev
-            and drop_from_30d >= BT_CONFIG["MAX_DROP_30D_HIGH"]
-            and c_now > o_now
-            and is_rebound
-            and rr_direct >= BT_CONFIG["MIN_RR_DIRECT"]
+            no_overheat and m75 > m75_prev and m25 > m75 and r_prev <= 42.0 and r_now > r_prev
+            and drop_from_30d >= BT_CONFIG["MAX_DROP_30D_HIGH"] and c_now > o_now
+            and is_rebound and rr_direct >= BT_CONFIG["MIN_RR_DIRECT"]
         ):
             candidates.append(("rsi", "direct", c_now, sl_direct, rr_direct))
 
-        # 5位：汎用・三角保ち合いブレイク（逆指値）
+        # 5位：三角保ち合いブレイク（逆指値）
         if BT_CONFIG.get("ENABLE_SQUEEZE", True):
             h60 = float(high_60d.iloc[i])
             drop_60d = ((c_now - h60) / h60) * 100 if h60 > 0 else 0.0
@@ -675,33 +680,27 @@ def extract_raw_candidates(
 
             stop_buy_sq = round_to_tick(float(recent_high_10d.iloc[i]) + 0.1, mode="ceil")
             raw_sl_sq = max(float(recent_low_10d.iloc[i]) * 0.998, stop_buy_sq - (atr * 1.5))
-            sl_sq = round_to_tick(
-                min(max(raw_sl_sq, stop_buy_sq * 0.94), stop_buy_sq * 0.975),
-                mode="floor",
-            )
+            sl_sq = round_to_tick(min(max(raw_sl_sq, stop_buy_sq * 0.94), stop_buy_sq * 0.975), mode="floor")
             risk_sq = max(stop_buy_sq - sl_sq, atr * 0.5)
             tp_sq = round_to_tick(stop_buy_sq + (risk_sq * 1.6), mode="ceil")
             rr_sq = (tp_sq - stop_buy_sq) / max(stop_buy_sq - sl_sq, 0.01)
             dist_break = ((stop_buy_sq - c_now) / c_now) * 100
 
             if (
-                pd.notna(bw_q20)
-                and (-50.0 <= drop_60d <= -15.0)
-                and (bw_now <= bw_q20)
-                and (contraction <= 0.55)
-                and (-3.0 <= kairi_25 <= 3.0)
-                and (float(ma25_slope_5d.iloc[i]) >= -1.5)
-                and (vol_dry <= 0.40)
-                and (macd_now > float(macd_sig.iloc[i]))
-                and (0.2 <= dist_break <= 3.5)
+                pd.notna(bw_q20) and (-50.0 <= drop_60d <= -15.0) and (bw_now <= bw_q20)
+                and (contraction <= 0.55) and (-3.0 <= kairi_25 <= 3.0)
+                and (float(ma25_slope_5d.iloc[i]) >= -1.5) and (vol_dry <= 0.40)
+                and (macd_now > float(macd_sig.iloc[i])) and (0.2 <= dist_break <= 3.5)
                 and (rr_sq >= BT_CONFIG["MIN_RR_SQUEEZE"])
             ):
                 candidates.append(("squeeze", "stop", stop_buy_sq, sl_sq, rr_sq))
-
-        # ★TOPIX地合いフィルター（上昇トレンド中 かつ 上がりすぎていない日のみ許可）
+# ==============================================================================
+# backtest_7strat_ihs.py [Part 8 / 12]
+# 7戦略シグナル抽出（6位ダブルボトム・7位逆三尊・候補格納）
+# ==============================================================================
         is_topix_srank_ok = topix_srank_map.get(d_key.date(), False)
 
-        # 6位：[TOPIX連動] ダブルボトム（浅いSL＋2.0倍TP＋MA/RSI厳選）
+        # 6位：[TOPIX連動] ダブルボトム
         if is_topix_srank_ok and BT_CONFIG.get("ENABLE_DOUBLE_BOTTOM", True):
             w1_low_s = low.iloc[i - 35 : i - 14]
             w2_low_s = low.iloc[i - 12 : i]
@@ -723,33 +722,24 @@ def extract_raw_candidates(
                     rr_w = (tp_w - stop_buy_w) / max(stop_buy_w - sl_w, 0.01)
 
                     ma_rsi_ok_w = (
-                        (c_now > m5)
-                        and (c_now > m25)
-                        and (m5 > m5_prev)
-                        and (ma25_slope >= -0.15)
-                        and (kairi_5 <= 3.5)
-                        and (45.0 <= r_now <= 65.0)
-                        and (r_now > r_prev)
+                        (c_now > m5) and (c_now > m25) and (m5 > m5_prev)
+                        and (ma25_slope >= -0.15) and (kairi_5 <= 3.5)
+                        and (45.0 <= r_now <= 65.0) and (r_now > r_prev)
                     )
 
                     if (
-                        bottoms_aligned
-                        and valid_neckline
-                        and ma_rsi_ok_w
-                        and (0.2 <= dist_w <= 2.0)
-                        and (c_now > o_now)
+                        bottoms_aligned and valid_neckline and ma_rsi_ok_w
+                        and (0.2 <= dist_w <= 2.0) and (c_now > o_now)
                         and (rr_w >= BT_CONFIG["MIN_RR_W_BOTTOM"])
                     ):
                         candidates.append(("w_bottom", "stop", stop_buy_w, sl_w, rr_w))
 
-        # 7位：[TOPIX連動] 逆三尊（実戦向けに区間・深さ・MA条件を適正化）
+        # 7位：[TOPIX連動] 逆三尊
         if is_topix_srank_ok and BT_CONFIG.get("ENABLE_INV_HS", True):
             win_low = low.iloc[i - 45 : i]
             win_high = high.iloc[i - 45 : i]
             if len(win_low) >= 35:
-                # 過去45日間の最安値を「頭（Head）」とする
                 hd_rel = int(np.argmin(win_low.values))
-                # 頭の左右にそれぞれ最低6営業日以上の余白があること
                 if 6 <= hd_rel <= len(win_low) - 7:
                     ls_sub = win_low.iloc[: hd_rel - 2]
                     rs_sub = win_low.iloc[hd_rel + 3 :]
@@ -764,7 +754,6 @@ def extract_raw_candidates(
                         p2_high = float(win_high.iloc[hd_rel : rs_rel + 1].max())
                         neckline_ihs = max(p1_high, p2_high)
 
-                        # 頭が両肩より2.0%以上深く、右肩が左肩を大きく割り込んでいない（-3%以内）
                         deep_head = (hd_val <= min(ls_val, rs_val) * 0.980) if min(ls_val, rs_val) > 0 else False
                         shoulders_ok = (rs_val >= ls_val * 0.970) and (abs(ls_val - rs_val) / ls_val <= 0.045) if ls_val > 0 else False
                         peaks_ok = (neckline_ihs >= max(ls_val, rs_val) * 1.03) if neckline_ihs > 0 else False
@@ -776,53 +765,37 @@ def extract_raw_candidates(
                         tp_ihs = round_to_tick(stop_buy_ihs + (risk_ihs * 2.0), mode="ceil")
                         rr_ihs = (tp_ihs - stop_buy_ihs) / max(stop_buy_ihs - sl_ihs, 0.01)
 
-                        # 底値圏からの転換初動のため MA25 未満でも許容（5MA上向き＆RSI 45〜68）
                         ma_rsi_ok_ihs = (
-                            (c_now > m5)
-                            and (m5 > m5_prev)
-                            and (kairi_5 <= 4.0)
-                            and (45.0 <= r_now <= 68.0)
-                            and (r_now > r_prev)
+                            (c_now > m5) and (m5 > m5_prev) and (kairi_5 <= 4.0)
+                            and (45.0 <= r_now <= 68.0) and (r_now > r_prev)
                         )
 
                         if (
-                            deep_head
-                            and shoulders_ok
-                            and peaks_ok
-                            and ma_rsi_ok_ihs
-                            and (0.2 <= dist_ihs <= 2.5)
-                            and (c_now > o_now)
+                            deep_head and shoulders_ok and peaks_ok and ma_rsi_ok_ihs
+                            and (0.2 <= dist_ihs <= 2.5) and (c_now > o_now)
                             and (rr_ihs >= BT_CONFIG["MIN_RR_IHS"])
                         ):
                             candidates.append(("inv_hs", "stop", stop_buy_ihs, sl_ihs, rr_ihs))
-
 
         if candidates:
             candidates.sort(key=lambda x: STRATEGY_PRIORITY[x[0]])
             for st_key, mode, lb, sl_p, rr_val in candidates:
                 raw_signals.append({
-                    "ticker": code,
-                    "code": short_code,
-                    "name": name,
-                    "strategy": st_key,
-                    "signal_date": d_key,
-                    "sig_idx": i,
-                    "mode": mode,
-                    "c_now": c_now,
-                    "limit_buy": lb,
-                    "sl": sl_p,
-                    "rr": rr_val,
-                    "vol_ratio": vol_ratio,
+                    "ticker": code, "code": short_code, "name": name,
+                    "strategy": st_key, "signal_date": d_key, "sig_idx": i,
+                    "mode": mode, "c_now": c_now, "limit_buy": lb,
+                    "sl": sl_p, "rr": rr_val, "vol_ratio": vol_ratio,
                 })
 
     return raw_signals
 # ==============================================================================
-# backtest_7strat_ihs.py [Part 8 / 10]
-# ポートフォリオ比較シミュレーション（現行6戦略M4 vs 新7戦略M4）
+# backtest_7strat_ihs.py [Part 9 / 12]
+# ポートフォリオ比較シミュレーション（全市場割合暴落判定・現行6戦略 vs 新7戦略）
 # ==============================================================================
 def run_portfolio_simulation(
     all_signals: list[dict[str, Any]],
     allowed_strategies: tuple[str, ...],
+    universe_count_by_date: dict[Any, int],
     pre_panic_by_date: dict[Any, int],
     dsc_count_by_date: dict[Any, int],
     median_vr_map: dict[datetime.date, float],
@@ -834,14 +807,21 @@ def run_portfolio_simulation(
     for s in all_signals:
         if s["strategy"] not in allowed_strategies:
             continue
+        sig_dt = s["signal_date"]
+        univ_cnt = universe_count_by_date.get(sig_dt, 0)
+        if univ_cnt <= 0:
+            continue
+
         if s["strategy"] == "dsc":
-            if dsc_count_by_date.get(s["signal_date"], 0) < BT_CONFIG["PANIC_ALERT_COUNT"]:
+            dsc_pct = (dsc_count_by_date.get(sig_dt, 0) / univ_cnt) * 100.0
+            if dsc_pct < BT_CONFIG["PANIC_ALERT_PCT"]:
                 continue
         else:
-            if pre_panic_by_date.get(s["signal_date"], 0) >= BT_CONFIG["PRE_PANIC_CRASH_COUNT"]:
+            crash_pct = (pre_panic_by_date.get(sig_dt, 0) / univ_cnt) * 100.0
+            if crash_pct >= BT_CONFIG["PRE_PANIC_CRASH_PCT"]:
                 continue
 
-        k = (s["ticker"], s["signal_date"])
+        k = (s["ticker"], sig_dt)
         if k not in best_per_ticker_day or STRATEGY_PRIORITY[s["strategy"]] < STRATEGY_PRIORITY[best_per_ticker_day[k]["strategy"]]:
             best_per_ticker_day[k] = s
 
@@ -912,6 +892,10 @@ def run_portfolio_simulation(
                     day_buys.append(sig["strategy"])
                     active_positions.append({**sig, "lots": lots, "invested": invested})
 
+# ==============================================================================
+# backtest_7strat_ihs.py [Part 10 / 12]
+# ポートフォリオ比較シミュレーション後半（成績集計）
+# ==============================================================================
         current_equity = cash + sum(p["invested"] for p in active_positions)
         if current_equity > peak_equity:
             peak_equity = current_equity
@@ -928,6 +912,7 @@ def run_portfolio_simulation(
         for k in ALL_7_KEYS:
             row_dict[f"pnl_{k}"] = day_pnl[k]
         daily_history.append(row_dict)
+
     for pos in active_positions:
         gross_pnl = pos["invested"] * (pos["ret_pct"] / 100.0)
         cash += pos["invested"] + gross_pnl
@@ -972,7 +957,7 @@ def run_portfolio_simulation(
     }
 
 # ==============================================================================
-# backtest_7strat_ihs.py [Part 9 / 10]
+# backtest_7strat_ihs.py [Part 11 / 12]
 # 比較グラフ画像生成・Discord送信
 # ==============================================================================
 def save_and_send_chart(
@@ -993,22 +978,12 @@ def save_and_send_chart(
     )
 
     colors = {
-        "dsc": "#d62728",
-        "ma25": "#1f77b4",
-        "ma5": "#9467bd",
-        "rsi": "#2ca02c",
-        "squeeze": "#ff7f0e",
-        "w_bottom": "#17becf",
-        "inv_hs": "#e377c2",
+        "dsc": "#d62728", "ma25": "#1f77b4", "ma5": "#9467bd",
+        "rsi": "#2ca02c", "squeeze": "#ff7f0e", "w_bottom": "#17becf", "inv_hs": "#e377c2",
     }
     labels = {
-        "dsc": "1:DSC",
-        "ma25": "2:MA25",
-        "ma5": "3:MA5",
-        "rsi": "4:RSI",
-        "squeeze": "5:SQUEEZE",
-        "w_bottom": "6:W_BTM",
-        "inv_hs": "7:INV_HS(TOPIX)",
+        "dsc": "1:DSC", "ma25": "2:MA25", "ma5": "3:MA5",
+        "rsi": "4:RSI", "squeeze": "5:SQUEEZE", "w_bottom": "6:W_BTM", "inv_hs": "7:INV_HS(TOPIX)",
     }
 
     ax1.plot(df_6.index, df_6["equity_man"], label="Base: 6-Strategy + M4", color="#777777", linestyle="--", linewidth=1.6)
@@ -1018,10 +993,7 @@ def save_and_send_chart(
     buy_dates = [dt for dt, row in df_7.iterrows() if "inv_hs" in row["buys"]]
     if buy_dates:
         buy_vals = [df_7.loc[dt, "equity_man"] for dt in buy_dates]
-        ax1.scatter(
-            buy_dates, buy_vals, color=colors["inv_hs"], marker="*", s=95, zorder=6,
-            label="Buy 7:INV_HS(TOPIX)"
-        )
+        ax1.scatter(buy_dates, buy_vals, color=colors["inv_hs"], marker="*", s=95, zorder=6, label="Buy 7:INV_HS(TOPIX)")
     ax1.set_title(f"Comparison: 6-Strategy M4 vs 7-Strategy (+TOPIX Inv-H&S) M4 [{tf_label}]", fontsize=13, fontweight="bold")
     ax1.set_ylabel("Equity (10k JPY)", fontsize=10)
     ax1.grid(True, linestyle="--", alpha=0.4)
@@ -1067,57 +1039,42 @@ def save_and_send_chart(
                 f"　┗ 7位 逆三尊：{st7['count']}回 / 勝率 {st7['win_rate']:.1f}% / {st7['pnl']/10000:+.1f}万円"
             )
             with open(filename, "rb") as f:
-                res = requests.post(
-                    WEBHOOK_URL,
-                    data={"content": summary_msg},
-                    files={"file": (filename, f, "image/png")},
-                    timeout=25,
-                )
+                res = requests.post(WEBHOOK_URL, data={"content": summary_msg}, files={"file": (filename, f, "image/png")}, timeout=25)
                 res.raise_for_status()
             print("Discordに比較グラフ画像を送信しました")
         except Exception as e:
             print(f"[Warn] Discord画像送信失敗: {e}")
 
 # ==============================================================================
-# backtest_7strat_ihs.py [Part 10 / 10]
+# backtest_7strat_ihs.py [Part 12 / 12]
 # サマリー出力・メイン実行
 # ==============================================================================
 def print_summary(title: str, res: dict[str, Any]) -> None:
-    print("=" * 78)
-    print(f"■ {title}")
-    print("=" * 78)
     if not res:
-        print("・約定なし")
+        print(f"\n=== {title}: 約定データなし ===")
         return
-    print(f"・実約定数：{res['executed_count']:,}回")
-    print(f"・全体勝率：{res['win_rate']:.1f}%（平均勝ち:{res['avg_win']:+.2f}% / 平均負け:{res['avg_loss']:+.2f}% / PF:{res['pf']:.2f}）")
-    print(f"・最大ドローダウン：{res['max_dd_pct']:.1f}%")
-    print(f"・最終資産（税引前）：{res['final_gross']/10000:,.1f}万円（損益: {(res['final_gross']-3000000)/10000:+.1f}万円）")
-    print(f"・最終資産（税引後）：{res['final_net']/10000:,.1f}万円")
-    print(f"\n【戦略別パフォーマンス内訳（{BT_CONFIG['TF_LABEL']}ベース）】")
-    for k, st in res["by_strategy"].items():
-        print(f"  - {STRATEGY_LABELS[k]:<28}：約定 {st['count']:>4}回 / 勝率 {st['win_rate']:>5.1f}% / 損益 {st['pnl']/10000:>+7.1f}万円")
-    print("=" * 78)
-    print("")
+    print(f"\n==================== {title} ====================")
+    print(f"約定数: {res['executed_count']}回 | 勝率: {res['win_rate']:.1f}% | PF: {res['pf']:.2f} | 最大DD: {res['max_dd_pct']:.1f}%")
+    print(f"平均利確: +{res['avg_win']:.2f}% | 平均損切: {res['avg_loss']:.2f}%")
+    print(f"最終資産(税引前): {res['final_gross']/10000:,.1f}万円 | 最終資産(税引後): {res['final_net']/10000:,.1f}万円")
+    for k, st_data in res["by_strategy"].items():
+        print(f"  - {STRATEGY_LABELS[k]}: {st_data['count']}回 / 勝率 {st_data['win_rate']:.1f}% / 損益 {st_data['pnl']/10000:+.1f}万円")
 
 def main() -> None:
-    tf_label = BT_CONFIG["TF_LABEL"]
-    print(f"=== バックテスト開始 [{tf_label}] ===")
+    print(f"[{BT_CONFIG['TF_LABEL']}] TOPIX連動マップ・東証プライム銘柄リストを取得中...")
+    topix_m4_map, topix_srank_map = build_topix_maps()
     tickers = get_prime_tickers()
     if not tickers:
+        print("銘柄取得失敗のため終了します。")
         return
-    topix_m4_map, topix_srank_map = build_topix_maps()
+
     codes = list(tickers.keys())
-
     daily_map: dict[str, pd.DataFrame] = {}
-    pre_panic_by_date: dict[Any, int] = {}
-    dsc_count_by_date: dict[Any, int] = {}
-    vol_ratios_by_date: dict[Any, list[float]] = {}
-    raw_signals: list[dict[str, Any]] = []
+    chunk_size = BT_CONFIG["CHUNK_SIZE"]
 
-    cutoff_date = datetime.date.today() - datetime.timedelta(days=BT_CONFIG["LOOKBACK_DAYS"])
-    for i in range(0, len(codes), BT_CONFIG["CHUNK_SIZE"]):
-        chunk = codes[i : i + BT_CONFIG["CHUNK_SIZE"]]
+    print(f"日足データ取得中（全{len(codes)}銘柄）...")
+    for i in range(0, len(codes), chunk_size):
+        chunk = codes[i : i + chunk_size]
         try:
             data = yf.download(chunk, period=BT_CONFIG["DAILY_PERIOD"], group_by="ticker", threads=True, progress=False)
             if data is None or data.empty:
@@ -1127,41 +1084,52 @@ def main() -> None:
                 try:
                     sub = data[code] if is_multi else data
                     df_d = normalize_ohlcv_df(sub)
-                    if df_d is not None and not df_d.empty:
+                    if df_d is not None and len(df_d) >= 100:
                         daily_map[code] = df_d
-                        raw_signals.extend(extract_raw_candidates(
-                            code, tickers[code], df_d, pre_panic_by_date, dsc_count_by_date, vol_ratios_by_date, topix_srank_map, cutoff_date
-                        ))
                 except Exception:
                     continue
         except Exception:
             continue
         time.sleep(0.5)
 
-    median_vr_map = {dt: float(np.median(v)) for dt, v in vol_ratios_by_date.items() if v}
-    sig_codes = sorted(list({s["ticker"] for s in raw_signals}))
-    print(f"シグナル発生 {len(sig_codes)}銘柄の {tf_label} データを取得中...")
-    intraday_map = fetch_intraday_data(sig_codes)
+    cutoff_date = (datetime.datetime.now() - datetime.timedelta(days=BT_CONFIG["LOOKBACK_DAYS"])).date()
+    universe_count_by_date: dict[Any, int] = {}
+    pre_panic_by_date: dict[Any, int] = {}
+    dsc_count_by_date: dict[Any, int] = {}
+    vol_ratios_by_date: dict[Any, list[float]] = {}
+    raw_candidates: list[dict[str, Any]] = []
+
+    for code, df_d in daily_map.items():
+        sigs = extract_raw_candidates(
+            code, tickers[code], df_d,
+            universe_count_by_date, pre_panic_by_date, dsc_count_by_date,
+            vol_ratios_by_date, topix_srank_map, cutoff_date,
+        )
+        raw_candidates.extend(sigs)
+
+    hit_codes = sorted(list({s["ticker"] for s in raw_candidates}))
+    print(f"シグナル候補抽出完了: {len(raw_candidates)}件（対象 {len(hit_codes)}銘柄）→ 日中足データ取得中...")
+    intraday_map = fetch_intraday_data(hit_codes)
 
     rng = np.random.default_rng(42)
-    sim_signals_m4: list[dict[str, Any]] = []
-    for s in raw_signals:
-        df_d = daily_map.get(s["ticker"])
-        df_intra = intraday_map.get(s["ticker"])
-        if df_d is None or df_intra is None:
-            continue
-        is_m4 = topix_m4_map.get(s["signal_date"].date(), False)
-        out = simulate_trade_outcome_intraday(
-            df_d, df_intra, s["sig_idx"], s["strategy"], s["mode"], s["c_now"], s["limit_buy"], s["sl"], is_m4, rng
+    simulated_signals: list[dict[str, Any]] = []
+    for s in raw_candidates:
+        sig_d = s["signal_date"].date()
+        use_m4 = topix_m4_map.get(sig_d, False)
+        sim = simulate_trade_outcome_intraday(
+            daily_map[s["ticker"]], intraday_map.get(s["ticker"]),
+            s["sig_idx"], s["strategy"], s["mode"], s["c_now"],
+            s["limit_buy"], s["sl"], use_m4, rng,
         )
-        if out is not None:
-            sim_signals_m4.append({**s, **out})
+        if sim is not None:
+            simulated_signals.append({**s, **sim})
 
-    res_base6 = run_portfolio_simulation(sim_signals_m4, BASE_6_KEYS, pre_panic_by_date, dsc_count_by_date, median_vr_map)
-    res_new7 = run_portfolio_simulation(sim_signals_m4, ALL_7_KEYS, pre_panic_by_date, dsc_count_by_date, median_vr_map)
+    median_vr_map = {dt: float(np.median(vrs)) for dt, vrs in vol_ratios_by_date.items() if vrs}
+    res_base6 = run_portfolio_simulation(simulated_signals, BASE_6_KEYS, universe_count_by_date, pre_panic_by_date, dsc_count_by_date, median_vr_map)
+    res_new7 = run_portfolio_simulation(simulated_signals, ALL_7_KEYS, universe_count_by_date, pre_panic_by_date, dsc_count_by_date, median_vr_map)
 
-    print_summary(f"基準：現行6戦略 ＋ TOPIX連動M4出口 [{tf_label}]", res_base6)
-    print_summary(f"検証：新7戦略（＋TOPIX連動・逆三尊）＋ M4出口 [{tf_label}]", res_new7)
+    print_summary(f"基準：現行6戦略＋M4 [{BT_CONFIG['TF_LABEL']}]", res_base6)
+    print_summary(f"検証：新7戦略(＋逆三尊)＋M4 [{BT_CONFIG['TF_LABEL']}]", res_new7)
     save_and_send_chart(res_base6, res_new7)
 
 if __name__ == "__main__":
