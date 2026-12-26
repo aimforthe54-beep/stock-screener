@@ -20,4 +20,4 @@ jobs:
       - name: Run 10y Backtest
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
-        run: python backtest_10y.py
+        run: python test_margin.py
