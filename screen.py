@@ -886,13 +886,103 @@ def send_discord_table_image(
             cell.get_text().set_weight("bold")
         else:
             cell.set_facecolor("#F8FAFC" if r % 2 == 1 else "#FFFFFF")
-            if c in (1, 4):
+
+# ==============================================================================
+# screen.py [Part 10 / 12]
+# ==============================================================================
+def send_discord(messages: list[str]) -> None:
+    if not WEBHOOK_URL:
+        print("\n".join(messages))
+        return
+    chunks: list[str] = []
+    cur = ""
+    for line in messages:
+        if len(cur) + len(line) + 1 > CONFIG["DISCORD_MAX_LEN"]:
+            chunks.append(cur)
+            cur = line
+        else:
+            cur = f"{cur}\n{line}" if cur else line
+    if cur:
+        chunks.append(cur)
+    for idx, chunk in enumerate(chunks):
+        res = requests.post(WEBHOOK_URL, json={"content": chunk}, timeout=20)
+        res.raise_for_status()
+        if idx < len(chunks) - 1:
+            time.sleep(0.8)
+
+def send_discord_table_image(
+    items: list[dict[str, Any]], date_str: str, next_str: str,
+    day5_td: datetime.date, day10_td: datetime.date, is_m4_mode: bool, max_slots: int,
+) -> None:
+    target_items = items[:max_slots]
+    if not TABLE_WEBHOOK_URL or not target_items:
+        return
+    out_path = "screening_table.png"
+    day5_str = f"{day5_td.month}/{day5_td.day}"
+    day10_str = f"{day10_td.month}/{day10_td.day}"
+    headers = ["優先", "コード", "銘柄名", "戦略", "前日終値", "信用残", "買い注文", "利確ライン", "損切り", "撤退 / 期限"]
+    rows = []
+    for idx, it in enumerate(target_items, 1):
+        st = it["strategy_key"]
+        tp_pct = ((it["tp_price"] - it["entry_price"]) / it["entry_price"]) * 100
+        sl_pct = ((it["sl_price"] - it["entry_price"]) / it["entry_price"]) * 100
+        trail_trig = round_to_tick(it["entry_price"] * 1.025, mode="ceil")
+        cut5_line = round_to_tick(it["entry_price"] * 1.005, mode="ceil")
+        st_short = it["strategy_label"].split(":", 1)[-1].replace("(指値)", "").replace("(成行)", "").replace("(逆指値)", "")
+        col_prio = str(idx)
+        col_code = str(it["code"])
+        raw_name = str(it["name"])
+        col_name = f"{raw_name[:11]}\n{raw_name[11:]}" if len(raw_name) > 11 else raw_name
+        col_st = st_short
+        col_close = f"{fmt_price(it['close'])}円\n({it['daily_gain_pct']:+.1f}%)"
+        if it.get("days_to_cover") is not None:
+            chg_txt = f"\n(前週比{it['buy_change_pct']:+.1f}%)" if it.get("buy_change_pct") is not None else ""
+            col_margin = f"{it['days_to_cover']:.1f}日{chg_txt}"
+        else:
+            col_margin = "-"
+        if st in ("squeeze", "w_bottom"):
+            max_open = round_to_tick(it["entry_price"] * 1.03, mode="floor")
+            col_buy = f"逆指値 {fmt_price(it['entry_price'])}円\n(上限 {fmt_price(max_open)}円)"
+        elif it["order_type"] == "limit":
+            col_buy = f"指値 {fmt_price(it['entry_price'])}円\n({it['limit_disc_pct']:+.1f}%)"
+        else:
+            col_buy = f"寄付指値\n{fmt_price(it['max_gap_open'])}円"
+        if is_m4_mode:
+            trig_p = it["tp_price"] if st == "dsc" else trail_trig
+            trig_pct = tp_pct if st == "dsc" else 2.5
+            col_tp = f"{fmt_price(trig_p)}円(+{trig_pct:.1f}%)\n超→高値-1%逆指"
+            col_end = f"{day5_str} {fmt_price(cut5_line)}未満引成\n最終 {day10_str} 引成"
+        else:
+            col_tp = f"指値 {fmt_price(it['tp_price'])}円\n(+{tp_pct:.1f}%)"
+            col_end = f"最終 {day10_str} 引成\n(RR 1:{it['rr']:.2f})"
+        col_sl = f"{fmt_price(it['sl_price'])}円\n({sl_pct:.1f}%)"
+        rows.append([col_prio, col_code, col_name, col_st, col_close, col_margin, col_buy, col_tp, col_sl, col_end])
+
+    fig_h = max(2.4, 1.15 + len(rows) * 0.78)
+    fig, ax = plt.subplots(figsize=(15.8, fig_h), dpi=300)
+    ax.axis("off")
+    title_mode = "利益追従モード" if is_m4_mode else "固定利確モード"
+    ax.set_title(f"優先発注リスト（推奨上限 {max_slots}枠） {date_str} → {next_str} 向け【{title_mode}】", fontsize=14, fontweight="bold", loc="left", pad=14)
+    table = ax.table(cellText=rows, colLabels=headers, colWidths=[0.045, 0.065, 0.145, 0.10, 0.095, 0.095, 0.135, 0.14, 0.095, 0.085], loc="center", cellLoc="center")
+    table.auto_set_font_size(False)
+    table.set_fontsize(9.0)
+    table.scale(1.0, 2.4)
+    for (r, c), cell in table.get_celld().items():
+        cell.set_edgecolor("#CBD5E1")
+        cell.set_linewidth(0.8)
+        if r == 0:
+            cell.set_facecolor("#1E293B")
+            cell.get_text().set_color("white")
+            cell.get_text().set_weight("bold")
+        else:
+            cell.set_facecolor("#F8FAFC" if r % 2 == 1 else "#FFFFFF")
+            if c in (0, 1, 2, 6):
                 cell.get_text().set_weight("bold")
-            if c == 3 and target_items[r - 1].get("days_to_cover") is not None and target_items[r - 1]["days_to_cover"] >= 2.0:
+            if c == 5 and target_items[r - 1].get("days_to_cover") is not None and target_items[r - 1]["days_to_cover"] >= 2.0:
                 cell.get_text().set_color("#B45309")
-            elif c == 5:
+            elif c == 7:
                 cell.get_text().set_color("#B91C1C")
-            elif c == 6:
+            elif c == 8:
                 cell.get_text().set_color("#1D4ED8")
     plt.tight_layout()
     plt.savefig(out_path, dpi=300, bbox_inches="tight", pad_inches=0.15)
@@ -901,7 +991,6 @@ def send_discord_table_image(
     with open(out_path, "rb") as f:
         res = requests.post(TABLE_WEBHOOK_URL, data={"content": caption}, files={"file": (out_path, f, "image/png")}, timeout=25)
         res.raise_for_status()
-
 
 # ==============================================================================
 # screen.py [Part 11 / 12]
