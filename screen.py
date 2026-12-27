@@ -1,6 +1,6 @@
 # ==============================================================================
 # screen.py [Part 1 / 12]
-# 本番用スクリーニングスクリプト（厳選5本体制・パターンD確定版）
+# 本番用スクリーニングスクリプト（厳選5本体制・パターンD＋DSC建値ガード確定版）
 # ==============================================================================
 import argparse
 import csv
@@ -50,11 +50,13 @@ CONFIG = {
     "DSC_MIN_VOL_MULT": 300,                 # セリクラ最低20日平均出来高 ＝ 自分の買付予定株数 × 300倍
     "MAX_DAYS_TO_COVER": 3.0,                # 信用買残の最大消化日数（20日平均出来高の3.0日分超を自動除外）
 
-    # --- 除外基準・戦略別RR基準（パターンD確定値） ---
+    # --- 除外基準・戦略別RR・DSC建値ガード基準（確定値） ---
     "EXCLUDE_EARNINGS_DAYS": 7,              # 決算発表が○日以内の銘柄を自動除外（0で無効）
     "MIN_RR_LIMIT": 1.35,                    # 指値戦略(MA25/MA5)の最低RR（パターンD確定値）
     "MIN_RR_DIRECT": 1.30,                   # 4位：RSI押し目の最低RR
     "MIN_RR_SQUEEZE": 1.35,                  # 5位：三角保ち合いの最低RR
+    "DSC_BE_TRIGGER_PCT": 3.0,               # 1位DSC：建値ガード発動トリガー（+3.0%到達）
+    "DSC_BE_LOCK_PCT": 0.2,                  # 1位DSC：建値ガード引き上げ先（買値+0.2%）
 
     # --- 過熱・相場環境・システム設定 ---
     "MAX_KAIRI_5MA": 5.0,
@@ -453,6 +455,7 @@ def fetch_yahoo_margin_for_ticker(ticker_code: str) -> tuple[float | None, float
         return buy_bal, diff_val, ratio_val
     except Exception:
         return None, None, None
+
 # ==============================================================================
 # screen.py [Part 6 / 12]
 # ==============================================================================
@@ -542,62 +545,7 @@ def calc_indicators(df: pd.DataFrame) -> dict[str, Any] | None:
     ).max(axis=1)
     atr14 = float(tr.rolling(14).mean().iloc[-1])
     recent_low_3d = float(low_s.iloc[-3:].min())
-# ==============================================================================
-# screen.py [Part 7 / 12]
-# ==============================================================================
-    # --- 5位：急落後の三角保ち合い（スクイーズ）ブレイク用指標 ---
-    high_60d = float(high_s.iloc[-60:].max())
-    drop_from_60d = ((close_p - high_60d) / high_60d) * 100 if high_60d > 0 else 0.0
 
-    range_pct = (high_s - low_s) / close_s.replace(0, float("nan"))
-    recent_range_5d = float(range_pct.iloc[-5:].mean())
-    past_range_5d = float(range_pct.iloc[-20:-15].mean())
-    range_contraction_ratio = (recent_range_5d / past_range_5d) if (pd.notna(past_range_5d) and past_range_5d > 0) else 1.0
-
-    vol_max_60d = float(vol.iloc[-60:].max())
-    vol_mean_5d = float(vol.iloc[-5:].mean())
-    vol_dry_ratio = (vol_mean_5d / vol_max_60d) if vol_max_60d > 0 else 1.0
-
-    recent_high_10d = float(high_s.iloc[-10:].max())
-    recent_low_10d = float(low_s.iloc[-10:].min())
-    stop_buy_squeeze = round_to_tick(recent_high_10d + 0.1, mode="ceil")
-
-    raw_sl_sq = max(recent_low_10d * 0.998, stop_buy_squeeze - (atr14 * 1.5))
-    sl_squeeze = round_to_tick(
-        min(max(raw_sl_sq, stop_buy_squeeze * 0.94), stop_buy_squeeze * 0.975),
-        mode="floor",
-    )
-    risk_sq = max(stop_buy_squeeze - sl_squeeze, atr14 * 0.5)
-    tp_squeeze = round_to_tick(stop_buy_squeeze + (risk_sq * 1.6), mode="ceil")
-    dist_to_break_pct = ((stop_buy_squeeze - close_p) / close_p) * 100
-
-    # --- 押し目・セリクラ用注文価格 ---
-    raw_limit = close_p - (atr14 * 0.35)
-    limit_buy = round_to_tick(min(max(raw_limit, close_p * 0.985), close_p * 0.994), mode="floor")
-    limit_disc_pct = ((limit_buy - close_p) / close_p) * 100
-
-    tp_direct = round_to_tick(close_p * 1.03, mode="ceil")
-    tp_from_limit = round_to_tick(limit_buy * 1.03, mode="ceil")
-    tp_dsc = round_to_tick(close_p * 1.07, mode="ceil")
-    max_gap_open = round_to_tick(close_p * (1.0 + CONFIG["MAX_GAP_UP_PCT"] / 100.0), mode="floor")
-
-    sl_support = recent_low_3d * 0.997
-    sl_direct = round_to_tick(max(min(max(sl_support, close_p - atr14 * 1.5), close_p * 0.982), close_p * 0.94), mode="floor")
-    sl_limit = round_to_tick(max(min(max(sl_support, limit_buy - atr14 * 1.2), limit_buy * 0.982), limit_buy * 0.945), mode="floor")
-    sl_dsc = round_to_tick(min(max(sl_support, close_p * 0.92), close_p * 0.95), mode="floor")
-
-    bar_range = high_p - low_p
-    close_pos = ((close_p - low_p) / bar_range) if bar_range > 0 else 0.5
-    is_strong_bull = (close_p > open_p) and (close_pos >= 0.60)
-    is_rebound_bar = (close_p > open_p) or ((close_p - low_p) > (high_p - close_p))
-
-    ema12 = close_s.ewm(span=12, adjust=False).mean()
-    ema26 = close_s.ewm(span=26, adjust=False).mean()
-    macd_line = ema12 - ema26
-    macd_sig = macd_line.ewm(span=9, adjust=False).mean()
-    macd_now = float(macd_line.iloc[-1])
-    macd_prev = float(macd_line.iloc[-2])
-    macd_sig_now = float(macd_sig.iloc[-1])
 # ==============================================================================
 # screen.py [Part 8 / 12]
 # ==============================================================================
@@ -658,6 +606,7 @@ def fetch_next_earnings_date(ticker_code: str) -> datetime.date | None:
     except Exception:
         pass
     return None
+
 # ==============================================================================
 # screen.py [Part 9 / 12]
 # ==============================================================================
@@ -764,6 +713,8 @@ def save_log_csv(date_str: str, items: list[dict[str, Any]]) -> None:
                 "buy_change_pct": round(it["buy_change_pct"], 2) if it["buy_change_pct"] is not None else "",
                 "earnings_date": it.get("earnings_date", "-"),
             })
+
+
 # ==============================================================================
 # screen.py [Part 10 / 12]
 # ==============================================================================
@@ -798,7 +749,7 @@ def send_discord_table_image(
     out_path = "screening_table.png"
     day5_str = f"{day5_td.month}/{day5_td.day}"
     day10_str = f"{day10_td.month}/{day10_td.day}"
-    headers = ["優先", "コード", "銘柄名", "戦略", "前日終値", "信用残", "買い注文", "利確ライン", "損切り", "撤退 / 期限"]
+    headers = ["優先", "コード", "銘柄名", "戦略", "前日終値", "信用残", "買い注文", "利確ライン", "損切り / ガード", "撤退 / 期限"]
     rows = []
     for idx, it in enumerate(target_items, 1):
         st = it["strategy_key"]
@@ -811,7 +762,7 @@ def send_discord_table_image(
         col_name = f"{raw_name[:11]}\n{raw_name[11:]}" if len(raw_name) > 11 else raw_name
         col_close = f"{fmt_price(it['close'])}円\n({it['daily_gain_pct']:+.1f}%)"
         if it.get("days_to_cover") is not None:
-            chg_txt = f"\n(前週比{it['buy_change_pct']:+.1f}%)" if it.get("buy_change_pct") is not None else ""
+            chg_txt = f"\n(前週比{it['buy_change_pct']:+.1f}%)" if it["buy_change_pct"] is not None else ""
             col_margin = f"{it['days_to_cover']:.1f}日{chg_txt}"
         else:
             col_margin = "-"
@@ -822,25 +773,32 @@ def send_discord_table_image(
             col_buy = f"指値 {fmt_price(it['entry_price'])}円\n({it['limit_disc_pct']:+.1f}%)"
         else:
             col_buy = f"寄付指値\n{fmt_price(it['max_gap_open'])}円"
+
+        if st == "dsc":
+            be_trig = round_to_tick(it["entry_price"] * (1.0 + CONFIG["DSC_BE_TRIGGER_PCT"] / 100.0), mode="ceil")
+            be_stop = round_to_tick(it["entry_price"] * (1.0 + CONFIG["DSC_BE_LOCK_PCT"] / 100.0), mode="ceil")
+            col_sl = f"{fmt_price(it['sl_price'])}円({sl_pct:.1f}%)\n🛡️+{CONFIG['DSC_BE_TRIGGER_PCT']:.0f}%({fmt_price(be_trig)})→{fmt_price(be_stop)}"
+        else:
+            col_sl = f"{fmt_price(it['sl_price'])}円\n({sl_pct:.1f}%)"
+
         if is_m4_mode:
             trig_p = it["tp_price"] if st == "dsc" else trail_trig
             trig_pct = tp_pct if st == "dsc" else 2.5
             col_tp = f"{fmt_price(trig_p)}円(+{trig_pct:.1f}%)\n超→高値-1%逆指"
-            col_end = f"{day5_str} {fmt_price(cut5_line)}未満引成\n最終 {day10_str} 引成"
+            col_end = f"最終 {day10_str} 引成\n(DSC10日保有)" if st == "dsc" else f"{day5_str} {fmt_price(cut5_line)}未満引成\n最終 {day10_str} 引成"
         else:
             col_tp = f"指値 {fmt_price(it['tp_price'])}円\n(+{tp_pct:.1f}%)"
             col_end = f"最終 {day10_str} 引成\n(RR 1:{it['rr']:.2f})"
-        col_sl = f"{fmt_price(it['sl_price'])}円\n({sl_pct:.1f}%)"
         rows.append([str(idx), str(it["code"]), col_name, st_short, col_close, col_margin, col_buy, col_tp, col_sl, col_end])
 
     fig_h = max(2.4, 1.15 + len(rows) * 0.78)
-    fig, ax = plt.subplots(figsize=(15.8, fig_h), dpi=300)
+    fig, ax = plt.subplots(figsize=(16.2, fig_h), dpi=300)
     ax.axis("off")
     title_mode = "利益追従モード" if is_m4_mode else "固定利確モード"
     ax.set_title(f"優先発注リスト（推奨上限 {max_slots}枠） {date_str} → {next_str} 向け【{title_mode}】", fontsize=14, fontweight="bold", loc="left", pad=14)
-    table = ax.table(cellText=rows, colLabels=headers, colWidths=[0.045, 0.065, 0.145, 0.10, 0.095, 0.095, 0.135, 0.14, 0.095, 0.085], loc="center", cellLoc="center")
+    table = ax.table(cellText=rows, colLabels=headers, colWidths=[0.04, 0.06, 0.14, 0.095, 0.09, 0.09, 0.13, 0.135, 0.135, 0.085], loc="center", cellLoc="center")
     table.auto_set_font_size(False)
-    table.set_fontsize(9.0)
+    table.set_fontsize(8.8)
     table.scale(1.0, 2.4)
     for (r, c), cell in table.get_celld().items():
         cell.set_edgecolor("#CBD5E1")
@@ -867,6 +825,8 @@ def send_discord_table_image(
     with open(out_path, "rb") as f:
         res = requests.post(TABLE_WEBHOOK_URL, data={"content": caption}, files={"file": (out_path, f, "image/png")}, timeout=25)
         res.raise_for_status()
+
+
 # ==============================================================================
 # screen.py [Part 11 / 12]
 # ==============================================================================
@@ -878,6 +838,7 @@ def build_trade_guide(item: dict[str, Any], day5_td: datetime.date, day10_td: da
     sl_pct = ((item["sl_price"] - item["entry_price"]) / item["entry_price"]) * 100
     trail_trig = round_to_tick(item["entry_price"] * 1.025, mode="ceil")
     cut5_line = round_to_tick(item["entry_price"] * 1.005, mode="ceil")
+
     if st == "squeeze":
         max_stop_open = round_to_tick(item["entry_price"] * 1.03, mode="floor")
         entry_line = f"🛒 **買い**：**逆指値 {fmt_price(item['entry_price'])}円以上 成行**（上限 {fmt_price(max_stop_open)}円 / 当日限り）"
@@ -885,18 +846,29 @@ def build_trade_guide(item: dict[str, Any], day5_td: datetime.date, day10_td: da
         entry_line = f"🛒 **買い**：**指値 {fmt_price(item['entry_price'])}円**（前日比 {item['limit_disc_pct']:+.2f}% / 当日限り）"
     else:
         entry_line = f"🛒 **買い**：**寄付指値 {fmt_price(item['max_gap_open'])}円**"
+
+    guard_line = ""
+    if st == "dsc":
+        be_trig = round_to_tick(item["entry_price"] * (1.0 + CONFIG["DSC_BE_TRIGGER_PCT"] / 100.0), mode="ceil")
+        be_stop = round_to_tick(item["entry_price"] * (1.0 + CONFIG["DSC_BE_LOCK_PCT"] / 100.0), mode="ceil")
+        guard_line = (
+            f"\n🛡️ **建値ガード**：目安 **+{CONFIG['DSC_BE_TRIGGER_PCT']:.1f}%（{fmt_price(be_trig)}円）** 到達で、"
+            f"逆指値を **買値+{CONFIG['DSC_BE_LOCK_PCT']:.1f}%（{fmt_price(be_stop)}円）** へ引上（※実際は約定値基準で設定）"
+        )
+
     if is_m4_mode:
         trig_p = item["tp_price"] if st == "dsc" else trail_trig
         trig_pct = tp_pct if st == "dsc" else 2.5
+        end_line = f"⏰ **期限**：最終 {day10_str} 引成（DSCは5日撤退なし）" if st == "dsc" else f"⏰ **撤退**：{day5_str} **{fmt_price(cut5_line)}円** 未満で引成｜最終 {day10_str} 引成"
         exit_lines = (
             f"🎯 **利確**：**{fmt_price(trig_p)}円（+{trig_pct:.1f}%）** 超えたら、高値 **-1.0%** で**逆指値成売り**（上限なし）\n"
-            f"🛑 **損切り**：**{fmt_price(item['sl_price'])}円（{sl_pct:.1f}%）** 割れで**逆指値成売り**\n"
-            f"⏰ **撤退**：{day5_str} **{fmt_price(cut5_line)}円** 未満で引成｜最終 {day10_str} 引成"
+            f"🛑 **損切り**：**{fmt_price(item['sl_price'])}円（{sl_pct:.1f}%）** 割れで**逆指値成売り**{guard_line}\n"
+            f"{end_line}"
         )
     else:
         exit_lines = (
             f"🎯 **利確**：**{fmt_price(item['tp_price'])}円（+{tp_pct:.1f}%）** で**指値売り**\n"
-            f"🛑 **損切り**：**{fmt_price(item['sl_price'])}円（{sl_pct:.1f}%）** 割れで**逆指値成売り**\n"
+            f"🛑 **損切り**：**{fmt_price(item['sl_price'])}円（{sl_pct:.1f}%）** 割れで**逆指値成売り**{guard_line}\n"
             f"⏰ **期限**：{day10_str} 引成（RR 1:{item['rr']:.2f}）"
         )
     return f"{entry_line}\n{exit_lines}"
@@ -966,6 +938,8 @@ def main() -> None:
     median_vr = float(np.median(vol_ratios)) if vol_ratios else None
     regime = get_auto_market_regime(next_td, median_vr)
     is_pre_panic_crash = pre_panic_crash_pct >= CONFIG["PRE_PANIC_CRASH_PCT"]
+
+
 # ==============================================================================
 # screen.py [Part 12 / 12]
 # ==============================================================================
