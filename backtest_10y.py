@@ -31,7 +31,7 @@ from bs4 import BeautifulSoup
 logging.getLogger("yfinance").setLevel(logging.CRITICAL)
 
 BT_CONFIG = {
-    "TIMEFRAME_MODE": "1h",                  # "1h"（730日・1時間足） or "5m"（60日・5分足）
+    "TIMEFRAME_MODE": "5m",                  # "1h"（730日・1時間足） or "5m"（60日・5分足）
     "INITIAL_CAPITAL": 3_000_000,
     "MAX_POSITIONS": 3,
     "DAILY_PERIOD": "3y",
