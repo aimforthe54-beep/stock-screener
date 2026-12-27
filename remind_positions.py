@@ -1,5 +1,10 @@
+# ==============================================================================
+# manage_positions.py [Part 1 / 5]
+# 設定・休日判定・呼値Tick丸め・営業日計算
+# ==============================================================================
 import os
 import re
+import csv
 import json
 import math
 import datetime
@@ -9,8 +14,10 @@ import pandas as pd
 
 BOT_TOKEN = os.environ["DISCORD_BOT_TOKEN"]
 INPUT_CHANNEL_ID = os.environ["DISCORD_CHANNEL_ID"]
+SCREENING_CHANNEL_ID = "1584101344090787933"
 NOTIFY_CHANNEL_ID = "1585818208886067290"
 STATE_FILE = "positions.json"
+LOG_CSV_PATH = "screening_log.csv"
 JST = datetime.timezone(datetime.timedelta(hours=9))
 
 JP_HOLIDAYS = {
@@ -77,7 +84,10 @@ def count_tse_business_days(start_date: datetime.date, end_date: datetime.date) 
         if is_tse_business_day(cur):
             days += 1
     return days
-
+# ==============================================================================
+# manage_positions.py [Part 2 / 5]
+# 状態保存・Discord通信・スクリーニング推奨履歴からの自動戦略判定
+# ==============================================================================
 def load_state() -> dict:
     if os.path.exists(STATE_FILE):
         with open(STATE_FILE, "r", encoding="utf-8") as f:
@@ -87,6 +97,7 @@ def load_state() -> dict:
 def save_state(state: dict):
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
+
 def fetch_discord_messages(channel_id: str, limit: int = 50) -> list:
     host = "discord.com"
     url = f"https://{host}/api/v10/channels/{channel_id}/messages?limit={limit}"
@@ -103,6 +114,32 @@ def send_discord_message(channel_id: str, content: str):
     headers = {"Authorization": f"Bot {BOT_TOKEN}", "Content-Type": "application/json"}
     res = requests.post(url, headers=headers, json={"content": content}, timeout=15)
     res.raise_for_status()
+
+def detect_strategy_from_history(code: str, screening_msgs: list) -> str | None:
+    """スクリーニング投稿チャンネルとCSVログから該当コードの推奨戦略(DSC/M4/通常)を自動判定"""
+    for msg in reversed(screening_msgs):
+        content = msg.get("content", "")
+        if f"[{code}]" not in content:
+            continue
+        is_m4_post = "利益追従" in content
+        for line in content.splitlines():
+            if f"[{code}]" in line:
+                if "1位" in line or "ディープセリクラ" in line:
+                    return "DSC"
+                return "M4" if is_m4_post else "通常"
+
+    if os.path.exists(LOG_CSV_PATH):
+        try:
+            with open(LOG_CSV_PATH, "r", encoding="utf-8-sig") as f:
+                rows = list(csv.DictReader(f))
+            for row in reversed(rows):
+                if str(row.get("code", "")).strip().upper() == code:
+                    if str(row.get("strategy", "")).strip().lower() == "dsc":
+                        return "DSC"
+                    return None
+        except Exception:
+            pass
+    return None
 
 def judge_topix_mode(target_date_str: str) -> str:
     try:
@@ -128,6 +165,10 @@ def judge_topix_mode(target_date_str: str) -> str:
     except Exception:
         return "M4"
 
+# ==============================================================================
+# manage_positions.py [Part 3 / 5]
+# 銘柄情報取得（株価・高値・決算日）＆約定メッセージ解析（DSC自動判定対応）
+# ==============================================================================
 def get_stock_info(code: str, entry_date_str: str):
     ticker_str = f"{code}.T"
     t = yf.Ticker(ticker_str)
@@ -160,7 +201,7 @@ def get_stock_info(code: str, entry_date_str: str):
         pass
     return name, current_price, high_since_entry, earnings_date
 
-def parse_and_update(state: dict, messages: list, today: datetime.date):
+def parse_and_update(state: dict, messages: list, screening_msgs: list, today: datetime.date):
     processed = set(state.get("processed_msg_ids", []))
     positions = state.get("positions", [])
     for msg in messages:
@@ -200,12 +241,17 @@ def parse_and_update(state: dict, messages: list, today: datetime.date):
                 elif d_md:
                     mo, da = int(d_md.group(1)), int(d_md.group(2))
                     entry_date_str = datetime.date(today.year, mo, da).strftime("%Y-%m-%d")
-                if re.search(r"M4|追従", rest, re.IGNORECASE):
+
+                if re.search(r"DSC|セリクラ", rest, re.IGNORECASE):
+                    mode = "DSC"
+                elif re.search(r"M4|追従", rest, re.IGNORECASE):
                     mode = "M4"
                 elif re.search(r"通常|固定", rest):
                     mode = "通常"
                 else:
-                    mode = judge_topix_mode(entry_date_str)
+                    detected = detect_strategy_from_history(code, screening_msgs)
+                    mode = detected if detected else judge_topix_mode(entry_date_str)
+
                 entry_dt = datetime.date.fromisoformat(entry_date_str)
                 day5_dt = add_tse_business_days(entry_dt, 4)
                 day10_dt = add_tse_business_days(entry_dt, 9)
@@ -223,11 +269,17 @@ def parse_and_update(state: dict, messages: list, today: datetime.date):
         processed.add(msg_id)
     state["processed_msg_ids"] = list(processed)[-200:]
     state["positions"] = positions
+
+
+# ==============================================================================
+# manage_positions.py [Part 4 / 5]
+# 14:50レポート作成前半（DSC建値ガード・決算・10日目満期・M4追従判定）
+# ==============================================================================
 def build_report(state: dict, today: datetime.date) -> str:
     today_str = today.strftime("%Y-%m-%d")
     positions = state.get("positions", [])
     if not positions:
-        return f"📋 **【15:10 ポジション管理】({today_str})**\n現在保有中の登録銘柄はありません。"
+        return f"📋 **【14:50 ポジション管理】({today_str})**\n現在保有中の登録銘柄はありません。"
 
     urgent_alerts = []
     status_lines = []
@@ -262,7 +314,27 @@ def build_report(state: dict, today: datetime.date) -> str:
                 f"⏰ **[{code} {name}] 10営業日目満期（{p['day10_date']}）です！本日大引け（引成）で強制手仕舞いしてください。**"
             )
 
-        if mode == "M4":
+        if mode == "DSC":
+            be_trig = round_to_tick(entry * 1.030, mode="ceil")
+            be_stop = round_to_tick(entry * 1.002, mode="ceil")
+            tp_dsc = round_to_tick(entry * 1.070, mode="ceil")
+            sl_dsc = round_to_tick(entry * 0.950, mode="floor")
+            if max_high >= be_trig:
+                if not p.get("alert_triggered", False):
+                    p["alert_triggered"] = True
+                    urgent_alerts.append(
+                        f"🛡️ **[{code} {name}] DSC +3.0%到達！（高値 {fmt_price(max_high)}円）→ 逆指値を建値+0.2%（{fmt_price(be_stop)}円）へ引上済か確認！**"
+                    )
+                mode_detail = f"🔥DSC（🛡️建値ガード済: **{fmt_price(be_stop)}円** / 利確+7%: {fmt_price(tp_dsc)}円 / 満期: {p['day10_date']}）"
+            else:
+                mode_detail = f"🔥DSC（🛡️+3%アラート: {fmt_price(be_trig)}円→建値{fmt_price(be_stop)}円 / 利確: {fmt_price(tp_dsc)}円 / 初期SL: {fmt_price(sl_dsc)}円 / 満期: {p['day10_date']}）"
+
+
+# ==============================================================================
+# manage_positions.py [Part 5 / 5]
+# 14:50レポート作成後半（M4追従・固定利確判定＆メイン実行）
+# ==============================================================================
+        elif mode == "M4":
             alert_line = round_to_tick(entry * 1.025, mode="ceil")
             day5_line = round_to_tick(entry * 1.005, mode="ceil")
 
@@ -297,7 +369,7 @@ def build_report(state: dict, today: datetime.date) -> str:
             f"  {mode_detail}{ed_info}"
         )
 
-    header = f"📊 **【15:10 ポジション管理リマインド】({today_str})**"
+    header = f"📊 **【14:50 ポジション管理リマインド】({today_str})**"
     parts = [header]
     if urgent_alerts:
         parts.append("\n🔥 **【本日の重要アクション】**\n" + "\n".join(urgent_alerts))
@@ -313,7 +385,11 @@ def main():
         return
     state = load_state()
     messages = fetch_discord_messages(INPUT_CHANNEL_ID)
-    parse_and_update(state, messages, today)
+    try:
+        screening_msgs = fetch_discord_messages(SCREENING_CHANNEL_ID, limit=30)
+    except Exception:
+        screening_msgs = []
+    parse_and_update(state, messages, screening_msgs, today)
     report = build_report(state, today)
     save_state(state)
     send_discord_message(NOTIFY_CHANNEL_ID, report)
