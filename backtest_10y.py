@@ -1,6 +1,6 @@
 # ==============================================================================
-# backtest_tune2_ma5_vol.py [Part 1 / 12]
-# 案2比較検証：一括D(基準) vs 案2(3位MA5乖離押し目に出来高上限1.5倍未満を追加)
+# backtest_tune3_priority.py [Part 1 / 12]
+# 案3比較検証：一括D(基準優先順位) vs 案3(勝率順優先順位：三角保ち合い/RSI上位)
 # ==============================================================================
 import datetime
 import io
@@ -42,7 +42,6 @@ BT_CONFIG = {
     "MIN_RR_LIMIT": 1.35,
     "MIN_RR_DIRECT": 1.30,
     "MIN_RR_SQUEEZE": 1.35,
-    "MA5_MAX_VOL_RATIO": 1.50,               # 案2：3位MA5乖離押し目の当日出来高上限（1.5倍未満）
     "MAX_KAIRI_5MA": 5.0,
     "MAX_DAILY_GAIN": 3.5,
     "MAX_DROP_30D_HIGH": -10.0,
@@ -61,30 +60,32 @@ if BT_CONFIG["TIMEFRAME_MODE"] == "5m":
     BT_CONFIG["LOOKBACK_DAYS"] = 58
     BT_CONFIG["INTRADAY_CHUNK"] = 60
     BT_CONFIG["TF_LABEL"] = "5M (60d)"
-    BT_CONFIG["OUT_PNG"] = "backtest_tune2_ma5_vol_5m.png"
+    BT_CONFIG["OUT_PNG"] = "backtest_tune3_priority_5m.png"
 else:
     BT_CONFIG["INTRADAY_PERIOD"] = "730d"
     BT_CONFIG["INTRADAY_INTERVAL"] = "1h"
     BT_CONFIG["LOOKBACK_DAYS"] = 730
     BT_CONFIG["INTRADAY_CHUNK"] = 200
     BT_CONFIG["TF_LABEL"] = "1H (730d)"
-    BT_CONFIG["OUT_PNG"] = "backtest_tune2_ma5_vol_1h.png"
+    BT_CONFIG["OUT_PNG"] = "backtest_tune3_priority_1h.png"
 
 WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 JPX_BASE = "https://" + "www." + "jpx.co.jp"
 
 KEYS_5 = ("dsc", "ma25", "ma5", "rsi", "squeeze")
-STRATEGY_PRIORITY = {"dsc": 1, "ma25": 2, "ma5": 3, "rsi": 4, "squeeze": 5}
+PRIO_BASE = {"dsc": 1, "ma25": 2, "ma5": 3, "rsi": 4, "squeeze": 5}
+PRIO_TUNE3 = {"dsc": 1, "ma25": 2, "squeeze": 3, "rsi": 4, "ma5": 5}
+
 STRATEGY_LABELS = {
-    "dsc": "1位:ディープセリクラ(成行)",
-    "ma25": "2位:新MA25押し目(指値)",
-    "ma5": "3位:MA5乖離押し目(指値)",
-    "rsi": "4位:RSI押し目(成行)",
-    "squeeze": "5位:三角保ち合い(逆指値)",
+    "dsc": "ディープセリクラ(成行)",
+    "ma25": "新MA25押し目(指値)",
+    "ma5": "MA5乖離押し目(指値)",
+    "rsi": "RSI押し目(成行)",
+    "squeeze": "三角保ち合い(逆指値)",
 }
 # ==============================================================================
-# backtest_tune2_ma5_vol.py [Part 2 / 12]
+# backtest_tune3_priority.py [Part 2 / 12]
 # Tick丸め・地合い判定・データ正規化
 # ==============================================================================
 def round_to_tick(price: float, mode: str = "nearest") -> float:
@@ -174,7 +175,7 @@ def normalize_ohlcv_df(raw_df: pd.DataFrame) -> pd.DataFrame | None:
     df["Volume"] = df["Volume"].fillna(0.0)
     return df if not df.empty else None
 # ==============================================================================
-# backtest_tune2_ma5_vol.py [Part 3 / 12]
+# backtest_tune3_priority.py [Part 3 / 12]
 # TOPIX判定マップ・東証プライム銘柄リスト・日中足データ取得
 # ==============================================================================
 def build_topix_m4_map() -> dict[datetime.date, bool]:
@@ -268,7 +269,7 @@ def fetch_intraday_data(codes: list[str]) -> dict[str, pd.DataFrame]:
         time.sleep(0.5)
     return intraday_map
 # ==============================================================================
-# backtest_tune2_ma5_vol.py [Part 4 / 12]
+# backtest_tune3_priority.py [Part 4 / 12]
 # 約定・出口シミュレーション（前半）
 # ==============================================================================
 def simulate_trade_outcome_intraday(
@@ -366,7 +367,7 @@ def simulate_trade_outcome_intraday(
     trailing_active = False
     peak_high = actual_entry
 # ==============================================================================
-# backtest_tune2_ma5_vol.py [Part 5 / 12]
+# backtest_tune3_priority.py [Part 5 / 12]
 # 約定・出口シミュレーション後半 ＆ シグナル抽出（指標計算〜ループ準備）
 # ==============================================================================
     for bar_idx, (ts, bar) in enumerate(after_entry.iterrows()):
@@ -461,9 +462,8 @@ def extract_raw_candidates(
 
     macd = close.ewm(span=12, adjust=False).mean() - close.ewm(span=26, adjust=False).mean()
     macd_sig = macd.ewm(span=9, adjust=False).mean()
-
 # ==============================================================================
-# backtest_tune2_ma5_vol.py [Part 6 / 12]
+# backtest_tune3_priority.py [Part 6 / 12]
 # シグナル抽出前半（指標計算〜ループ準備）
 # ==============================================================================
     vol_20d = vol.rolling(20).mean()
@@ -551,9 +551,8 @@ def extract_raw_candidates(
 
         if unit_cost > base_budget or t_20 < base_budget * BT_CONFIG["MIN_TURNOVER_MULT"]:
             continue
-
 # ==============================================================================
-# backtest_tune2_ma5_vol.py [Part 7 / 12]
+# backtest_tune3_priority.py [Part 7 / 12]
 # シグナル抽出後半（1位〜5位条件）
 # ==============================================================================
         atr = float(atr14.iloc[i])
@@ -641,7 +640,6 @@ def extract_raw_candidates(
             candidates.append(("squeeze", "stop", stop_buy_sq, sl_sq, rr_sq))
 
         if candidates:
-            candidates.sort(key=lambda x: STRATEGY_PRIORITY[x[0]])
             for st_key, mode, lb, sl_p, rr_val in candidates:
                 raw_signals.append({
                     "ticker": code, "code": short_code, "name": name,
@@ -651,14 +649,13 @@ def extract_raw_candidates(
                 })
 
     return raw_signals
-
 # ==============================================================================
-# backtest_tune2_ma5_vol.py [Part 8 / 12]
-# ポートフォリオ比較シミュレーション（前半：一括D vs 案2 MA5出来高上限）
+# backtest_tune3_priority.py [Part 8 / 12]
+# ポートフォリオ比較シミュレーション（前半：優先順位マップ切り替え対応）
 # ==============================================================================
 def run_portfolio_simulation(
     all_signals: list[dict[str, Any]],
-    limit_ma5_vol: bool,
+    prio_map: dict[str, int],
     universe_count_by_date: dict[Any, int],
     pre_panic_by_date: dict[Any, int],
     dsc_count_by_date: dict[Any, int],
@@ -669,9 +666,6 @@ def run_portfolio_simulation(
 
     best_per_ticker_day: dict[tuple[str, Any], dict[str, Any]] = {}
     for s in all_signals:
-        if limit_ma5_vol and s["strategy"] == "ma5" and s["vol_ratio"] >= BT_CONFIG["MA5_MAX_VOL_RATIO"]:
-            continue
-
         sig_dt = s["signal_date"]
         univ_cnt = universe_count_by_date.get(sig_dt, 0)
         if univ_cnt <= 0:
@@ -687,7 +681,7 @@ def run_portfolio_simulation(
                 continue
 
         k = (s["ticker"], sig_dt)
-        if k not in best_per_ticker_day or STRATEGY_PRIORITY[s["strategy"]] < STRATEGY_PRIORITY[best_per_ticker_day[k]["strategy"]]:
+        if k not in best_per_ticker_day or prio_map[s["strategy"]] < prio_map[best_per_ticker_day[k]["strategy"]]:
             best_per_ticker_day[k] = s
 
     filtered_sigs = list(best_per_ticker_day.values())
@@ -696,7 +690,7 @@ def run_portfolio_simulation(
 
     sorted_sigs = sorted(
         filtered_sigs,
-        key=lambda x: (x["entry_date"], STRATEGY_PRIORITY[x["strategy"]], -x["vol_ratio"]),
+        key=lambda x: (x["entry_date"], prio_map[x["strategy"]], -x["vol_ratio"]),
     )
 
     all_dates = sorted(
@@ -756,9 +750,8 @@ def run_portfolio_simulation(
                     cash -= invested
                     day_buys.append(sig["strategy"])
                     active_positions.append({**sig, "lots": lots, "invested": invested})
-
 # ==============================================================================
-# backtest_tune2_ma5_vol.py [Part 9 / 12]
+# backtest_tune3_priority.py [Part 9 / 12]
 # ポートフォリオ比較シミュレーション（後半：成績集計）
 # ==============================================================================
         current_equity = cash + sum(p["invested"] for p in active_positions)
@@ -821,57 +814,56 @@ def run_portfolio_simulation(
         "history": daily_history,
     }
 
-
 # ==============================================================================
-# backtest_tune2_ma5_vol.py [Part 10 / 12]
+# backtest_tune3_priority.py [Part 10 / 12]
 # 比較グラフ画像生成・Discord送信
 # ==============================================================================
 def save_and_send_chart(
     res_base: dict[str, Any],
-    res_tune2: dict[str, Any],
+    res_tune3: dict[str, Any],
 ) -> None:
-    if not res_base.get("history") or not res_tune2.get("history"):
+    if not res_base.get("history") or not res_tune3.get("history"):
         return
 
     filename = BT_CONFIG["OUT_PNG"]
     tf_label = BT_CONFIG["TF_LABEL"]
 
     df_b = pd.DataFrame(res_base["history"]).set_index("date")
-    df_t = pd.DataFrame(res_tune2["history"]).set_index("date")
+    df_t = pd.DataFrame(res_tune3["history"]).set_index("date")
 
     fig, (ax1, ax2, ax3) = plt.subplots(
         3, 1, figsize=(14, 10.5), sharex=True, gridspec_kw={"height_ratios": [3, 1.3, 2.2]}
     )
 
-    ax1.plot(df_b.index, df_b["equity_man"], label="Base: Pattern D (Current 5-Strat)", color="#6B7280", linestyle="--", linewidth=1.6)
-    ax1.plot(df_t.index, df_t["equity_man"], label="Tune 2: MA5 VolRatio < 1.5 (3rd)", color="#111827", linewidth=2.1)
+    ax1.plot(df_b.index, df_b["equity_man"], label="Base: Pattern D (DSC>MA25>MA5>RSI>SQ)", color="#6B7280", linestyle="--", linewidth=1.6)
+    ax1.plot(df_t.index, df_t["equity_man"], label="Tune 3: WinRate Order (DSC>MA25>SQ>RSI>MA5)", color="#111827", linewidth=2.1)
     ax1.axhline(BT_CONFIG["INITIAL_CAPITAL"] / 10000.0, color="black", linestyle=":", linewidth=1.0, alpha=0.5)
-    ax1.set_title(f"Tune 2 Comparison: Pattern D vs MA5 VolRatio < 1.5 [{tf_label}]", fontsize=13, fontweight="bold")
+    ax1.set_title(f"Tune 3 Comparison: Base Priority vs Win-Rate Priority [{tf_label}]", fontsize=13, fontweight="bold")
     ax1.set_ylabel("Equity (10k JPY)", fontsize=10)
     ax1.grid(True, linestyle="--", alpha=0.4)
-    ax1.legend(loc="upper left", ncol=2, fontsize=9.5)
+    ax1.legend(loc="upper left", ncol=2, fontsize=9.0)
 
     ax2.fill_between(df_b.index, df_b["dd_pct"], 0, color="#888888", alpha=0.22, label="Base (D) DD (%)")
-    ax2.plot(df_t.index, df_t["dd_pct"], color="#DC2626", linewidth=1.4, label="Tune 2 DD (%)")
+    ax2.plot(df_t.index, df_t["dd_pct"], color="#DC2626", linewidth=1.4, label="Tune 3 DD (%)")
     ax2.set_ylabel("DD (%)", fontsize=10)
     ax2.grid(True, linestyle="--", alpha=0.4)
     ax2.legend(loc="lower left", fontsize=8.5)
 
     colors = {"dsc": "#d62728", "ma25": "#1f77b4", "ma5": "#9467bd", "rsi": "#2ca02c", "squeeze": "#ff7f0e"}
-    labels = {"dsc": "1:DSC", "ma25": "2:MA25", "ma5": "3:MA5", "rsi": "4:RSI", "squeeze": "5:SQUEEZE"}
+    labels = {"dsc": "1:DSC", "ma25": "2:MA25", "squeeze": "3:SQUEEZE", "rsi": "4:RSI", "ma5": "5:MA5"}
     pos_bottom = np.zeros(len(df_t))
     neg_bottom = np.zeros(len(df_t))
-    for st_key in KEYS_5:
+    for st_key in ("dsc", "ma25", "squeeze", "rsi", "ma5"):
         vals = df_t[f"pnl_{st_key}"].values
         pos_vals = np.where(vals > 0, vals, 0.0)
         neg_vals = np.where(vals < 0, vals, 0.0)
-        ax3.bar(df_t.index, pos_vals, bottom=pos_bottom, color=colors[st_key], width=1.2, alpha=0.85, label=f"Tune2 PnL {labels[st_key]}")
+        ax3.bar(df_t.index, pos_vals, bottom=pos_bottom, color=colors[st_key], width=1.2, alpha=0.85, label=f"Tune3 PnL {labels[st_key]}")
         ax3.bar(df_t.index, neg_vals, bottom=neg_bottom, color=colors[st_key], width=1.2, alpha=0.85)
         pos_bottom += pos_vals
         neg_bottom += neg_vals
 
     ax3.axhline(0, color="black", linewidth=0.9)
-    ax3.set_ylabel("Daily Realized PnL [Tune 2] (10k JPY)", fontsize=10)
+    ax3.set_ylabel("Daily Realized PnL [Tune 3] (10k JPY)", fontsize=10)
     ax3.set_xlabel("Date", fontsize=10)
     ax3.grid(True, linestyle="--", alpha=0.4)
     ax3.legend(loc="upper left", ncol=5, fontsize=8.0)
@@ -886,9 +878,9 @@ def save_and_send_chart(
     if WEBHOOK_URL:
         try:
             summary_msg = (
-                f"📊 **案2検証：一括D(基準) vs 3位MA5出来高上限1.5倍未満 [{tf_label}]**\n"
-                f"・基準（一括D）：PF {res_base['pf']:.2f} / 勝率 {res_base['win_rate']:.1f}% / MDD {res_base['max_dd_pct']:.1f}% / 最終 {res_base['final_gross']/10000:,.1f}万円\n"
-                f"・案2（MA5出来高制限）：**PF {res_tune2['pf']:.2f} / 勝率 {res_tune2['win_rate']:.1f}% / MDD {res_tune2['max_dd_pct']:.1f}% / 最終 {res_tune2['final_gross']/10000:,.1f}万円**"
+                f"📊 **案3検証：一括D(基準順位) vs 勝率順優先順位 [{tf_label}]**\n"
+                f"・基準（DSC>MA25>MA5>RSI>SQ）：PF {res_base['pf']:.2f} / 勝率 {res_base['win_rate']:.1f}% / MDD {res_base['max_dd_pct']:.1f}% / 最終 {res_base['final_gross']/10000:,.1f}万円\n"
+                f"・案3（DSC>MA25>SQ>RSI>MA5）：**PF {res_tune3['pf']:.2f} / 勝率 {res_tune3['win_rate']:.1f}% / MDD {res_tune3['max_dd_pct']:.1f}% / 最終 {res_tune3['final_gross']/10000:,.1f}万円**"
             )
             with open(filename, "rb") as f:
                 res = requests.post(WEBHOOK_URL, data={"content": summary_msg}, files={"file": (filename, f, "image/png")}, timeout=25)
@@ -897,12 +889,11 @@ def save_and_send_chart(
         except Exception as e:
             print(f"[Warn] Discord画像送信失敗: {e}")
 
-
 # ==============================================================================
-# backtest_tune2_ma5_vol.py [Part 11 / 12]
+# backtest_tune3_priority.py [Part 11 / 12]
 # サマリー出力・データ読み込み前半
 # ==============================================================================
-def print_summary(title: str, res: dict[str, Any]) -> None:
+def print_summary(title: str, res: dict[str, Any], prio_map: dict[str, int]) -> None:
     if not res:
         print(f"\n=== {title}: 約定データなし ===")
         return
@@ -910,8 +901,9 @@ def print_summary(title: str, res: dict[str, Any]) -> None:
     print(f"約定数: {res['executed_count']}回 | 勝率: {res['win_rate']:.1f}% | PF: {res['pf']:.2f} | 最大DD: {res['max_dd_pct']:.1f}%")
     print(f"平均利確: +{res['avg_win']:.2f}% | 平均損切: {res['avg_loss']:.2f}%")
     print(f"最終資産(税引前): {res['final_gross']/10000:,.1f}万円 | 最終資産(税引後): {res['final_net']/10000:,.1f}万円")
-    for k, st_data in res["by_strategy"].items():
-        print(f"  - {STRATEGY_LABELS[k]}: {st_data['count']}回 / 勝率 {st_data['win_rate']:.1f}% / 損益 {st_data['pnl']/10000:+.1f}万円")
+    for k in sorted(KEYS_5, key=lambda x: prio_map[x]):
+        st_data = res["by_strategy"][k]
+        print(f"  - {prio_map[k]}位:{STRATEGY_LABELS[k]}: {st_data['count']}回 / 勝率 {st_data['win_rate']:.1f}% / 損益 {st_data['pnl']/10000:+.1f}万円")
 
 def main() -> None:
     print(f"[{BT_CONFIG['TF_LABEL']}] TOPIX連動マップ・東証プライム銘柄リストを取得中...")
@@ -945,9 +937,8 @@ def main() -> None:
             continue
         time.sleep(0.5)
 
-
 # ==============================================================================
-# backtest_tune2_ma5_vol.py [Part 12 / 12]
+# backtest_tune3_priority.py [Part 12 / 12]
 # メイン実行後半（比較シミュレーション実行）
 # ==============================================================================
     cutoff_date = (datetime.datetime.now() - datetime.timedelta(days=BT_CONFIG["LOOKBACK_DAYS"])).date()
@@ -982,12 +973,12 @@ def main() -> None:
     ]
 
     median_vr_map = {dt: float(np.median(vrs)) for dt, vrs in vol_ratios_by_date.items() if vrs}
-    res_base = run_portfolio_simulation(sim_signals, False, universe_count_by_date, pre_panic_by_date, dsc_count_by_date, median_vr_map)
-    res_tune2 = run_portfolio_simulation(sim_signals, True, universe_count_by_date, pre_panic_by_date, dsc_count_by_date, median_vr_map)
+    res_base = run_portfolio_simulation(sim_signals, PRIO_BASE, universe_count_by_date, pre_panic_by_date, dsc_count_by_date, median_vr_map)
+    res_tune3 = run_portfolio_simulation(sim_signals, PRIO_TUNE3, universe_count_by_date, pre_panic_by_date, dsc_count_by_date, median_vr_map)
 
-    print_summary(f"基準：厳選5戦略・一括D [{BT_CONFIG['TF_LABEL']}]", res_base)
-    print_summary(f"案2：3位MA5出来高上限1.5倍未満 [{BT_CONFIG['TF_LABEL']}]", res_tune2)
-    save_and_send_chart(res_base, res_tune2)
+    print_summary(f"基準：一括D（従来優先順位） [{BT_CONFIG['TF_LABEL']}]", res_base, PRIO_BASE)
+    print_summary(f"案3：勝率順優先順位（SQ/RSI上位） [{BT_CONFIG['TF_LABEL']}]", res_tune3, PRIO_TUNE3)
+    save_and_send_chart(res_base, res_tune3)
 
 if __name__ == "__main__":
     main()
