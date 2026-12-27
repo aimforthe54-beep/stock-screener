@@ -1,6 +1,6 @@
 # ==============================================================================
-# backtest_dsc_diagnose.py [Part 1 / 12]
-# 1位DSC(ディープセリクラ) 全9件の勝敗解剖 ＆ 出口最適化(利確+5%・建値ガード)比較
+# backtest_dsc_guard_tune.py [Part 1 / 12]
+# 1位DSC(ディープセリクラ) 建値・利益ロックガード 4パターン同時比較検証
 # ==============================================================================
 import datetime
 import io
@@ -60,14 +60,14 @@ if BT_CONFIG["TIMEFRAME_MODE"] == "5m":
     BT_CONFIG["LOOKBACK_DAYS"] = 58
     BT_CONFIG["INTRADAY_CHUNK"] = 60
     BT_CONFIG["TF_LABEL"] = "5M (60d)"
-    BT_CONFIG["OUT_PNG"] = "backtest_dsc_diagnose_5m.png"
+    BT_CONFIG["OUT_PNG"] = "backtest_dsc_guard_tune_5m.png"
 else:
     BT_CONFIG["INTRADAY_PERIOD"] = "730d"
     BT_CONFIG["INTRADAY_INTERVAL"] = "1h"
     BT_CONFIG["LOOKBACK_DAYS"] = 730
     BT_CONFIG["INTRADAY_CHUNK"] = 200
     BT_CONFIG["TF_LABEL"] = "1H (730d)"
-    BT_CONFIG["OUT_PNG"] = "backtest_dsc_diagnose_1h.png"
+    BT_CONFIG["OUT_PNG"] = "backtest_dsc_guard_tune_1h.png"
 
 WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
 HEADERS = {"User-Agent": "Mozilla/5.0"}
@@ -82,8 +82,16 @@ STRATEGY_LABELS = {
     "rsi": "4位:RSI押し目(成行)",
     "squeeze": "5位:三角保ち合い(逆指値)",
 }
+
+GUARD_KEYS = ("BASE", "P1", "P2", "P3")
+DSC_GUARD_CONFIGS: dict[str, dict[str, Any]] = {
+    "BASE": {"trig_mult": 1.030, "lock_mult": 1.002, "label": "BASE（現行案B: +3.0%→+0.2%）", "short": "BASE: +3.0%->+0.2%"},
+    "P1":   {"trig_mult": 1.045, "lock_mult": 1.002, "label": "上め案1（+4.5%→+0.2%）",      "short": "Plan1: +4.5%->+0.2%"},
+    "P2":   {"trig_mult": 1.040, "lock_mult": 1.015, "label": "上め案2（+4.0%→+1.5%ロック）", "short": "Plan2: +4.0%->+1.5%"},
+    "P3":   {"trig_mult": 1.050, "lock_mult": 1.025, "label": "上め案3（+5.0%→+2.5%強気）", "short": "Plan3: +5.0%->+2.5%"},
+}
 # ==============================================================================
-# backtest_dsc_diagnose.py [Part 2 / 12]
+# backtest_dsc_guard_tune.py [Part 2 / 12]
 # Tick丸め・地合い判定・データ正規化
 # ==============================================================================
 def round_to_tick(price: float, mode: str = "nearest") -> float:
@@ -173,7 +181,7 @@ def normalize_ohlcv_df(raw_df: pd.DataFrame) -> pd.DataFrame | None:
     df["Volume"] = df["Volume"].fillna(0.0)
     return df if not df.empty else None
 # ==============================================================================
-# backtest_dsc_diagnose.py [Part 3 / 12]
+# backtest_dsc_guard_tune.py [Part 3 / 12]
 # TOPIX判定マップ・東証プライム銘柄リスト・日中足データ取得
 # ==============================================================================
 def build_topix_m4_map() -> dict[datetime.date, bool]:
@@ -267,8 +275,8 @@ def fetch_intraday_data(codes: list[str]) -> dict[str, pd.DataFrame]:
         time.sleep(0.5)
     return intraday_map
 # ==============================================================================
-# backtest_dsc_diagnose.py [Part 4 / 12]
-# 約定・出口シミュレーション（DSC出口4モード＋最大含み益MFE・最大含み損MAE計測）
+# backtest_dsc_guard_tune.py [Part 4 / 12]
+# 約定・出口シミュレーション前半（DSC建値・利益ロック4パターン対応）
 # ==============================================================================
 def simulate_trade_outcome_intraday(
     df_daily: pd.DataFrame,
@@ -280,7 +288,7 @@ def simulate_trade_outcome_intraday(
     limit_buy: float,
     sl: float,
     use_m4: bool,
-    dsc_exit_mode: str,
+    guard_key: str,
     rng: np.random.Generator,
 ) -> dict[str, Any] | None:
     if df_intra is None or df_intra.empty:
@@ -343,8 +351,7 @@ def simulate_trade_outcome_intraday(
         return None
 
     if strategy == "dsc":
-        tp_mult = 1.05 if dsc_exit_mode in ("A", "C") else 1.07
-        actual_tp = round_to_tick(actual_entry * tp_mult, mode="ceil")
+        actual_tp = round_to_tick(actual_entry * 1.07, mode="ceil")
         actual_sl = round_to_tick(min(sl, actual_entry * 0.95), mode="floor")
         trail_trigger = actual_tp
     elif strategy == "squeeze":
@@ -357,8 +364,9 @@ def simulate_trade_outcome_intraday(
         actual_sl = round_to_tick(min(sl, actual_entry * 0.982), mode="floor")
         trail_trigger = round_to_tick(actual_entry * 1.025, mode="ceil")
 
-    be_trigger = round_to_tick(actual_entry * 1.03, mode="ceil")
-    be_stop = round_to_tick(actual_entry * 1.002, mode="ceil")
+    g_cfg = DSC_GUARD_CONFIGS[guard_key]
+    be_trigger = round_to_tick(actual_entry * g_cfg["trig_mult"], mode="ceil")
+    be_stop = round_to_tick(actual_entry * g_cfg["lock_mult"], mode="ceil")
     cut5_price = round_to_tick(actual_entry * 1.005, mode="ceil")
 
     after_entry = sub_m.loc[sub_m.index >= entry_time]
@@ -369,11 +377,12 @@ def simulate_trade_outcome_intraday(
     exit_date = None
     exit_reason = "期限"
     trailing_active = False
+    guard_triggered = False
     peak_high = actual_entry
     min_low = actual_entry
 # ==============================================================================
-# backtest_dsc_diagnose.py [Part 5 / 12]
-# 約定・出口シミュレーション後半（MFE/MAE計測＆建値ガード対応）
+# backtest_dsc_guard_tune.py [Part 5 / 12]
+# 約定・出口シミュレーション後半（利益ロック判定＆MFE/MAE計測）
 # ==============================================================================
     for bar_idx, (ts, bar) in enumerate(after_entry.iterrows()):
         b_open = float(bar["Open"])
@@ -387,7 +396,8 @@ def simulate_trade_outcome_intraday(
 
         if ts > entry_time:
             if b_open <= actual_sl:
-                exit_price, exit_date, exit_reason = b_open, pd.Timestamp(cur_d), "損切/追従(寄)"
+                exit_price, exit_date = b_open, pd.Timestamp(cur_d)
+                exit_reason = "利益ロック/追従(寄)" if (trailing_active or guard_triggered) else "損切(寄)"
                 break
             if not use_m4 and b_open >= actual_tp:
                 exit_price, exit_date, exit_reason = b_open, pd.Timestamp(cur_d), "利確(寄)"
@@ -395,12 +405,17 @@ def simulate_trade_outcome_intraday(
 
         if b_low <= actual_sl:
             exit_price, exit_date = actual_sl, pd.Timestamp(cur_d)
-            exit_reason = "追従/建値" if (trailing_active or actual_sl >= actual_entry) else "損切り"
+            if trailing_active:
+                exit_reason = "追従利確"
+            elif guard_triggered:
+                exit_reason = "建値/利益ロック"
+            else:
+                exit_reason = "損切り"
             break
 
-        if strategy == "dsc" and dsc_exit_mode in ("B", "C"):
-            if b_high >= be_trigger:
-                actual_sl = max(actual_sl, be_stop)
+        if strategy == "dsc" and b_high >= be_trigger:
+            guard_triggered = True
+            actual_sl = max(actual_sl, be_stop)
 
         if use_m4:
             if not trailing_active and b_high >= trail_trigger:
@@ -442,6 +457,7 @@ def simulate_trade_outcome_intraday(
         "mfe_pct": mfe_pct,
         "mae_pct": mae_pct,
         "exit_reason": exit_reason,
+        "guard_triggered": guard_triggered,
     }
 
 def extract_raw_candidates(
@@ -480,7 +496,7 @@ def extract_raw_candidates(
     macd_sig = macd.ewm(span=9, adjust=False).mean()
 
 # ==============================================================================
-# backtest_dsc_diagnose.py [Part 6 / 12]
+# backtest_dsc_guard_tune.py [Part 6 / 12]
 # シグナル抽出前半（指標計算〜ループ準備）
 # ==============================================================================
     vol_20d = vol.rolling(20).mean()
@@ -570,7 +586,7 @@ def extract_raw_candidates(
             continue
 
 # ==============================================================================
-# backtest_dsc_diagnose.py [Part 7 / 12]
+# backtest_dsc_guard_tune.py [Part 7 / 12]
 # シグナル抽出後半（1位〜5位条件）
 # ==============================================================================
         atr = float(atr14.iloc[i])
@@ -671,8 +687,8 @@ def extract_raw_candidates(
     return raw_signals
 
 # ==============================================================================
-# backtest_dsc_diagnose.py [Part 8 / 12]
-# ポートフォリオ比較シミュレーション（前半：DSC全約定トレード明細の保存対応）
+# backtest_dsc_guard_tune.py [Part 8 / 12]
+# ポートフォリオ比較シミュレーション（前半）
 # ==============================================================================
 def run_portfolio_simulation(
     all_signals: list[dict[str, Any]],
@@ -772,7 +788,7 @@ def run_portfolio_simulation(
                     active_positions.append({**sig, "lots": lots, "invested": invested})
 
 # ==============================================================================
-# backtest_dsc_diagnose.py [Part 9 / 12]
+# backtest_dsc_guard_tune.py [Part 9 / 12]
 # ポートフォリオ比較シミュレーション（後半：成績集計＆DSC明細保存）
 # ==============================================================================
         current_equity = cash + sum(p["invested"] for p in active_positions)
@@ -835,41 +851,43 @@ def run_portfolio_simulation(
         "by_strategy": by_strategy,
         "history": daily_history,
     }
+
+
 # ==============================================================================
-# backtest_dsc_diagnose.py [Part 10 / 12]
+# backtest_dsc_guard_tune.py [Part 10 / 12]
 # 4パターン比較グラフ画像生成・Discord送信
 # ==============================================================================
 def save_and_send_chart(
     res_map: dict[str, dict[str, Any]],
 ) -> None:
-    if not all(res_map.get(k, {}).get("history") for k in ("BASE", "A", "B", "C")):
+    if not all(res_map.get(k, {}).get("history") for k in GUARD_KEYS):
         return
 
     filename = BT_CONFIG["OUT_PNG"]
     tf_label = BT_CONFIG["TF_LABEL"]
 
     df_base = pd.DataFrame(res_map["BASE"]["history"]).set_index("date")
-    df_a = pd.DataFrame(res_map["A"]["history"]).set_index("date")
-    df_b = pd.DataFrame(res_map["B"]["history"]).set_index("date")
-    df_c = pd.DataFrame(res_map["C"]["history"]).set_index("date")
+    df_p1 = pd.DataFrame(res_map["P1"]["history"]).set_index("date")
+    df_p2 = pd.DataFrame(res_map["P2"]["history"]).set_index("date")
+    df_p3 = pd.DataFrame(res_map["P3"]["history"]).set_index("date")
 
     fig, (ax1, ax2) = plt.subplots(
         2, 1, figsize=(14, 8.5), sharex=True, gridspec_kw={"height_ratios": [3, 1.3]}
     )
 
-    ax1.plot(df_base.index, df_base["equity_man"], label="Base: DSC TP +7% (Pattern D)", color="#6B7280", linestyle="--", linewidth=1.6)
-    ax1.plot(df_a.index, df_a["equity_man"], label="A: DSC TP +5%", color="#2563EB", linewidth=1.8)
-    ax1.plot(df_b.index, df_b["equity_man"], label="B: DSC +3% Breakeven Guard", color="#16A34A", linewidth=1.8)
-    ax1.plot(df_c.index, df_c["equity_man"], label="C: DSC TP +5% & +3% BE Guard", color="#111827", linewidth=2.0)
+    ax1.plot(df_base.index, df_base["equity_man"], label=DSC_GUARD_CONFIGS["BASE"]["short"], color="#6B7280", linestyle="--", linewidth=1.6)
+    ax1.plot(df_p1.index, df_p1["equity_man"], label=DSC_GUARD_CONFIGS["P1"]["short"], color="#2563EB", linewidth=1.8)
+    ax1.plot(df_p2.index, df_p2["equity_man"], label=DSC_GUARD_CONFIGS["P2"]["short"], color="#16A34A", linewidth=1.9)
+    ax1.plot(df_p3.index, df_p3["equity_man"], label=DSC_GUARD_CONFIGS["P3"]["short"], color="#111827", linewidth=2.0)
     ax1.axhline(BT_CONFIG["INITIAL_CAPITAL"] / 10000.0, color="black", linestyle=":", linewidth=1.0, alpha=0.5)
-    ax1.set_title(f"DSC Exit Optimization: 4-Pattern Comparison [{tf_label}]", fontsize=13, fontweight="bold")
+    ax1.set_title(f"DSC Breakeven & Profit-Lock Guard Tuning [{tf_label}]", fontsize=13, fontweight="bold")
     ax1.set_ylabel("Equity (10k JPY)", fontsize=10)
     ax1.grid(True, linestyle="--", alpha=0.4)
     ax1.legend(loc="upper left", ncol=2, fontsize=9.0)
 
-    best_key = max(("BASE", "A", "B", "C"), key=lambda k: res_map[k]["final_gross"])
+    best_key = max(GUARD_KEYS, key=lambda k: res_map[k]["final_gross"])
     df_best = pd.DataFrame(res_map[best_key]["history"]).set_index("date")
-    ax2.fill_between(df_base.index, df_base["dd_pct"], 0, color="#888888", alpha=0.22, label="Base DD (%)")
+    ax2.fill_between(df_base.index, df_base["dd_pct"], 0, color="#888888", alpha=0.22, label="BASE DD (%)")
     ax2.plot(df_best.index, df_best["dd_pct"], color="#DC2626", linewidth=1.4, label=f"Best ({best_key}) DD (%)")
     ax2.set_ylabel("DD (%)", fontsize=10)
     ax2.set_xlabel("Date", fontsize=10)
@@ -885,18 +903,12 @@ def save_and_send_chart(
 
     if WEBHOOK_URL:
         try:
-            lines = [f"📊 **1位 DSC(ディープセリクラ) 出口最適化 4パターン比較 [{tf_label}]**"]
-            names = {
-                "BASE": "基準（利確+7%）",
-                "A": "案A（利確+5%へ引下）",
-                "B": "案B（+3%到達で建値ガード）",
-                "C": "案C（+5%利確＆+3%建値）",
-            }
-            for k in ("BASE", "A", "B", "C"):
+            lines = [f"📊 **1位 DSC(ディープセリクラ) 建値・利益ロックガード 4パターン比較 [{tf_label}]**"]
+            for k in GUARD_KEYS:
                 r = res_map[k]
                 dsc_d = r["by_strategy"]["dsc"]
                 lines.append(
-                    f"・{names[k]}：PF {r['pf']:.2f} / 全体勝率 {r['win_rate']:.1f}% / 最終 {r['final_gross']/10000:,.1f}万"
+                    f"・{DSC_GUARD_CONFIGS[k]['label']}：PF {r['pf']:.2f} / 全体勝率 {r['win_rate']:.1f}% / MDD {r['max_dd_pct']:.1f}% / 最終 {r['final_gross']/10000:,.1f}万"
                     f"（DSC単体: {dsc_d['count']}回 / 勝率**{dsc_d['win_rate']:.1f}%** / {dsc_d['pnl']/10000:+.1f}万）"
                 )
             with open(filename, "rb") as f:
@@ -905,8 +917,10 @@ def save_and_send_chart(
             print("Discordに比較グラフ画像を送信しました")
         except Exception as e:
             print(f"[Warn] Discord画像送信失敗: {e}")
+
+
 # ==============================================================================
-# backtest_dsc_diagnose.py [Part 11 / 12]
+# backtest_dsc_guard_tune.py [Part 11 / 12]
 # サマリー出力・DSC全件明細出力・データ読み込み前半
 # ==============================================================================
 def print_summary(title: str, res: dict[str, Any], show_dsc_details: bool = False) -> None:
@@ -922,16 +936,16 @@ def print_summary(title: str, res: dict[str, Any], show_dsc_details: bool = Fals
 
     if show_dsc_details:
         dsc_trades = res["by_strategy"]["dsc"].get("trades", [])
-        print("\n  --- 【DSC 全約定トレード解剖（MFE=最大含み益 / MAE=最大含み損）】 ---")
+        print("\n  --- 【DSC 全約定トレード明細（ガード作動・MFE/MAE）】 ---")
         for idx, t in enumerate(dsc_trades, 1):
             mark = "✅勝" if t["gross_pnl"] > 0 else "❌負"
+            g_flag = "🛡️作動" if t.get("guard_triggered") else "－未達"
             ed_s = t["entry_date"].strftime("%Y-%m-%d")
             ex_s = t["exit_date"].strftime("%Y-%m-%d")
             print(
                 f"  {idx}. {mark} [{t['code']}] {t['name']} | {ed_s}→{ex_s} | "
-                f"結果:{t['ret_pct']:+.2f}% ({t['gross_pnl']/10000:+.1f}万, {t['exit_reason']}) | "
-                f"最大含み益:{t['mfe_pct']:+.2f}% / 最大含み損:{t['mae_pct']:+.2f}% | "
-                f"25MA乖離:{t['kairi_25']:.1f}% / 出来高:{t['vol_ratio']:.1f}倍"
+                f"結果:{t['ret_pct']:+.2f}% ({t['gross_pnl']/10000:+.1f}万, {t['exit_reason']}, {g_flag}) | "
+                f"MFE:{t['mfe_pct']:+.2f}% / MAE:{t['mae_pct']:+.2f}%"
             )
 
 def main() -> None:
@@ -965,8 +979,10 @@ def main() -> None:
         except Exception:
             continue
         time.sleep(0.5)
+
+
 # ==============================================================================
-# backtest_dsc_diagnose.py [Part 12 / 12]
+# backtest_dsc_guard_tune.py [Part 12 / 12]
 # メイン実行後半（4パターン同時シミュレーション実行）
 # ==============================================================================
     cutoff_date = (datetime.datetime.now() - datetime.timedelta(days=BT_CONFIG["LOOKBACK_DAYS"])).date()
@@ -991,7 +1007,7 @@ def main() -> None:
     median_vr_map = {dt: float(np.median(vrs)) for dt, vrs in vol_ratios_by_date.items() if vrs}
     res_map = {}
 
-    for var_key in ("BASE", "A", "B", "C"):
+    for guard_key in GUARD_KEYS:
         rng = np.random.default_rng(42)
         sim_signals = [
             {**s, **sim}
@@ -1001,17 +1017,17 @@ def main() -> None:
                 s["sig_idx"], s["strategy"], s["mode"], s["c_now"],
                 s["limit_buy"], s["sl"],
                 topix_m4_map.get(s["signal_date"].date(), False),
-                var_key, rng,
+                guard_key, rng,
             )) is not None
         ]
-        res_map[var_key] = run_portfolio_simulation(
+        res_map[guard_key] = run_portfolio_simulation(
             sim_signals, universe_count_by_date, pre_panic_by_date, dsc_count_by_date, median_vr_map
         )
 
-    print_summary(f"BASE: 現行一括D（利確+7%） [{BT_CONFIG['TF_LABEL']}]", res_map["BASE"], show_dsc_details=True)
-    print_summary(f"案A: DSC 利確+5%へ引下げ [{BT_CONFIG['TF_LABEL']}]", res_map["A"], show_dsc_details=True)
-    print_summary(f"案B: DSC +3%到達で建値ガード [{BT_CONFIG['TF_LABEL']}]", res_map["B"], show_dsc_details=True)
-    print_summary(f"案C: DSC +5%利確＆+3%建値併用 [{BT_CONFIG['TF_LABEL']}]", res_map["C"], show_dsc_details=True)
+    for guard_key in GUARD_KEYS:
+        title = f"{DSC_GUARD_CONFIGS[guard_key]['label']} [{BT_CONFIG['TF_LABEL']}]"
+        print_summary(title, res_map[guard_key], show_dsc_details=True)
+
     save_and_send_chart(res_map)
 
 if __name__ == "__main__":
