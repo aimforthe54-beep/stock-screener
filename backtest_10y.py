@@ -1,7 +1,7 @@
 # ==============================================================================
-# backtest_rsi_tuning.py [Part 1 / 12]
-# 4位RSI押し目 精度向上 4パターン同時比較：
-#   BASE(一括D) vs A(25MA上向き) vs B(前日RSI<=38) vs C(陽線引け位置>=0.50)
+# backtest_dsc_tuning.py [Part 1 / 12]
+# 1位DSC(ディープセリクラ) 勝率向上 4パターン同時比較：
+#   BASE(一括D) vs A(出来高ピーク通過) vs B(陽線限定) vs C(25MA乖離<=-18%)
 # ==============================================================================
 import datetime
 import io
@@ -61,14 +61,14 @@ if BT_CONFIG["TIMEFRAME_MODE"] == "5m":
     BT_CONFIG["LOOKBACK_DAYS"] = 58
     BT_CONFIG["INTRADAY_CHUNK"] = 60
     BT_CONFIG["TF_LABEL"] = "5M (60d)"
-    BT_CONFIG["OUT_PNG"] = "backtest_rsi_tuning_5m.png"
+    BT_CONFIG["OUT_PNG"] = "backtest_dsc_tuning_5m.png"
 else:
     BT_CONFIG["INTRADAY_PERIOD"] = "730d"
     BT_CONFIG["INTRADAY_INTERVAL"] = "1h"
     BT_CONFIG["LOOKBACK_DAYS"] = 730
     BT_CONFIG["INTRADAY_CHUNK"] = 200
     BT_CONFIG["TF_LABEL"] = "1H (730d)"
-    BT_CONFIG["OUT_PNG"] = "backtest_rsi_tuning_1h.png"
+    BT_CONFIG["OUT_PNG"] = "backtest_dsc_tuning_1h.png"
 
 WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
 HEADERS = {"User-Agent": "Mozilla/5.0"}
@@ -84,7 +84,7 @@ STRATEGY_LABELS = {
     "squeeze": "5位:三角保ち合い(逆指値)",
 }
 # ==============================================================================
-# backtest_rsi_tuning.py [Part 2 / 12]
+# backtest_dsc_tuning.py [Part 2 / 12]
 # Tick丸め・地合い判定・データ正規化
 # ==============================================================================
 def round_to_tick(price: float, mode: str = "nearest") -> float:
@@ -174,7 +174,7 @@ def normalize_ohlcv_df(raw_df: pd.DataFrame) -> pd.DataFrame | None:
     df["Volume"] = df["Volume"].fillna(0.0)
     return df if not df.empty else None
 # ==============================================================================
-# backtest_rsi_tuning.py [Part 3 / 12]
+# backtest_dsc_tuning.py [Part 3 / 12]
 # TOPIX判定マップ・東証プライム銘柄リスト・日中足データ取得
 # ==============================================================================
 def build_topix_m4_map() -> dict[datetime.date, bool]:
@@ -268,7 +268,7 @@ def fetch_intraday_data(codes: list[str]) -> dict[str, pd.DataFrame]:
         time.sleep(0.5)
     return intraday_map
 # ==============================================================================
-# backtest_rsi_tuning.py [Part 4 / 12]
+# backtest_dsc_tuning.py [Part 4 / 12]
 # 約定・出口シミュレーション（前半）
 # ==============================================================================
 def simulate_trade_outcome_intraday(
@@ -366,7 +366,7 @@ def simulate_trade_outcome_intraday(
     trailing_active = False
     peak_high = actual_entry
 # ==============================================================================
-# backtest_rsi_tuning.py [Part 5 / 12]
+# backtest_dsc_tuning.py [Part 5 / 12]
 # 約定・出口シミュレーション後半 ＆ シグナル抽出（指標計算〜ループ準備）
 # ==============================================================================
     for bar_idx, (ts, bar) in enumerate(after_entry.iterrows()):
@@ -462,7 +462,7 @@ def extract_raw_candidates(
     macd = close.ewm(span=12, adjust=False).mean() - close.ewm(span=26, adjust=False).mean()
     macd_sig = macd.ewm(span=9, adjust=False).mean()
 # ==============================================================================
-# backtest_rsi_tuning.py [Part 6 / 12]
+# backtest_dsc_tuning.py [Part 6 / 12]
 # シグナル抽出前半（指標計算〜ループ準備）
 # ==============================================================================
     vol_20d = vol.rolling(20).mean()
@@ -508,6 +508,7 @@ def extract_raw_candidates(
         h_now = float(high.iloc[i])
         l_now = float(low.iloc[i])
         v_now = float(vol.iloc[i])
+        v_prev = float(vol.iloc[i - 1])
         v_20 = float(vol_20d.iloc[i])
         t_20 = float(turnover_20d.iloc[i])
 
@@ -551,8 +552,8 @@ def extract_raw_candidates(
         if unit_cost > base_budget or t_20 < base_budget * BT_CONFIG["MIN_TURNOVER_MULT"]:
             continue
 # ==============================================================================
-# backtest_rsi_tuning.py [Part 7 / 12]
-# シグナル抽出後半（RSI案A/B/C用の指標フラグを同時記録）
+# backtest_dsc_tuning.py [Part 7 / 12]
+# シグナル抽出後半（DSC案A/B/C用の指標フラグを同時記録）
 # ==============================================================================
         atr = float(atr14.iloc[i])
         raw_limit = c_now - (atr * 0.35)
@@ -640,25 +641,27 @@ def extract_raw_candidates(
 
         if candidates:
             candidates.sort(key=lambda x: STRATEGY_PRIORITY[x[0]])
+            dsc_vol_peak_pass = (vol_ratio >= 1.5) and (v_now < v_prev)
+            dsc_bull_candle = (c_now > o_now)
             for st_key, mode, lb, sl_p, rr_val in candidates:
                 raw_signals.append({
                     "ticker": code, "code": short_code, "name": name,
                     "strategy": st_key, "signal_date": d_key, "sig_idx": i,
                     "mode": mode, "c_now": c_now, "limit_buy": lb,
                     "sl": sl_p, "rr": rr_val, "vol_ratio": vol_ratio,
-                    "ma25_up": (m25 > m25_prev),
-                    "rsi_prev": r_prev,
-                    "close_pos": close_pos,
+                    "dsc_vol_peak_pass": dsc_vol_peak_pass,
+                    "dsc_bull_candle": dsc_bull_candle,
+                    "kairi_25": kairi_25,
                 })
 
     return raw_signals
 # ==============================================================================
-# backtest_rsi_tuning.py [Part 8 / 12]
-# ポートフォリオ比較シミュレーション（前半：RSI 4パターン切替）
+# backtest_dsc_tuning.py [Part 8 / 12]
+# ポートフォリオ比較シミュレーション（前半：DSC 4パターン切替）
 # ==============================================================================
 def run_portfolio_simulation(
     all_signals: list[dict[str, Any]],
-    rsi_variant: str,
+    dsc_variant: str,
     universe_count_by_date: dict[Any, int],
     pre_panic_by_date: dict[Any, int],
     dsc_count_by_date: dict[Any, int],
@@ -669,12 +672,12 @@ def run_portfolio_simulation(
 
     best_per_ticker_day: dict[tuple[str, Any], dict[str, Any]] = {}
     for s in all_signals:
-        if s["strategy"] == "rsi":
-            if rsi_variant == "A" and not s.get("ma25_up", False):
+        if s["strategy"] == "dsc":
+            if dsc_variant == "A" and not s.get("dsc_vol_peak_pass", False):
                 continue
-            if rsi_variant == "B" and s.get("rsi_prev", 50.0) > 38.0:
+            if dsc_variant == "B" and not s.get("dsc_bull_candle", False):
                 continue
-            if rsi_variant == "C" and s.get("close_pos", 0.0) < 0.50:
+            if dsc_variant == "C" and s.get("kairi_25", 0.0) > -18.0:
                 continue
 
         sig_dt = s["signal_date"]
@@ -762,7 +765,7 @@ def run_portfolio_simulation(
                     day_buys.append(sig["strategy"])
                     active_positions.append({**sig, "lots": lots, "invested": invested})
 # ==============================================================================
-# backtest_rsi_tuning.py [Part 9 / 12]
+# backtest_dsc_tuning.py [Part 9 / 12]
 # ポートフォリオ比較シミュレーション（後半：成績集計）
 # ==============================================================================
         current_equity = cash + sum(p["invested"] for p in active_positions)
@@ -826,7 +829,7 @@ def run_portfolio_simulation(
     }
 
 # ==============================================================================
-# backtest_rsi_tuning.py [Part 10 / 12]
+# backtest_dsc_tuning.py [Part 10 / 12]
 # 4パターン比較グラフ画像生成・Discord送信
 # ==============================================================================
 def save_and_send_chart(
@@ -847,12 +850,12 @@ def save_and_send_chart(
         2, 1, figsize=(14, 8.5), sharex=True, gridspec_kw={"height_ratios": [3, 1.3]}
     )
 
-    ax1.plot(df_base.index, df_base["equity_man"], label="Base: Current RSI (Pattern D)", color="#6B7280", linestyle="--", linewidth=1.6)
-    ax1.plot(df_a.index, df_a["equity_man"], label="A: RSI + 25MA Up", color="#2563EB", linewidth=1.8)
-    ax1.plot(df_b.index, df_b["equity_man"], label="B: RSI Prev <= 38.0", color="#16A34A", linewidth=1.8)
-    ax1.plot(df_c.index, df_c["equity_man"], label="C: RSI + ClosePos >= 0.50", color="#111827", linewidth=2.0)
+    ax1.plot(df_base.index, df_base["equity_man"], label="Base: Current DSC (Pattern D)", color="#6B7280", linestyle="--", linewidth=1.6)
+    ax1.plot(df_a.index, df_a["equity_man"], label="A: DSC Vol Peak Passed", color="#2563EB", linewidth=1.8)
+    ax1.plot(df_b.index, df_b["equity_man"], label="B: DSC Bullish Candle Only", color="#16A34A", linewidth=1.8)
+    ax1.plot(df_c.index, df_c["equity_man"], label="C: DSC 25MA Kairi <= -18%", color="#111827", linewidth=2.0)
     ax1.axhline(BT_CONFIG["INITIAL_CAPITAL"] / 10000.0, color="black", linestyle=":", linewidth=1.0, alpha=0.5)
-    ax1.set_title(f"RSI Dip Strategy Tuning: 4-Pattern Comparison [{tf_label}]", fontsize=13, fontweight="bold")
+    ax1.set_title(f"DSC Strategy Tuning: 4-Pattern Comparison [{tf_label}]", fontsize=13, fontweight="bold")
     ax1.set_ylabel("Equity (10k JPY)", fontsize=10)
     ax1.grid(True, linestyle="--", alpha=0.4)
     ax1.legend(loc="upper left", ncol=2, fontsize=9.0)
@@ -875,19 +878,19 @@ def save_and_send_chart(
 
     if WEBHOOK_URL:
         try:
-            lines = [f"📊 **4位 RSI押し目 精度向上 4パターン比較 [{tf_label}]**"]
+            lines = [f"📊 **1位 DSC(ディープセリクラ) 勝率改善 4パターン比較 [{tf_label}]**"]
             names = {
                 "BASE": "基準（現行一括D）",
-                "A": "案A（25MA上向き追加）",
-                "B": "案B（前日RSI<=38.0）",
-                "C": "案C（陽線引け位置>=0.5）",
+                "A": "案A（出来高ピーク通過）",
+                "B": "案B（陽線反発限定）",
+                "C": "案C（25MA乖離<=-18%）",
             }
             for k in ("BASE", "A", "B", "C"):
                 r = res_map[k]
-                rsi_d = r["by_strategy"]["rsi"]
+                dsc_d = r["by_strategy"]["dsc"]
                 lines.append(
                     f"・{names[k]}：PF {r['pf']:.2f} / 全体勝率 {r['win_rate']:.1f}% / 最終 {r['final_gross']/10000:,.1f}万"
-                    f"（RSI単体: {rsi_d['count']}回 / 勝率**{rsi_d['win_rate']:.1f}%** / {rsi_d['pnl']/10000:+.1f}万）"
+                    f"（DSC単体: {dsc_d['count']}回 / 勝率**{dsc_d['win_rate']:.1f}%** / {dsc_d['pnl']/10000:+.1f}万）"
                 )
             with open(filename, "rb") as f:
                 res = requests.post(WEBHOOK_URL, data={"content": "\n".join(lines)}, files={"file": (filename, f, "image/png")}, timeout=25)
@@ -897,7 +900,7 @@ def save_and_send_chart(
             print(f"[Warn] Discord画像送信失敗: {e}")
 
 # ==============================================================================
-# backtest_rsi_tuning.py [Part 11 / 12]
+# backtest_dsc_tuning.py [Part 11 / 12]
 # サマリー出力・データ読み込み前半
 # ==============================================================================
 def print_summary(title: str, res: dict[str, Any]) -> None:
@@ -944,7 +947,7 @@ def main() -> None:
         time.sleep(0.5)
 
 # ==============================================================================
-# backtest_rsi_tuning.py [Part 12 / 12]
+# backtest_dsc_tuning.py [Part 12 / 12]
 # メイン実行後半（4パターン同時シミュレーション実行）
 # ==============================================================================
     cutoff_date = (datetime.datetime.now() - datetime.timedelta(days=BT_CONFIG["LOOKBACK_DAYS"])).date()
@@ -986,9 +989,9 @@ def main() -> None:
         )
 
     print_summary(f"BASE: 現行一括D [{BT_CONFIG['TF_LABEL']}]", res_map["BASE"])
-    print_summary(f"案A: RSI + 25MA上向き追加 [{BT_CONFIG['TF_LABEL']}]", res_map["A"])
-    print_summary(f"案B: 前日RSI <= 38.0へ引き締め [{BT_CONFIG['TF_LABEL']}]", res_map["B"])
-    print_summary(f"案C: RSI + 陽線引け位置>=0.50 [{BT_CONFIG['TF_LABEL']}]", res_map["C"])
+    print_summary(f"案A: DSC 出来高ピーク通過 [{BT_CONFIG['TF_LABEL']}]", res_map["A"])
+    print_summary(f"案B: DSC 陽線反発限定 [{BT_CONFIG['TF_LABEL']}]", res_map["B"])
+    print_summary(f"案C: DSC 25MA乖離<=-18% [{BT_CONFIG['TF_LABEL']}]", res_map["C"])
     save_and_send_chart(res_map)
 
 if __name__ == "__main__":
