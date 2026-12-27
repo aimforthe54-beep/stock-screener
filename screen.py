@@ -901,9 +901,145 @@ def send_discord_table_image(
     with open(out_path, "rb") as f:
         res = requests.post(TABLE_WEBHOOK_URL, data={"content": caption}, files={"file": (out_path, f, "image/png")}, timeout=25)
         res.raise_for_status()
+
 # ==============================================================================
 # screen.py [Part 11 / 12]
 # ==============================================================================
+import json
+
+POSITION_STATE_FILE = "positions.json"
+POSITION_INPUT_CHANNEL_ID = os.environ.get("DISCORD_POSITION_CHANNEL_ID", "").strip()
+
+def load_and_sync_positions(today: datetime.date) -> list[dict[str, Any]]:
+    state: dict[str, Any] = {"processed_msg_ids": [], "positions": []}
+    if os.path.exists(POSITION_STATE_FILE):
+        try:
+            with open(POSITION_STATE_FILE, "r", encoding="utf-8") as f:
+                state = json.load(f)
+        except Exception as e:
+            print(f"[Warn] positions.json 読み込みエラー: {e}")
+
+    positions: list[dict[str, Any]] = state.get("positions", [])
+    processed = set(state.get("processed_msg_ids", []))
+
+    if BOT_TOKEN and POSITION_INPUT_CHANNEL_ID:
+        try:
+            host = "discord.com"
+            url = f"https://{host}/api/v10/channels/{POSITION_INPUT_CHANNEL_ID}/messages?limit=20"
+            res = requests.get(url, headers={"Authorization": f"Bot {BOT_TOKEN}"}, timeout=15)
+            res.raise_for_status()
+            msgs = res.json()
+            msgs.reverse()
+            for msg in msgs:
+                msg_id = msg["id"]
+                if msg_id in processed or msg.get("author", {}).get("bot"):
+                    continue
+                text = msg.get("content", "").strip()
+                ts = datetime.datetime.fromisoformat(msg["timestamp"]).astimezone(JST)
+                default_date_str = ts.strftime("%Y-%m-%d")
+                for line in text.splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    del_m = re.search(r"\b([0-9A-Za-z]{4})\b.*(?:決済|売却|利確|損切|del|close)", line, re.IGNORECASE)
+                    del_m2 = re.search(r"(?:del|close|決済|売却)\s*\b([0-9A-Za-z]{4})\b", line, re.IGNORECASE)
+                    if del_m or del_m2:
+                        c_del = (del_m or del_m2).group(1).upper()
+                        positions = [p for p in positions if p["code"] != c_del]
+                        continue
+                    m = re.match(r"^([0-9A-Za-z]{4})\s+([0-9]+(?:\.[0-9]+)?)(.*)$", line)
+                    if m:
+                        c_add = m.group(1).upper()
+                        ep = float(m.group(2))
+                        rest = m.group(3).strip()
+                        ed_str = default_date_str
+                        d_md = re.search(r"(\d{1,2})/(\d{1,2})", rest)
+                        if d_md:
+                            ed_str = datetime.date(today.year, int(d_md.group(1)), int(d_md.group(2))).strftime("%Y-%m-%d")
+                        positions = [p for p in positions if p["code"] != c_add]
+                        positions.append({"code": c_add, "entry_price": ep, "entry_date": ed_str, "mode": "通常"})
+        except Exception as e:
+            print(f"[Warn] Discord保有チャンネル同期スキップ: {e}")
+
+    return positions
+
+def evaluate_held_positions(
+    positions: list[dict[str, Any]],
+    analyzed_map: dict[str, dict[str, Any]],
+) -> list[str]:
+    if not positions:
+        return ["📌 **【保有銘柄 確定終値診断】** 現在保有中の銘柄はありません（空き枠あり）"]
+
+    lines = [f"📌 **【保有銘柄 確定終値診断】**（現在 **{len(positions)}銘柄** 保有中）"]
+    for p in positions:
+        code = str(p["code"]).upper()
+        entry = float(p["entry_price"])
+        ind = analyzed_map.get(code)
+
+        if ind is None:
+            try:
+                raw = yf.download(f"{code}.T", period="6mo", progress=False)
+                df = normalize_ohlcv_df(raw)
+                if df is not None and len(df) >= 26:
+                    c_s = df["Close"]
+                    close_p = float(c_s.iloc[-1])
+                    ma5_p = float(c_s.rolling(5).mean().iloc[-1])
+                    ma25_p = float(c_s.rolling(25).mean().iloc[-1])
+                    delta = c_s.diff()
+                    gain = delta.clip(lower=0).rolling(14).mean()
+                    loss = (-delta.clip(upper=0)).rolling(14).mean()
+                    rs = gain / loss.replace(0, float("nan"))
+                    rsi_s = 100 - (100 / (1 + rs))
+                    rsi_p = float(rsi_s.iloc[-1]) if pd.notna(rsi_s.iloc[-1]) else 50.0
+                    ind = {"name": code, "close": close_p, "ma5": ma5_p, "ma25": ma25_p, "rsi": rsi_p}
+            except Exception:
+                pass
+
+        if ind is None:
+            lines.append(f"・**[{code}]** 買値: {fmt_price(entry)}円 → 終値データ取得失敗")
+            continue
+
+        name = ind.get("name", code)
+        close_p = float(ind["close"])
+        ma5_p = float(ind["ma5"])
+        ma25_p = float(ind["ma25"])
+        rsi_p = float(ind["rsi"])
+        pnl_pct = ((close_p - entry) / entry) * 100.0
+        pnl_100 = (close_p - entry) * 100.0
+
+        reasons: list[str] = []
+        if pnl_pct <= -3.0:
+            reasons.append(f"含み損{pnl_pct:.1f}%")
+        if close_p < ma25_p:
+            reasons.append("25MA割れ")
+        if rsi_p <= 32.0:
+            reasons.append(f"RSI低下({rsi_p:.1f})")
+
+        if reasons:
+            status_badge = f"🔴 **要監視**（{', '.join(reasons)}）"
+        else:
+            warn_reasons: list[str] = []
+            if pnl_pct <= -1.5:
+                warn_reasons.append(f"含み損{pnl_pct:.1f}%")
+            if close_p < ma5_p:
+                warn_reasons.append("5MA割れ")
+            if rsi_p <= 40.0:
+                warn_reasons.append(f"RSI弱含み({rsi_p:.1f})")
+            status_badge = f"🟡 **注意**（{', '.join(warn_reasons)}）" if warn_reasons else "🟢 **順調**"
+
+        lines.append(
+            f"・**[{code}] {name}**｜{status_badge}\n"
+            f"　買値: `{fmt_price(entry)}円` → 終値: **`{fmt_price(close_p)}円`**｜"
+            f"損益: **`{pnl_pct:+.2f}%` ({pnl_100:+,.0f}円/100株)**｜RSI(14): `{rsi_p:.1f}`"
+        )
+    return lines
+
+def send_no_new_buy_to_table_channel() -> None:
+    if not TABLE_WEBHOOK_URL:
+        return
+    res = requests.post(TABLE_WEBHOOK_URL, json={"content": "新規買いなし"}, timeout=20)
+    res.raise_for_status()
+
 def build_trade_guide(item: dict[str, Any], day5_td: datetime.date, day10_td: datetime.date, is_m4_mode: bool) -> str:
     st = item["strategy_key"]
     day5_str = f"{day5_td.month}/{day5_td.day}({WEEKDAY_JP[day5_td.weekday()]})"
@@ -971,6 +1107,8 @@ def main() -> None:
     date_str = f"{today.year}/{today.month:02d}/{today.day:02d}({WEEKDAY_JP[today.weekday()]})"
     next_str = f"{next_td.month:02d}/{next_td.day:02d}({WEEKDAY_JP[next_td.weekday()]})"
 
+    held_positions = load_and_sync_positions(today)
+
     nikkei_msg, _, nikkei_ok = get_nikkei_status()
     is_m4_mode, topix_exit_msg, topix_ok = get_topix_exit_regime()
     tickers = get_prime_tickers()
@@ -1012,6 +1150,11 @@ def main() -> None:
     median_vr = float(np.median(vol_ratios)) if vol_ratios else None
     regime = get_auto_market_regime(next_td, median_vr)
     is_pre_panic_crash = pre_panic_crash_pct >= CONFIG["PRE_PANIC_CRASH_PCT"]
+
+    analyzed_map = {it["code"]: it for it in analyzed}
+    position_diag_lines = evaluate_held_positions(held_positions, analyzed_map)
+    is_full_positions = len(held_positions) >= regime["max_slots"]
+
 # ==============================================================================
 # screen.py [Part 12 / 12]
 # ==============================================================================
@@ -1095,16 +1238,20 @@ def main() -> None:
     else:
         lines.append(f"・取得データ点検: ✅ 全ソース最新・正常（株価基準日: `{bar_date_str}` / 決算取得: `{ear_ok_cnt}/{len(filtered_hits)}件` / 信用残取得: `{margin_ok_cnt}/{len(ear_passed)}件`）")
 
+    lines.append("")
+    lines.extend(position_diag_lines)
+
     if is_panic_alert:
-        lines.append(f"🚨 **セリクラ警報発令中**（全市場 {market_dsc_pct:.2f}% / {market_dsc_count}社）：ディープセリクラ成行買い解禁！")
+        lines.append(f"\n🚨 **セリクラ警報発令中**（全市場 {market_dsc_pct:.2f}% / {market_dsc_count}社）：ディープセリクラ成行買い解禁！")
     elif is_pre_panic_crash:
-        lines.append(f"⚠️ **暴落警戒モード**（全市場 {pre_panic_crash_pct:.2f}% / {pre_panic_crash_count}社）：2〜5位の新規エントリー見送り中")
+        lines.append(f"\n⚠️ **暴落警戒モード**（全市場 {pre_panic_crash_pct:.2f}% / {pre_panic_crash_count}社）：2〜5位の新規エントリー見送り中")
     if excluded_earnings:
         lines.append(f"🗓️ 決算直前除外（{CONFIG['EXCLUDE_EARNINGS_DAYS']}日以内）: " + ", ".join(f"{e['code']}{e['name']}({e['earnings_date']})" for e in excluded_earnings))
     if excluded_margin:
         lines.append(f"⚖️ 信用買残過多除外（{CONFIG['MAX_DAYS_TO_COVER']:.1f}日超）: " + ", ".join(f"{m['code']}{m['name']}({m['days_to_cover']:.1f}日)" for m in excluded_margin))
 
-    lines.append(f"\n🎯 **抽出結果: {len(final_hits)}銘柄**（自動除外フィルター通過済み）")
+    slot_note = f"保有上限到達中: {len(held_positions)}/{regime['max_slots']}枠" if is_full_positions else f"残り空き枠: {regime['max_slots'] - len(held_positions)}枠"
+    lines.append(f"\n🎯 **抽出結果: {len(final_hits)}銘柄**（自動除外フィルター通過済み / **{slot_note}**）")
     if not final_hits:
         lines.append("・本日の条件合致銘柄はありません（無理なエントリーは見送り推奨）")
     else:
@@ -1113,8 +1260,14 @@ def main() -> None:
             lines.append(f"\n**{idx}. [{it['code']}] {it['name']}**（{it['sector']}）｜{it['strategy_label']}\n前日終値: **{fmt_price(it['close'])}円** ({it['daily_gain_pct']:+.1f}%)｜RSI: {it['rsi']:.1f}{dtc_part}｜{it['note']}\n{build_trade_guide(it, day5_td, day10_td, is_m4_mode)}")
 
     send_discord(lines)
-    send_discord_table_image(final_hits, date_str, next_str, day5_td, day10_td, is_m4_mode, regime["max_slots"], has_health_alert=bool(health_alerts))
-    print(f"[{date_str}] スクリーニング完了: {len(final_hits)}件通知 (点検アラート: {len(health_alerts)}件)")
+
+    if is_full_positions:
+        send_no_new_buy_to_table_channel()
+        print(f"[{date_str}] スクリーニング完了: {len(final_hits)}件通知（保有上限 {len(held_positions)}/{regime['max_slots']}枠 のため画像チャンネルは「新規買いなし」投稿）")
+    else:
+        send_discord_table_image(final_hits, date_str, next_str, day5_td, day10_td, is_m4_mode, regime["max_slots"], has_health_alert=bool(health_alerts))
+        print(f"[{date_str}] スクリーニング完了: {len(final_hits)}件通知 (点検アラート: {len(health_alerts)}件)")
 
 if __name__ == "__main__":
     main()
+
