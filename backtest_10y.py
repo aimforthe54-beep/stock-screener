@@ -1,7 +1,6 @@
 # ==============================================================================
-# backtest_ma5_focus.py [Part 1 / 12]
-# 3位MA5乖離押し目 勝率向上 4パターン同時比較：
-#   Base(一括D) vs A(RSI<=65天井回避) vs B(強陽線引け位置0.6以上) vs C(25MA乖離4%以内)
+# backtest_ma5_no75slope.py [Part 1 / 12]
+# 比較検証：現行BASE(25MA上向き＋75MA上向き) vs 検証(25MA上向きのみ・75MA傾き不要)
 # ==============================================================================
 import datetime
 import io
@@ -61,14 +60,14 @@ if BT_CONFIG["TIMEFRAME_MODE"] == "5m":
     BT_CONFIG["LOOKBACK_DAYS"] = 58
     BT_CONFIG["INTRADAY_CHUNK"] = 60
     BT_CONFIG["TF_LABEL"] = "5M (60d)"
-    BT_CONFIG["OUT_PNG"] = "backtest_ma5_focus_5m.png"
+    BT_CONFIG["OUT_PNG"] = "backtest_ma5_no75slope_5m.png"
 else:
     BT_CONFIG["INTRADAY_PERIOD"] = "730d"
     BT_CONFIG["INTRADAY_INTERVAL"] = "1h"
     BT_CONFIG["LOOKBACK_DAYS"] = 730
     BT_CONFIG["INTRADAY_CHUNK"] = 200
     BT_CONFIG["TF_LABEL"] = "1H (730d)"
-    BT_CONFIG["OUT_PNG"] = "backtest_ma5_focus_1h.png"
+    BT_CONFIG["OUT_PNG"] = "backtest_ma5_no75slope_1h.png"
 
 WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
 HEADERS = {"User-Agent": "Mozilla/5.0"}
@@ -84,7 +83,7 @@ STRATEGY_LABELS = {
     "squeeze": "5位:三角保ち合い(逆指値)",
 }
 # ==============================================================================
-# backtest_ma5_focus.py [Part 2 / 12]
+# backtest_ma5_no75slope.py [Part 2 / 12]
 # Tick丸め・地合い判定・データ正規化
 # ==============================================================================
 def round_to_tick(price: float, mode: str = "nearest") -> float:
@@ -174,7 +173,7 @@ def normalize_ohlcv_df(raw_df: pd.DataFrame) -> pd.DataFrame | None:
     df["Volume"] = df["Volume"].fillna(0.0)
     return df if not df.empty else None
 # ==============================================================================
-# backtest_ma5_focus.py [Part 3 / 12]
+# backtest_ma5_no75slope.py [Part 3 / 12]
 # TOPIX判定マップ・東証プライム銘柄リスト・日中足データ取得
 # ==============================================================================
 def build_topix_m4_map() -> dict[datetime.date, bool]:
@@ -268,7 +267,7 @@ def fetch_intraday_data(codes: list[str]) -> dict[str, pd.DataFrame]:
         time.sleep(0.5)
     return intraday_map
 # ==============================================================================
-# backtest_ma5_focus.py [Part 4 / 12]
+# backtest_ma5_no75slope.py [Part 4 / 12]
 # 約定・出口シミュレーション（前半）
 # ==============================================================================
 def simulate_trade_outcome_intraday(
@@ -366,7 +365,7 @@ def simulate_trade_outcome_intraday(
     trailing_active = False
     peak_high = actual_entry
 # ==============================================================================
-# backtest_ma5_focus.py [Part 5 / 12]
+# backtest_ma5_no75slope.py [Part 5 / 12]
 # 約定・出口シミュレーション後半 ＆ シグナル抽出（指標計算〜ループ準備）
 # ==============================================================================
     for bar_idx, (ts, bar) in enumerate(after_entry.iterrows()):
@@ -461,9 +460,8 @@ def extract_raw_candidates(
 
     macd = close.ewm(span=12, adjust=False).mean() - close.ewm(span=26, adjust=False).mean()
     macd_sig = macd.ewm(span=9, adjust=False).mean()
-
 # ==============================================================================
-# backtest_ma5_focus.py [Part 6 / 12]
+# backtest_ma5_no75slope.py [Part 6 / 12]
 # シグナル抽出前半（指標計算〜ループ準備）
 # ==============================================================================
     vol_20d = vol.rolling(20).mean()
@@ -551,10 +549,9 @@ def extract_raw_candidates(
 
         if unit_cost > base_budget or t_20 < base_budget * BT_CONFIG["MIN_TURNOVER_MULT"]:
             continue
-
 # ==============================================================================
-# backtest_ma5_focus.py [Part 7 / 12]
-# シグナル抽出後半（MA5乖離の5パターン属性を同時記録）
+# backtest_ma5_no75slope.py [Part 7 / 12]
+# シグナル抽出後半（3位MA5は25MA上向き必須・75MA傾き任意で抽出し属性記録）
 # ==============================================================================
         atr = float(atr14.iloc[i])
         raw_limit = c_now - (atr * 0.35)
@@ -596,15 +593,14 @@ def extract_raw_candidates(
         ):
             candidates.append(("ma25", "limit", limit_buy, sl_limit, rr_limit))
 
-        # 3位：MA5乖離押し目（25MA上向き不要の広め枠で抽出しておきシミュレーション側で各案に振分け）
+        # 3位：MA5乖離押し目（25MA上向き必須・75MA傾きはシミュレーション側で比較）
         min_k5 = min(kairi_5, kairi_5_prev)
-        ma5_core_ok = (
-            c_now > m25 > m75 and m75 > m75_prev
+        ma75_is_up = (m75 > m75_prev)
+        if (
+            c_now > m25 > m75 and m25 > m25_prev
             and r_now > 42.0 and c_now > o_now and c_now > c_prev and is_rebound
             and min_k5 <= -3.0 and rr_limit >= BT_CONFIG["MIN_RR_LIMIT"]
-        )
-        ma5_strict_ma = (m25 > m25_prev)
-        if ma5_core_ok:
+        ):
             candidates.append(("ma5", "limit", limit_buy, sl_limit, rr_limit))
 
         h30 = float(high_30d.iloc[i])
@@ -651,21 +647,17 @@ def extract_raw_candidates(
                     "strategy": st_key, "signal_date": d_key, "sig_idx": i,
                     "mode": mode, "c_now": c_now, "limit_buy": lb,
                     "sl": sl_p, "rr": rr_val, "vol_ratio": vol_ratio,
-                    "ma5_strict_ma": ma5_strict_ma,
-                    "rsi": r_now,
-                    "is_strong_bull": is_strong_bull_ma25,
-                    "kairi_25": kairi_25,
+                    "ma75_is_up": ma75_is_up,
                 })
 
     return raw_signals
-
 # ==============================================================================
-# backtest_ma5_focus.py [Part 8 / 12]
-# ポートフォリオ比較シミュレーション（前半：MA5 5パターン切替）
+# backtest_ma5_no75slope.py [Part 8 / 12]
+# ポートフォリオ比較シミュレーション（前半：75MA上向き必須 vs 75MA傾き不要）
 # ==============================================================================
 def run_portfolio_simulation(
     all_signals: list[dict[str, Any]],
-    ma5_variant: str,
+    require_ma75_up: bool,
     universe_count_by_date: dict[Any, int],
     pre_panic_by_date: dict[Any, int],
     dsc_count_by_date: dict[Any, int],
@@ -676,15 +668,8 @@ def run_portfolio_simulation(
 
     best_per_ticker_day: dict[tuple[str, Any], dict[str, Any]] = {}
     for s in all_signals:
-        if s["strategy"] == "ma5":
-            if ma5_variant != "D" and not s.get("ma5_strict_ma", True):
-                continue
-            if ma5_variant == "A" and s.get("rsi", 50.0) > 65.0:
-                continue
-            if ma5_variant == "B" and not s.get("is_strong_bull", False):
-                continue
-            if ma5_variant == "C" and s.get("kairi_25", 0.0) > 4.0:
-                continue
+        if require_ma75_up and s["strategy"] == "ma5" and not s.get("ma75_is_up", True):
+            continue
 
         sig_dt = s["signal_date"]
         univ_cnt = universe_count_by_date.get(sig_dt, 0)
@@ -770,9 +755,8 @@ def run_portfolio_simulation(
                     cash -= invested
                     day_buys.append(sig["strategy"])
                     active_positions.append({**sig, "lots": lots, "invested": invested})
-
 # ==============================================================================
-# backtest_ma5_focus.py [Part 9 / 12]
+# backtest_ma5_no75slope.py [Part 9 / 12]
 # ポートフォリオ比較シミュレーション（後半：成績集計）
 # ==============================================================================
         current_equity = cash + sum(p["invested"] for p in active_positions)
@@ -835,84 +819,85 @@ def run_portfolio_simulation(
         "history": daily_history,
     }
 
-
 # ==============================================================================
-# backtest_ma5_focus.py [Part 10 / 12]
-# 5パターン比較グラフ画像生成・Discord送信
+# backtest_ma5_no75slope.py [Part 10 / 12]
+# 比較グラフ画像生成・Discord送信
 # ==============================================================================
 def save_and_send_chart(
-    res_map: dict[str, dict[str, Any]],
+    res_base: dict[str, Any],
+    res_new: dict[str, Any],
 ) -> None:
-    if not all(res_map.get(k, {}).get("history") for k in ("BASE", "A", "B", "C", "D")):
+    if not res_base.get("history") or not res_new.get("history"):
         return
 
     filename = BT_CONFIG["OUT_PNG"]
     tf_label = BT_CONFIG["TF_LABEL"]
 
-    df_base = pd.DataFrame(res_map["BASE"]["history"]).set_index("date")
-    df_a = pd.DataFrame(res_map["A"]["history"]).set_index("date")
-    df_b = pd.DataFrame(res_map["B"]["history"]).set_index("date")
-    df_c = pd.DataFrame(res_map["C"]["history"]).set_index("date")
-    df_d = pd.DataFrame(res_map["D"]["history"]).set_index("date")
+    df_b = pd.DataFrame(res_base["history"]).set_index("date")
+    df_n = pd.DataFrame(res_new["history"]).set_index("date")
 
-    fig, (ax1, ax2) = plt.subplots(
-        2, 1, figsize=(14, 8.5), sharex=True, gridspec_kw={"height_ratios": [3, 1.3]}
+    fig, (ax1, ax2, ax3) = plt.subplots(
+        3, 1, figsize=(14, 10.5), sharex=True, gridspec_kw={"height_ratios": [3, 1.3, 2.2]}
     )
 
-    ax1.plot(df_base.index, df_base["equity_man"], label="Base: Current MA5 (Pattern D)", color="#6B7280", linestyle="--", linewidth=1.6)
-    ax1.plot(df_a.index, df_a["equity_man"], label="A: MA5 + RSI <= 65", color="#2563EB", linewidth=1.6)
-    ax1.plot(df_b.index, df_b["equity_man"], label="B: MA5 + Strong Bull (>=0.60)", color="#16A34A", linewidth=1.6)
-    ax1.plot(df_c.index, df_c["equity_man"], label="C: MA5 + 25MA Kairi <= +4%", color="#D97706", linewidth=1.6)
-    ax1.plot(df_d.index, df_d["equity_man"], label="D: MA5 No 25MA-Up Filter", color="#111827", linewidth=2.1)
+    ax1.plot(df_b.index, df_b["equity_man"], label="Base: 25MA-Up + 75MA-Up (Pattern D)", color="#6B7280", linestyle="--", linewidth=1.6)
+    ax1.plot(df_n.index, df_n["equity_man"], label="New: 25MA-Up Only (No 75MA-Up Filter)", color="#111827", linewidth=2.1)
     ax1.axhline(BT_CONFIG["INITIAL_CAPITAL"] / 10000.0, color="black", linestyle=":", linewidth=1.0, alpha=0.5)
-    ax1.set_title(f"MA5 Dip Strategy Tuning: 5-Pattern Comparison [{tf_label}]", fontsize=13, fontweight="bold")
+    ax1.set_title(f"MA5 Strategy Comparison: 25MA+75MA Up vs 25MA Up Only [{tf_label}]", fontsize=13, fontweight="bold")
     ax1.set_ylabel("Equity (10k JPY)", fontsize=10)
     ax1.grid(True, linestyle="--", alpha=0.4)
-    ax1.legend(loc="upper left", ncol=3, fontsize=8.5)
+    ax1.legend(loc="upper left", ncol=2, fontsize=9.0)
 
-    best_key = max(("BASE", "A", "B", "C", "D"), key=lambda k: res_map[k]["final_gross"])
-    df_best = pd.DataFrame(res_map[best_key]["history"]).set_index("date")
-    ax2.fill_between(df_base.index, df_base["dd_pct"], 0, color="#888888", alpha=0.22, label="Base DD (%)")
-    ax2.plot(df_best.index, df_best["dd_pct"], color="#DC2626", linewidth=1.4, label=f"Best ({best_key}) DD (%)")
+    ax2.fill_between(df_b.index, df_b["dd_pct"], 0, color="#888888", alpha=0.22, label="Base DD (%)")
+    ax2.plot(df_n.index, df_n["dd_pct"], color="#DC2626", linewidth=1.4, label="New (25MA-Up Only) DD (%)")
     ax2.set_ylabel("DD (%)", fontsize=10)
-    ax2.set_xlabel("Date", fontsize=10)
     ax2.grid(True, linestyle="--", alpha=0.4)
     ax2.legend(loc="lower left", fontsize=8.5)
 
-    ax2.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m" if BT_CONFIG["TIMEFRAME_MODE"] == "1h" else "%m-%d"))
+    colors = {"dsc": "#d62728", "ma25": "#1f77b4", "ma5": "#9467bd", "rsi": "#2ca02c", "squeeze": "#ff7f0e"}
+    labels = {"dsc": "1:DSC", "ma25": "2:MA25", "ma5": "3:MA5", "rsi": "4:RSI", "squeeze": "5:SQUEEZE"}
+    pos_bottom = np.zeros(len(df_n))
+    neg_bottom = np.zeros(len(df_n))
+    for st_key in KEYS_5:
+        vals = df_n[f"pnl_{st_key}"].values
+        pos_vals = np.where(vals > 0, vals, 0.0)
+        neg_vals = np.where(vals < 0, vals, 0.0)
+        ax3.bar(df_n.index, pos_vals, bottom=pos_bottom, color=colors[st_key], width=1.2, alpha=0.85, label=f"New PnL {labels[st_key]}")
+        ax3.bar(df_n.index, neg_vals, bottom=neg_bottom, color=colors[st_key], width=1.2, alpha=0.85)
+        pos_bottom += pos_vals
+        neg_bottom += neg_vals
+
+    ax3.axhline(0, color="black", linewidth=0.9)
+    ax3.set_ylabel("Daily Realized PnL [New] (10k JPY)", fontsize=10)
+    ax3.set_xlabel("Date", fontsize=10)
+    ax3.grid(True, linestyle="--", alpha=0.4)
+    ax3.legend(loc="upper left", ncol=5, fontsize=8.0)
+
+    ax3.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m" if BT_CONFIG["TIMEFRAME_MODE"] == "1h" else "%m-%d"))
     fig.autofmt_xdate()
     plt.tight_layout()
     plt.savefig(filename, dpi=150)
     plt.close(fig)
-    print(f"5パターン比較グラフ画像を保存しました: {filename}")
+    print(f"比較グラフ画像を保存しました: {filename}")
 
     if WEBHOOK_URL:
         try:
-            lines = [f"📊 **3位 MA5乖離押し目 勝率改善 5パターン比較 [{tf_label}]**"]
-            names = {
-                "BASE": "基準（現行一括D）",
-                "A": "案A（RSI<=65追加）",
-                "B": "案B（強陽線0.6以上）",
-                "C": "案C（25MA乖離<=4%）",
-                "D": "案D（25MA上向き撤廃）",
-            }
-            for k in ("BASE", "A", "B", "C", "D"):
-                r = res_map[k]
-                m5 = r["by_strategy"]["ma5"]
-                lines.append(
-                    f"・{names[k]}：PF {r['pf']:.2f} / 全体勝率 {r['win_rate']:.1f}% / 最終 {r['final_gross']/10000:,.1f}万"
-                    f"（MA5単体: {m5['count']}回 / 勝率**{m5['win_rate']:.1f}%** / {m5['pnl']/10000:+.1f}万）"
-                )
+            m5_b = res_base["by_strategy"]["ma5"]
+            m5_n = res_new["by_strategy"]["ma5"]
+            summary_msg = (
+                f"📊 **3位 MA5乖離押し目比較：25MA+75MA上向き vs 25MA上向きのみ [{tf_label}]**\n"
+                f"・基準（25+75上向き）：PF {res_base['pf']:.2f} / 全体勝率 {res_base['win_rate']:.1f}% / 最終 {res_base['final_gross']/10000:,.1f}万（MA5: {m5_b['count']}回 / 勝率{m5_b['win_rate']:.1f}% / {m5_b['pnl']/10000:+.1f}万）\n"
+                f"・検証（25上向きのみ）：**PF {res_new['pf']:.2f} / 全体勝率 {res_new['win_rate']:.1f}% / 最終 {res_new['final_gross']/10000:,.1f}万**（MA5: {m5_n['count']}回 / 勝率**{m5_n['win_rate']:.1f}%** / **{m5_n['pnl']/10000:+.1f}万**）"
+            )
             with open(filename, "rb") as f:
-                res = requests.post(WEBHOOK_URL, data={"content": "\n".join(lines)}, files={"file": (filename, f, "image/png")}, timeout=25)
+                res = requests.post(WEBHOOK_URL, data={"content": summary_msg}, files={"file": (filename, f, "image/png")}, timeout=25)
                 res.raise_for_status()
             print("Discordに比較グラフ画像を送信しました")
         except Exception as e:
             print(f"[Warn] Discord画像送信失敗: {e}")
 
-
 # ==============================================================================
-# backtest_ma5_focus.py [Part 11 / 12]
+# backtest_ma5_no75slope.py [Part 11 / 12]
 # サマリー出力・データ読み込み前半
 # ==============================================================================
 def print_summary(title: str, res: dict[str, Any]) -> None:
@@ -958,10 +943,9 @@ def main() -> None:
             continue
         time.sleep(0.5)
 
-
 # ==============================================================================
-# backtest_ma5_focus.py [Part 12 / 12]
-# メイン実行後半（5パターン同時シミュレーション実行）
+# backtest_ma5_no75slope.py [Part 12 / 12]
+# メイン実行後半（比較シミュレーション実行）
 # ==============================================================================
     cutoff_date = (datetime.datetime.now() - datetime.timedelta(days=BT_CONFIG["LOOKBACK_DAYS"])).date()
     universe_count_by_date: dict[Any, int] = {}
@@ -995,18 +979,12 @@ def main() -> None:
     ]
 
     median_vr_map = {dt: float(np.median(vrs)) for dt, vrs in vol_ratios_by_date.items() if vrs}
-    res_map = {}
-    for var_key in ("BASE", "A", "B", "C", "D"):
-        res_map[var_key] = run_portfolio_simulation(
-            sim_signals, var_key, universe_count_by_date, pre_panic_by_date, dsc_count_by_date, median_vr_map
-        )
+    res_base = run_portfolio_simulation(sim_signals, True, universe_count_by_date, pre_panic_by_date, dsc_count_by_date, median_vr_map)
+    res_new = run_portfolio_simulation(sim_signals, False, universe_count_by_date, pre_panic_by_date, dsc_count_by_date, median_vr_map)
 
-    print_summary(f"BASE: 現行一括D [{BT_CONFIG['TF_LABEL']}]", res_map["BASE"])
-    print_summary(f"案A: MA5 + RSI<=65追加 [{BT_CONFIG['TF_LABEL']}]", res_map["A"])
-    print_summary(f"案B: MA5 + 強陽線(0.6以上)追加 [{BT_CONFIG['TF_LABEL']}]", res_map["B"])
-    print_summary(f"案C: MA5 + 25MA乖離<=+4%追加 [{BT_CONFIG['TF_LABEL']}]", res_map["C"])
-    print_summary(f"案D: MA5 25MA上向き制限撤廃 [{BT_CONFIG['TF_LABEL']}]", res_map["D"])
-    save_and_send_chart(res_map)
+    print_summary(f"基準：25MA+75MA上向き (一括D) [{BT_CONFIG['TF_LABEL']}]", res_base)
+    print_summary(f"検証：25MA上向きのみ (75MA傾き不要) [{BT_CONFIG['TF_LABEL']}]", res_new)
+    save_and_send_chart(res_base, res_new)
 
 if __name__ == "__main__":
     main()
