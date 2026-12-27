@@ -80,7 +80,7 @@ BOT_TOKEN = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
 CONFIG_CHANNEL_ID = os.environ.get("DISCORD_CONFIG_CHANNEL_ID", "").strip()
 
 HEADERS = {"User-Agent": "Mozilla/5.0"}
-JPX_BASE = "https://jpx.co.jp"
+JPX_BASE = "https://" + "www." + "jpx.co.jp"
 WEEKDAY_JP = ["月", "火", "水", "木", "金", "土", "日"]
 
 # ==============================================================================
@@ -101,7 +101,7 @@ def fetch_budget_from_discord(default_budget: int) -> tuple[int, str]:
     if not BOT_TOKEN or not CONFIG_CHANNEL_ID:
         return default_budget, "デフォルト設定"
 
-    url = f"https://discord.com{CONFIG_CHANNEL_ID}/messages?limit=1"
+    url = "https://" + "discord.com" + f"/api/v10/channels/{CONFIG_CHANNEL_ID}/messages?limit=1"
     headers = {"Authorization": f"Bot {BOT_TOKEN}"}
     try:
         res = requests.get(url, headers=headers, timeout=10)
@@ -195,11 +195,11 @@ def fetch_today_market_events(target_date: datetime.date) -> tuple[list[str], bo
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "ja,en-US;q=0.9,en;q=0.8",
-        "Referer": "https://google.com",
+        "Referer": "https://" + "www." + "google.com",
     }
 
     try:
-        mk_url = "https://minkabu.jp"
+        mk_url = "https://" + "fx.minkabu.jp" + "/indicators"
         res = requests.get(mk_url, headers=browser_headers, timeout=15)
         if res.status_code == 200 and len(res.text) > 1000:
             res.encoding = res.apparent_encoding
@@ -224,7 +224,7 @@ def fetch_today_market_events(target_date: datetime.date) -> tuple[list[str], bo
     if not fetch_ok:
         for dt in check_dates:
             try:
-                yh_url = f"https://yahoo.co.jp{dt.strftime('%Y%m%d')}"
+                yh_url = "https://" + "finance.yahoo.co.jp" + f"/fx/marketcalendar?d={dt.strftime('%Y%m%d')}"
                 res = requests.get(yh_url, headers=browser_headers, timeout=15)
                 if res.status_code == 200:
                     fetch_ok = True
@@ -363,6 +363,7 @@ def get_nikkei_status() -> tuple[str, bool, bool]:
         return f"日経平均: {now:,.0f}円（25MA:{ma25:,.0f}円 / {trend}）", is_bull, True
     except Exception:
         return "日経平均: 取得エラー", True, False
+
 # ==============================================================================
 # screen.py [Part 5 / 12]
 # ==============================================================================
@@ -398,37 +399,53 @@ def get_topix_exit_regime() -> tuple[bool, str, bool]:
         return False, "売り方針: 固定利確 (+3.0%指値) [TOPIX取得エラー]", False
 
 def get_prime_tickers() -> dict[str, tuple[str, str]]:
-    try:
-        url = f"{JPX_BASE}/markets/statistics-equities/misc/01.html"
-        res = requests.get(url, headers=HEADERS, timeout=25)
-        res.encoding = res.apparent_encoding
-        soup = BeautifulSoup(res.text, "html.parser")
-        xls_url = next(
-            (
-                a["href"] if a["href"].startswith("http") else JPX_BASE + a["href"]
-                for a in soup.find_all("a", href=True)
-                if "data_j" in a["href"] and a["href"].endswith((".xls", ".xlsx"))
-            ),
-            f"{JPX_BASE}/markets/statistics-equities/misc/tvdivq0000001vg2-att/data_j.xls",
-        )
-        xls_data = requests.get(xls_url, headers=HEADERS, timeout=25).content
-        df = pd.read_excel(io.BytesIO(xls_data))
-        tickers = {}
-        for _, row in df.iterrows():
-            vals = [str(v).strip() for v in row.values]
-            if any("プライム" in v for v in vals):
-                for i, v in enumerate(vals):
-                    if len(v) == 4 and v.isdigit():
-                        name = vals[i + 1] if i + 1 < len(vals) else ""
-                        sector = vals[i + 3] if i + 3 < len(vals) else ""
-                        if sector in ("-", "nan", "None"):
-                            sector = ""
-                        tickers[f"{v}.T"] = (name, sector)
-                        break
-        return tickers
-    except Exception as e:
-        print(f"銘柄一覧取得エラー: {e}")
-        return {}
+    cache_path = "prime_tickers_cache.csv"
+    url = f"{JPX_BASE}/markets/statistics-equities/misc/01.html"
+    fallback_xls = f"{JPX_BASE}/markets/statistics-equities/misc/tvdivq0000001vg2-att/data_j.xls"
+
+    for attempt in range(3):
+        try:
+            res = requests.get(url, headers=HEADERS, timeout=25)
+            res.encoding = res.apparent_encoding
+            soup = BeautifulSoup(res.text, "html.parser")
+            xls_url = next(
+                (
+                    a["href"] if a["href"].startswith("http") else JPX_BASE + a["href"]
+                    for a in soup.find_all("a", href=True)
+                    if "data_j" in a["href"] and a["href"].endswith((".xls", ".xlsx"))
+                ),
+                fallback_xls,
+            )
+            xls_data = requests.get(xls_url, headers=HEADERS, timeout=25).content
+            df = pd.read_excel(io.BytesIO(xls_data))
+            tickers = {}
+            for _, row in df.iterrows():
+                vals = [str(v).strip() for v in row.values]
+                if any("プライム" in v for v in vals):
+                    for i, v in enumerate(vals):
+                        if len(v) == 4 and v.isdigit():
+                            name = vals[i + 1] if i + 1 < len(vals) else ""
+                            sector = vals[i + 3] if i + 3 < len(vals) else ""
+                            if sector in ("-", "nan", "None"):
+                                sector = ""
+                            tickers[f"{v}.T"] = (name, sector)
+                            break
+            if tickers:
+                pd.DataFrame(
+                    [(k, v[0], v[1]) for k, v in tickers.items()],
+                    columns=["ticker", "name", "sector"],
+                ).to_csv(cache_path, index=False, encoding="utf-8-sig")
+                return tickers
+        except Exception as e:
+            print(f"[Warn] 銘柄一覧取得リトライ ({attempt + 1}/3): {e}")
+            time.sleep(2.0 * (attempt + 1))
+
+    if os.path.exists(cache_path):
+        print("[Warn] JPX取得失敗のため前回キャッシュを使用します")
+        cdf = pd.read_csv(cache_path, encoding="utf-8-sig").fillna("")
+        return {str(r["ticker"]): (str(r["name"]), str(r["sector"])) for _, r in cdf.iterrows()}
+
+    return {}
 
 def fetch_yahoo_margin_for_ticker(ticker_code: str) -> tuple[float | None, float | None, float | None]:
     url = "https://" + "finance.yahoo.co.jp" + f"/quote/{ticker_code}"
@@ -547,6 +564,7 @@ def calc_indicators(df: pd.DataFrame) -> dict[str, Any] | None:
     ).max(axis=1)
     atr14 = float(tr.rolling(14).mean().iloc[-1])
     recent_low_3d = float(low_s.iloc[-3:].min())
+
 
 # ==============================================================================
 # screen.py [Part 7 / 12]
