@@ -685,8 +685,65 @@ def fetch_next_earnings_date(ticker_code: str) -> datetime.date | None:
     return None
 
 # ==============================================================================
-# screen.py [Part 9 / 12]
+# screen.py [Part 9 / 12]（決算・配当落ち直前・信用買残フィルター）
 # ==============================================================================
+def fetch_next_ex_dividend_date(ticker_code: str) -> datetime.date | None:
+    try:
+        t = yf.Ticker(ticker_code)
+        cal = t.calendar
+        if isinstance(cal, dict):
+            ex_d = cal.get("Ex-Dividend Date")
+            if isinstance(ex_d, list) and ex_d:
+                first = ex_d[0]
+                if hasattr(first, "date"):
+                    return first.date()
+                if isinstance(first, datetime.date):
+                    return first
+            elif hasattr(ex_d, "date"):
+                return ex_d.date()
+            elif isinstance(ex_d, datetime.date):
+                return ex_d
+        info = t.info
+        ts = info.get("exDividendDate")
+        if isinstance(ts, (int, float)) and ts > 0:
+            return datetime.datetime.fromtimestamp(ts, tz=JST).date()
+    except Exception:
+        pass
+    return None
+
+def filter_out_upcoming_ex_dividend(
+    items: list[dict[str, Any]],
+    base_date: datetime.date,
+    exclude_days: int = 7,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    if not items or exclude_days <= 0:
+        return items, []
+
+    unique_tickers = sorted({it["ticker"] for it in items})
+    ex_div_map: dict[str, datetime.date | None] = {}
+
+    def _worker(tk: str) -> tuple[str, datetime.date | None]:
+        return tk, fetch_next_ex_dividend_date(tk)
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        for tk, ed in ex.map(_worker, unique_tickers):
+            ex_div_map[tk] = ed
+
+    passed: list[dict[str, Any]] = []
+    excluded: list[dict[str, Any]] = []
+
+    for it in items:
+        ed = ex_div_map.get(it["ticker"])
+        if ed is not None:
+            days_until = (ed - base_date).days
+            if 0 <= days_until <= exclude_days:
+                it["ex_div_date"] = ed.strftime("%m/%d")
+                excluded.append(it)
+                continue
+        passed.append(it)
+
+    return passed, excluded
+
 def filter_out_upcoming_earnings(
     items: list[dict[str, Any]],
     base_date: datetime.date,
@@ -1205,7 +1262,8 @@ def main() -> None:
     filtered_hits = [h for h in raw_hits if (h["strategy_key"] == "dsc" and is_panic_alert) or (h["strategy_key"] != "dsc" and not is_pre_panic_crash)]
 
     ear_passed, excluded_earnings, ear_ok_cnt = filter_out_upcoming_earnings(filtered_hits, next_td)
-    final_hits, excluded_margin, margin_ok_cnt = apply_margin_filter(ear_passed)
+    exdiv_passed, excluded_ex_div = filter_out_upcoming_ex_dividend(ear_passed, next_td, exclude_days=7)
+    final_hits, excluded_margin, margin_ok_cnt = apply_margin_filter(exdiv_passed)
     final_hits.sort(key=lambda x: (strategy_priority[x["strategy_key"]], -x["vol_today_ratio"], -x["rr"]))
     save_log_csv(date_str, final_hits)
 
@@ -1220,8 +1278,8 @@ def main() -> None:
         health_alerts.append("経済指標カレンダー(みんかぶFX/Yahoo)取得失敗 → HTML構造変更の可能性あり")
     if len(filtered_hits) >= 3 and ear_ok_cnt == 0:
         health_alerts.append(f"決算日データの取得が0件（0/{len(filtered_hits)}件）→ yfinance決算仕様変更の可能性あり")
-    if len(ear_passed) >= 2 and margin_ok_cnt < (len(ear_passed) * 0.5):
-        health_alerts.append(f"Yahoo信用残の取得率が低下（{margin_ok_cnt}/{len(ear_passed)}件）→ HTML仕様変更の可能性あり")
+    if len(exdiv_passed) >= 2 and margin_ok_cnt < (len(exdiv_passed) * 0.5):
+        health_alerts.append(f"Yahoo信用残の取得率が低下（{margin_ok_cnt}/{len(exdiv_passed)}件）→ HTML仕様変更の可能性あり")
 
     lines = [
         f"📊 **日本株スイングスクリーニング（厳選5本体制・確定版）** `{date_str}` → 翌営業日 `{next_str}` 向け",
@@ -1235,7 +1293,7 @@ def main() -> None:
         for ha in health_alerts:
             lines.append(f"　└ ⚠️ {ha}")
     else:
-        lines.append(f"・取得データ点検: ✅ 全ソース最新・正常（株価基準日: `{bar_date_str}` / 決算取得: `{ear_ok_cnt}/{len(filtered_hits)}件` / 信用残取得: `{margin_ok_cnt}/{len(ear_passed)}件`）")
+        lines.append(f"・取得データ点検: ✅ 全ソース最新・正常（株価基準日: `{bar_date_str}` / 決算取得: `{ear_ok_cnt}/{len(filtered_hits)}件` / 信用残取得: `{margin_ok_cnt}/{len(exdiv_passed)}件`）")
 
     lines.append("")
     lines.extend(position_diag_lines)
@@ -1246,6 +1304,8 @@ def main() -> None:
         lines.append(f"\n⚠️ **暴落警戒モード**（全市場 {pre_panic_crash_pct:.2f}% / {pre_panic_crash_count}社）：2〜5位の新規エントリー見送り中")
     if excluded_earnings:
         lines.append(f"🗓️ 決算直前除外（{CONFIG['EXCLUDE_EARNINGS_DAYS']}日以内）: " + ", ".join(f"{e['code']}{e['name']}({e['earnings_date']})" for e in excluded_earnings))
+    if excluded_ex_div:
+        lines.append("💰 配当落ち直前除外（7日以内）: " + ", ".join(f"{d['code']}{d['name']}({d['ex_div_date']}落)" for d in excluded_ex_div))
     if excluded_margin:
         lines.append(f"⚖️ 信用買残過多除外（{CONFIG['MAX_DAYS_TO_COVER']:.1f}日超）: " + ", ".join(f"{m['code']}{m['name']}({m['days_to_cover']:.1f}日)" for m in excluded_margin))
 
@@ -1269,4 +1329,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
