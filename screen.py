@@ -50,7 +50,7 @@ CONFIG = {
     "DSC_MIN_VOL_MULT": 300,                 # セリクラ最低20日平均出来高 ＝ 自分の買付予定株数 × 300倍
     "MAX_DAYS_TO_COVER": 3.0,                # 信用買残の最大消化日数（20日平均出来高の3.0日分超を自動除外）
 
-    # --- 除外基準・戦略別RR・DSC建値ガード基準（確定値） ---
+    # --- 除外基準・戦略別RR基準（パターンD確定値＋DSC建値ガード） ---
     "EXCLUDE_EARNINGS_DAYS": 7,              # 決算発表が○日以内の銘柄を自動除外（0で無効）
     "MIN_RR_LIMIT": 1.35,                    # 指値戦略(MA25/MA5)の最低RR（パターンD確定値）
     "MIN_RR_DIRECT": 1.30,                   # 4位：RSI押し目の最低RR
@@ -80,8 +80,9 @@ BOT_TOKEN = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
 CONFIG_CHANNEL_ID = os.environ.get("DISCORD_CONFIG_CHANNEL_ID", "").strip()
 
 HEADERS = {"User-Agent": "Mozilla/5.0"}
-JPX_BASE = "https://" + "www." + "jpx.co.jp"
+JPX_BASE = "https://jpx.co.jp"
 WEEKDAY_JP = ["月", "火", "水", "木", "金", "土", "日"]
+
 # ==============================================================================
 # screen.py [Part 2 / 12]
 # ==============================================================================
@@ -100,7 +101,7 @@ def fetch_budget_from_discord(default_budget: int) -> tuple[int, str]:
     if not BOT_TOKEN or not CONFIG_CHANNEL_ID:
         return default_budget, "デフォルト設定"
 
-    url = "https://" + "discord.com" + f"/api/v10/channels/{CONFIG_CHANNEL_ID}/messages?limit=1"
+    url = f"https://discord.com{CONFIG_CHANNEL_ID}/messages?limit=1"
     headers = {"Authorization": f"Bot {BOT_TOKEN}"}
     try:
         res = requests.get(url, headers=headers, timeout=10)
@@ -194,11 +195,11 @@ def fetch_today_market_events(target_date: datetime.date) -> tuple[list[str], bo
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "ja,en-US;q=0.9,en;q=0.8",
-        "Referer": "https://" + "www." + "google.com",
+        "Referer": "https://google.com",
     }
 
     try:
-        mk_url = "https://" + "fx.minkabu.jp" + "/indicators"
+        mk_url = "https://minkabu.jp"
         res = requests.get(mk_url, headers=browser_headers, timeout=15)
         if res.status_code == 200 and len(res.text) > 1000:
             res.encoding = res.apparent_encoding
@@ -223,7 +224,7 @@ def fetch_today_market_events(target_date: datetime.date) -> tuple[list[str], bo
     if not fetch_ok:
         for dt in check_dates:
             try:
-                yh_url = "https://" + "finance.yahoo.co.jp" + f"/fx/marketcalendar?d={dt.strftime('%Y%m%d')}"
+                yh_url = f"https://yahoo.co.jp{dt.strftime('%Y%m%d')}"
                 res = requests.get(yh_url, headers=browser_headers, timeout=15)
                 if res.status_code == 200:
                     fetch_ok = True
@@ -283,6 +284,7 @@ def get_auto_market_regime(
         "max_slots": max_slots,
         "calendar_ok": cal_ok,
     }
+
 # ==============================================================================
 # screen.py [Part 4 / 12]
 # ==============================================================================
@@ -547,6 +549,63 @@ def calc_indicators(df: pd.DataFrame) -> dict[str, Any] | None:
     recent_low_3d = float(low_s.iloc[-3:].min())
 
 # ==============================================================================
+# screen.py [Part 7 / 12]
+# ==============================================================================
+    # --- 5位：急落後の三角保ち合い（スクイーズ）ブレイク用指標 ---
+    high_60d = float(high_s.iloc[-60:].max())
+    drop_from_60d = ((close_p - high_60d) / high_60d) * 100 if high_60d > 0 else 0.0
+
+    range_pct = (high_s - low_s) / close_s.replace(0, float("nan"))
+    recent_range_5d = float(range_pct.iloc[-5:].mean())
+    past_range_5d = float(range_pct.iloc[-20:-15].mean())
+    range_contraction_ratio = (recent_range_5d / past_range_5d) if (pd.notna(past_range_5d) and past_range_5d > 0) else 1.0
+
+    vol_max_60d = float(vol.iloc[-60:].max())
+    vol_mean_5d = float(vol.iloc[-5:].mean())
+    vol_dry_ratio = (vol_mean_5d / vol_max_60d) if vol_max_60d > 0 else 1.0
+
+    recent_high_10d = float(high_s.iloc[-10:].max())
+    recent_low_10d = float(low_s.iloc[-10:].min())
+    stop_buy_squeeze = round_to_tick(recent_high_10d + 0.1, mode="ceil")
+
+    raw_sl_sq = max(recent_low_10d * 0.998, stop_buy_squeeze - (atr14 * 1.5))
+    sl_squeeze = round_to_tick(
+        min(max(raw_sl_sq, stop_buy_squeeze * 0.94), stop_buy_squeeze * 0.975),
+        mode="floor",
+    )
+    risk_sq = max(stop_buy_squeeze - sl_squeeze, atr14 * 0.5)
+    tp_squeeze = round_to_tick(stop_buy_squeeze + (risk_sq * 1.6), mode="ceil")
+    dist_to_break_pct = ((stop_buy_squeeze - close_p) / close_p) * 100
+
+    # --- 押し目・セリクラ用注文価格 ---
+    raw_limit = close_p - (atr14 * 0.35)
+    limit_buy = round_to_tick(min(max(raw_limit, close_p * 0.985), close_p * 0.994), mode="floor")
+    limit_disc_pct = ((limit_buy - close_p) / close_p) * 100
+
+    tp_direct = round_to_tick(close_p * 1.03, mode="ceil")
+    tp_from_limit = round_to_tick(limit_buy * 1.03, mode="ceil")
+    tp_dsc = round_to_tick(close_p * 1.07, mode="ceil")
+    max_gap_open = round_to_tick(close_p * (1.0 + CONFIG["MAX_GAP_UP_PCT"] / 100.0), mode="floor")
+
+    sl_support = recent_low_3d * 0.997
+    sl_direct = round_to_tick(max(min(max(sl_support, close_p - atr14 * 1.5), close_p * 0.982), close_p * 0.94), mode="floor")
+    sl_limit = round_to_tick(max(min(max(sl_support, limit_buy - atr14 * 1.2), limit_buy * 0.982), limit_buy * 0.945), mode="floor")
+    sl_dsc = round_to_tick(min(max(sl_support, close_p * 0.92), close_p * 0.95), mode="floor")
+
+    bar_range = high_p - low_p
+    close_pos = ((close_p - low_p) / bar_range) if bar_range > 0 else 0.5
+    is_strong_bull = (close_p > open_p) and (close_pos >= 0.60)
+    is_rebound_bar = (close_p > open_p) or ((close_p - low_p) > (high_p - close_p))
+
+    ema12 = close_s.ewm(span=12, adjust=False).mean()
+    ema26 = close_s.ewm(span=26, adjust=False).mean()
+    macd_line = ema12 - ema26
+    macd_sig = macd_line.ewm(span=9, adjust=False).mean()
+    macd_now = float(macd_line.iloc[-1])
+    macd_prev = float(macd_line.iloc[-2])
+    macd_sig_now = float(macd_sig.iloc[-1])
+
+# ==============================================================================
 # screen.py [Part 8 / 12]
 # ==============================================================================
     delta = close_s.diff()
@@ -714,7 +773,6 @@ def save_log_csv(date_str: str, items: list[dict[str, Any]]) -> None:
                 "earnings_date": it.get("earnings_date", "-"),
             })
 
-
 # ==============================================================================
 # screen.py [Part 10 / 12]
 # ==============================================================================
@@ -825,8 +883,6 @@ def send_discord_table_image(
     with open(out_path, "rb") as f:
         res = requests.post(TABLE_WEBHOOK_URL, data={"content": caption}, files={"file": (out_path, f, "image/png")}, timeout=25)
         res.raise_for_status()
-
-
 # ==============================================================================
 # screen.py [Part 11 / 12]
 # ==============================================================================
@@ -938,8 +994,6 @@ def main() -> None:
     median_vr = float(np.median(vol_ratios)) if vol_ratios else None
     regime = get_auto_market_regime(next_td, median_vr)
     is_pre_panic_crash = pre_panic_crash_pct >= CONFIG["PRE_PANIC_CRASH_PCT"]
-
-
 # ==============================================================================
 # screen.py [Part 12 / 12]
 # ==============================================================================
