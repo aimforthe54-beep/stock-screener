@@ -792,7 +792,7 @@ def save_log_csv(date_str: str, items: list[dict[str, Any]]) -> None:
             })
 
 # ==============================================================================
-# screen.py [Part 10 / 12]
+# screen.py [Part 10 / 12]（三角保ち合い買い上限 +1.0% 修正版）
 # ==============================================================================
 def send_discord(messages: list[str]) -> None:
     if not WEBHOOK_URL:
@@ -843,8 +843,8 @@ def send_discord_table_image(
         else:
             col_margin = "-"
         if st == "squeeze":
-            max_open = round_to_tick(it["entry_price"] * 1.03, mode="floor")
-            col_buy = f"逆指値 {fmt_price(it['entry_price'])}円\n(上限 {fmt_price(max_open)}円)"
+            max_open = round_to_tick(it["entry_price"] * 1.01, mode="floor")
+            col_buy = f"逆指値 {fmt_price(it['entry_price'])}円\n(上限 {fmt_price(max_open)}円指)"
         elif it["order_type"] == "limit":
             col_buy = f"指値 {fmt_price(it['entry_price'])}円\n({it['limit_disc_pct']:+.1f}%)"
         else:
@@ -1033,7 +1033,6 @@ def evaluate_held_positions(
             f"損益: **`{pnl_pct:+.2f}%` ({pnl_100:+,.0f}円/100株)**｜RSI(14): `{rsi_p:.1f}`"
         )
     return lines
-
 def send_no_new_buy_to_table_channel() -> None:
     if not TABLE_WEBHOOK_URL:
         return
@@ -1050,8 +1049,8 @@ def build_trade_guide(item: dict[str, Any], day5_td: datetime.date, day10_td: da
     cut5_line = round_to_tick(item["entry_price"] * 1.005, mode="ceil")
 
     if st == "squeeze":
-        max_stop_open = round_to_tick(item["entry_price"] * 1.03, mode="floor")
-        entry_line = f"🛒 **買い**：**逆指値 {fmt_price(item['entry_price'])}円以上 成行**（上限 {fmt_price(max_stop_open)}円 / 当日限り）"
+        max_stop_open = round_to_tick(item["entry_price"] * 1.01, mode="floor")
+        entry_line = f"🛒 **買い**：**逆指値 {fmt_price(item['entry_price'])}円以上（上限 {fmt_price(max_stop_open)}円指値）**（当日限り）"
     elif item["order_type"] == "limit":
         entry_line = f"🛒 **買い**：**指値 {fmt_price(item['entry_price'])}円**（前日比 {item['limit_disc_pct']:+.2f}% / 当日限り）"
     else:
