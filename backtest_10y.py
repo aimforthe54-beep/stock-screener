@@ -1,6 +1,6 @@
 # ==============================================================================
-# backtest_sector_vol_tpsl.py [Part 1 / 12]
-# 案B：業種ボラティリティ別 TP/SL最適化 ＋ 5位強気セクター限定 4パターン比較（1H 730d）
+# backtest_sector_vol_final.py [Part 1 / 12]
+# 最終仕上げ検証：業種ボラ別TP(2〜4位限定) ＋ 食料品除外 4パターン比較（1H 730d）
 # ==============================================================================
 import datetime
 import io
@@ -48,7 +48,6 @@ BT_CONFIG = {
     "MAX_GAP_UP_PCT": 1.5,
     "PANIC_ALERT_PCT": 1.0,
     "PRE_PANIC_CRASH_PCT": 2.5,
-    "MIN_SECTOR_STOCKS": 5,
     "DSC_BE_TRIG_MULT": 1.030,               # 確定版建値ガード：+3.0%到達
     "DSC_BE_LOCK_MULT": 1.002,               # 確定版建値ガード：+0.2%ロック
     "MAX_HOLD_DAYS": 10,
@@ -60,7 +59,7 @@ BT_CONFIG = {
     "LOOKBACK_DAYS": 730,
     "INTRADAY_CHUNK": 200,
     "TF_LABEL": "1H (730d)",
-    "OUT_PNG": "backtest_sector_vol_tpsl_1h.png",
+    "OUT_PNG": "backtest_sector_vol_final_1h.png",
 }
 
 WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
@@ -77,15 +76,15 @@ STRATEGY_LABELS = {
     "squeeze": "5位:三角保ち合い(逆指値)",
 }
 
-MODE_KEYS = ("BASE", "VOL_TP", "VOL_TPSL", "HYBRID")
-MODE_CONFIGS: dict[str, dict[str, Any]] = {
-    "BASE":     {"adj_tp": False, "adj_sl": False, "sq_bull60": False, "label": "BASE（現行: 全業種一律 TP+3.0%/SL-1.8%）",      "short": "BASE: Uniform TP/SL"},
-    "VOL_TP":   {"adj_tp": True,  "adj_sl": False, "sq_bull60": False, "label": "業種ボラ別TP案（低ボラ+2.2% / 高ボラ+4.2%）",  "short": "Plan1: Sector Vol TP"},
-    "VOL_TPSL": {"adj_tp": True,  "adj_sl": True,  "sq_bull60": False, "label": "業種ボラ別TP+SL案（利確・損切り両方自動調整）","short": "Plan2: Sector Vol TP+SL"},
-    "HYBRID":   {"adj_tp": True,  "adj_sl": False, "sq_bull60": True,  "label": "ハイブリッド案（ボラ別TP ＋ 5位強気60%限定）", "short": "Plan3: Vol TP + SqBull60"},
+FINAL_KEYS = ("BASE", "VOL_TP", "VOL_234", "VOL_234_NOFOOD")
+FINAL_CONFIGS: dict[str, dict[str, Any]] = {
+    "BASE":           {"adj_tp": False, "sq_keep": True,  "ex_food": False, "label": "BASE（現行: 全業種一律 TP+3.0%）",             "short": "BASE: Uniform TP"},
+    "VOL_TP":         {"adj_tp": True,  "sq_keep": False, "ex_food": False, "label": "前回ベスト（全戦略ボラ別TP）",               "short": "Plan1: Vol TP (All)"},
+    "VOL_234":        {"adj_tp": True,  "sq_keep": True,  "ex_food": False, "label": "2〜4位ボラ別TP＋5位現行維持案",             "short": "Plan2: Vol TP (2-4 only)"},
+    "VOL_234_NOFOOD": {"adj_tp": True,  "sq_keep": True,  "ex_food": True,  "label": "完成候補（2〜4位ボラ別TP＋5位維持＋食料品除外）","short": "Plan3: Vol TP + NoFood"},
 }
 # ==============================================================================
-# backtest_sector_vol_tpsl.py [Part 2 / 12]
+# backtest_sector_vol_final.py [Part 2 / 12]
 # Tick丸め・地合い判定・データ正規化
 # ==============================================================================
 def round_to_tick(price: float, mode: str = "nearest") -> float:
@@ -175,7 +174,7 @@ def normalize_ohlcv_df(raw_df: pd.DataFrame) -> pd.DataFrame | None:
     df["Volume"] = df["Volume"].fillna(0.0)
     return df if not df.empty else None
 # ==============================================================================
-# backtest_sector_vol_tpsl.py [Part 3 / 12]
+# backtest_sector_vol_final.py [Part 3 / 12]
 # TOPIX判定マップ・東証プライム銘柄(業種付き)・日中足データ取得
 # ==============================================================================
 def build_topix_m4_map() -> dict[datetime.date, bool]:
@@ -275,33 +274,18 @@ def fetch_intraday_data(codes: list[str]) -> dict[str, pd.DataFrame]:
         time.sleep(0.5)
     return intraday_map
 # ==============================================================================
-# backtest_sector_vol_tpsl.py [Part 4 / 12]
-# 約定・出口シミュレーション前半（業種ボラティリティ別 TP/SL 自動調整）
+# backtest_sector_vol_final.py [Part 4 / 12]
+# 約定・出口シミュレーション前半（5位現行維持オプション対応）
 # ==============================================================================
-def get_sector_vol_multipliers(sec_atr_pct: float, adj_tp: bool, adj_sl: bool) -> tuple[float, float, float]:
-    """業種平均日次ATR(%)に応じた (固定TP倍率, M4発動倍率, SL下限倍率) を返す"""
+def get_sector_vol_multipliers(sec_atr_pct: float, adj_tp: bool) -> tuple[float, float]:
+    """業種平均日次ATR(%)に応じた (固定TP倍率, M4発動倍率) を返す"""
     if not adj_tp:
-        tp_m, trig_m = 1.030, 1.025
-    elif sec_atr_pct < 2.2:
-        # 低ボラ業種（食料品・銀行・陸運など）：利確目標をタイトにして勝率アップ
-        tp_m, trig_m = 1.022, 1.018
-    elif sec_atr_pct > 2.8:
-        # 高ボラ業種（情報通信・機械・電気機器など）：利確目標を広げて大きく伸ばす
-        tp_m, trig_m = 1.042, 1.032
-    else:
-        # 中ボラ業種
-        tp_m, trig_m = 1.030, 1.025
-
-    if not adj_sl:
-        sl_floor_m = 0.982
-    elif sec_atr_pct < 2.2:
-        sl_floor_m = 0.986  # -1.4%
-    elif sec_atr_pct > 2.8:
-        sl_floor_m = 0.977  # -2.3%
-    else:
-        sl_floor_m = 0.982  # -1.8%
-
-    return tp_m, trig_m, sl_floor_m
+        return 1.030, 1.025
+    if sec_atr_pct < 2.2:
+        return 1.022, 1.018
+    if sec_atr_pct > 2.8:
+        return 1.042, 1.032
+    return 1.030, 1.025
 
 def simulate_trade_outcome_intraday(
     df_daily: pd.DataFrame,
@@ -315,7 +299,7 @@ def simulate_trade_outcome_intraday(
     use_m4: bool,
     sec_atr_pct: float,
     adj_tp: bool,
-    adj_sl: bool,
+    sq_keep: bool,
     rng: np.random.Generator,
 ) -> dict[str, Any] | None:
     if df_intra is None or df_intra.empty:
@@ -377,7 +361,7 @@ def simulate_trade_outcome_intraday(
     if actual_entry is None or entry_time is None:
         return None
 
-    tp_m, trig_m, sl_floor_m = get_sector_vol_multipliers(sec_atr_pct, adj_tp, adj_sl)
+    tp_m, trig_m = get_sector_vol_multipliers(sec_atr_pct, adj_tp)
 
     if strategy == "dsc":
         actual_tp = round_to_tick(actual_entry * 1.07, mode="ceil")
@@ -385,13 +369,18 @@ def simulate_trade_outcome_intraday(
         trail_trigger = actual_tp
     elif strategy == "squeeze":
         risk_sq = max(actual_entry - sl, actual_entry * 0.02)
-        sq_mult = 1.8 if (adj_tp and sec_atr_pct > 2.8) else (1.4 if (adj_tp and sec_atr_pct < 2.2) else 1.6)
+        if sq_keep:
+            sq_mult = 1.6
+            sq_trig = 1.025
+        else:
+            sq_mult = 1.8 if (adj_tp and sec_atr_pct > 2.8) else (1.4 if (adj_tp and sec_atr_pct < 2.2) else 1.6)
+            sq_trig = trig_m
         actual_tp = round_to_tick(actual_entry + (risk_sq * sq_mult), mode="ceil")
         actual_sl = round_to_tick(sl, mode="floor")
-        trail_trigger = round_to_tick(actual_entry * trig_m, mode="ceil")
+        trail_trigger = round_to_tick(actual_entry * sq_trig, mode="ceil")
     else:
         actual_tp = round_to_tick(actual_entry * tp_m, mode="ceil")
-        actual_sl = round_to_tick(min(sl, actual_entry * sl_floor_m), mode="floor")
+        actual_sl = round_to_tick(min(sl, actual_entry * 0.982), mode="floor")
         trail_trigger = round_to_tick(actual_entry * trig_m, mode="ceil")
 
     be_trigger = round_to_tick(actual_entry * BT_CONFIG["DSC_BE_TRIG_MULT"], mode="ceil")
@@ -411,8 +400,8 @@ def simulate_trade_outcome_intraday(
     min_low = actual_entry
 
 # ==============================================================================
-# backtest_sector_vol_tpsl.py [Part 5 / 12]
-# 約定・出口シミュレーション後半＆業種別ATR%・25MA上回り率集計付きシグナル抽出（前半）
+# backtest_sector_vol_final.py [Part 5 / 12]
+# 約定・出口シミュレーション後半＆業種別ATR%集計付きシグナル抽出（前半）
 # ==============================================================================
     for bar_idx, (ts, bar) in enumerate(after_entry.iterrows()):
         b_open = float(bar["Open"])
@@ -498,8 +487,6 @@ def extract_raw_candidates(
     universe_count_by_date: dict[Any, int],
     pre_panic_by_date: dict[Any, int],
     dsc_count_by_date: dict[Any, int],
-    sector_univ_by_date: dict[tuple[Any, str], int],
-    sector_above25_by_date: dict[tuple[Any, str], int],
     sector_atr_list_by_date: dict[tuple[Any, str], list[float]],
     vol_ratios_by_date: dict[Any, list[float]],
     cutoff_date: datetime.date,
@@ -530,8 +517,8 @@ def extract_raw_candidates(
     macd_sig = macd.ewm(span=9, adjust=False).mean()
 
 # ==============================================================================
-# backtest_sector_vol_tpsl.py [Part 6 / 12]
-# シグナル抽出中盤（業種別ATR%と25MA上回り率の日次集計）
+# backtest_sector_vol_final.py [Part 6 / 12]
+# シグナル抽出中盤（業種別ATR%の日次集計）
 # ==============================================================================
     vol_20d = vol.rolling(20).mean()
     vol_spike_3d = vol.rolling(3).max() / vol_20d.replace(0, float("nan"))
@@ -591,9 +578,6 @@ def extract_raw_candidates(
         m75_prev = float(ma75.iloc[i - 1])
 
         universe_count_by_date[d_key] = universe_count_by_date.get(d_key, 0) + 1
-        sector_univ_by_date[(d_key, sector)] = sector_univ_by_date.get((d_key, sector), 0) + 1
-        if c_now > m25:
-            sector_above25_by_date[(d_key, sector)] = sector_above25_by_date.get((d_key, sector), 0) + 1
         if pd.notna(atr14_pct.iloc[i]):
             sector_atr_list_by_date.setdefault((d_key, sector), []).append(float(atr14_pct.iloc[i]))
 
@@ -627,7 +611,7 @@ def extract_raw_candidates(
             continue
 
 # ==============================================================================
-# backtest_sector_vol_tpsl.py [Part 7 / 12]
+# backtest_sector_vol_final.py [Part 7 / 12]
 # シグナル抽出後半（業種情報付き・1位〜5位条件）
 # ==============================================================================
         atr = float(atr14.iloc[i])
@@ -728,24 +712,21 @@ def extract_raw_candidates(
     return raw_signals
 
 # ==============================================================================
-# backtest_sector_vol_tpsl.py [Part 8 / 12]
-# ポートフォリオ比較シミュレーション前半（5位強気セクター60%限定オプション対応）
+# backtest_sector_vol_final.py [Part 8 / 12]
+# ポートフォリオ比較シミュレーション前半（食料品除外オプション対応）
 # ==============================================================================
 def run_portfolio_simulation(
     all_signals: list[dict[str, Any]],
     universe_count_by_date: dict[Any, int],
     pre_panic_by_date: dict[Any, int],
     dsc_count_by_date: dict[Any, int],
-    sector_univ_by_date: dict[tuple[Any, str], int],
-    sector_above25_by_date: dict[tuple[Any, str], int],
     median_vr_map: dict[datetime.date, float],
-    sq_bull60: bool,
+    ex_food: bool,
 ) -> dict[str, Any]:
     if not all_signals:
         return {}
 
     best_per_ticker_day: dict[tuple[str, Any], dict[str, Any]] = {}
-    min_sec_stocks = BT_CONFIG["MIN_SECTOR_STOCKS"]
 
     for s in all_signals:
         sig_dt = s["signal_date"]
@@ -761,14 +742,8 @@ def run_portfolio_simulation(
             crash_pct = (pre_panic_by_date.get(sig_dt, 0) / univ_cnt) * 100.0
             if crash_pct >= BT_CONFIG["PRE_PANIC_CRASH_PCT"]:
                 continue
-
-            if sq_bull60 and s["strategy"] == "squeeze":
-                sec = s["sector"]
-                sec_tot = sector_univ_by_date.get((sig_dt, sec), 0)
-                sec_bull = sector_above25_by_date.get((sig_dt, sec), 0)
-                sec_bull_pct = (sec_bull / sec_tot * 100.0) if sec_tot > 0 else 0.0
-                if sec_tot >= min_sec_stocks and sec_bull_pct < 60.0:
-                    continue
+            if ex_food and s["sector"] == "食料品":
+                continue
 
         k = (s["ticker"], sig_dt)
         if k not in best_per_ticker_day or STRATEGY_PRIORITY[s["strategy"]] < STRATEGY_PRIORITY[best_per_ticker_day[k]["strategy"]]:
@@ -834,7 +809,7 @@ def run_portfolio_simulation(
                     active_positions.append({**sig, "lots": lots, "invested": invested})
 
 # ==============================================================================
-# backtest_sector_vol_tpsl.py [Part 9 / 12]
+# backtest_sector_vol_final.py [Part 9 / 12]
 # ポートフォリオ比較シミュレーション後半（成績集計）
 # ==============================================================================
         current_equity = cash + sum(p["invested"] for p in active_positions)
@@ -899,13 +874,13 @@ def run_portfolio_simulation(
     }
 
 # ==============================================================================
-# backtest_sector_vol_tpsl.py [Part 10 / 12]
+# backtest_sector_vol_final.py [Part 10 / 12]
 # 4パターン比較グラフ画像生成・Discord送信
 # ==============================================================================
 def save_and_send_chart(
     res_map: dict[str, dict[str, Any]],
 ) -> None:
-    if not all(res_map.get(k, {}).get("history") for k in MODE_KEYS):
+    if not all(res_map.get(k, {}).get("history") for k in FINAL_KEYS):
         return
 
     filename = BT_CONFIG["OUT_PNG"]
@@ -913,24 +888,24 @@ def save_and_send_chart(
 
     df_base = pd.DataFrame(res_map["BASE"]["history"]).set_index("date")
     df_v1 = pd.DataFrame(res_map["VOL_TP"]["history"]).set_index("date")
-    df_v2 = pd.DataFrame(res_map["VOL_TPSL"]["history"]).set_index("date")
-    df_hyb = pd.DataFrame(res_map["HYBRID"]["history"]).set_index("date")
+    df_v2 = pd.DataFrame(res_map["VOL_234"]["history"]).set_index("date")
+    df_v3 = pd.DataFrame(res_map["VOL_234_NOFOOD"]["history"]).set_index("date")
 
     fig, (ax1, ax2) = plt.subplots(
         2, 1, figsize=(14, 8.5), sharex=True, gridspec_kw={"height_ratios": [3, 1.3]}
     )
 
-    ax1.plot(df_base.index, df_base["equity_man"], label=MODE_CONFIGS["BASE"]["short"], color="#6B7280", linestyle="--", linewidth=1.6)
-    ax1.plot(df_v1.index, df_v1["equity_man"], label=MODE_CONFIGS["VOL_TP"]["short"], color="#2563EB", linewidth=1.8)
-    ax1.plot(df_v2.index, df_v2["equity_man"], label=MODE_CONFIGS["VOL_TPSL"]["short"], color="#16A34A", linewidth=1.9)
-    ax1.plot(df_hyb.index, df_hyb["equity_man"], label=MODE_CONFIGS["HYBRID"]["short"], color="#111827", linewidth=2.0)
+    ax1.plot(df_base.index, df_base["equity_man"], label=FINAL_CONFIGS["BASE"]["short"], color="#6B7280", linestyle="--", linewidth=1.6)
+    ax1.plot(df_v1.index, df_v1["equity_man"], label=FINAL_CONFIGS["VOL_TP"]["short"], color="#2563EB", linewidth=1.8)
+    ax1.plot(df_v2.index, df_v2["equity_man"], label=FINAL_CONFIGS["VOL_234"]["short"], color="#16A34A", linewidth=1.9)
+    ax1.plot(df_v3.index, df_v3["equity_man"], label=FINAL_CONFIGS["VOL_234_NOFOOD"]["short"], color="#111827", linewidth=2.1)
     ax1.axhline(BT_CONFIG["INITIAL_CAPITAL"] / 10000.0, color="black", linestyle=":", linewidth=1.0, alpha=0.5)
-    ax1.set_title(f"Sector Volatility TP/SL & Squeeze Bull60% Hybrid [{tf_label}]", fontsize=13, fontweight="bold")
+    ax1.set_title(f"Sector Volatility TP (2-4 only) + NoFood Final Comparison [{tf_label}]", fontsize=13, fontweight="bold")
     ax1.set_ylabel("Equity (10k JPY)", fontsize=10)
     ax1.grid(True, linestyle="--", alpha=0.4)
     ax1.legend(loc="upper left", ncol=2, fontsize=9.0)
 
-    best_key = max(MODE_KEYS, key=lambda k: res_map[k]["final_gross"])
+    best_key = max(FINAL_KEYS, key=lambda k: res_map[k]["final_gross"])
     df_best = pd.DataFrame(res_map[best_key]["history"]).set_index("date")
     ax2.fill_between(df_base.index, df_base["dd_pct"], 0, color="#888888", alpha=0.22, label="BASE DD (%)")
     ax2.plot(df_best.index, df_best["dd_pct"], color="#DC2626", linewidth=1.4, label=f"Best ({best_key}) DD (%)")
@@ -948,11 +923,11 @@ def save_and_send_chart(
 
     if WEBHOOK_URL:
         try:
-            lines = [f"📊 **案B：業種ボラティリティ別 TP/SL最適化 4パターン比較 [{tf_label}]**"]
-            for k in MODE_KEYS:
+            lines = [f"📊 **最終仕上げ検証：業種ボラ別TP(2〜4位) ＋ 食料品除外 4パターン比較 [{tf_label}]**"]
+            for k in FINAL_KEYS:
                 r = res_map[k]
                 lines.append(
-                    f"・{MODE_CONFIGS[k]['label']}：PF **{r['pf']:.2f}** / 全体勝率 **{r['win_rate']:.1f}%** / "
+                    f"・{FINAL_CONFIGS[k]['label']}：PF **{r['pf']:.2f}** / 全体勝率 **{r['win_rate']:.1f}%** / "
                     f"MDD {r['max_dd_pct']:.1f}% / 最終 **{r['final_gross']/10000:,.1f}万**"
                 )
             with open(filename, "rb") as f:
@@ -963,10 +938,10 @@ def save_and_send_chart(
             print(f"[Warn] Discord画像送信失敗: {e}")
 
 # ==============================================================================
-# backtest_sector_vol_tpsl.py [Part 11 / 12]
-# サマリー出力・業種別成績出力・データ読み込み前半
+# backtest_sector_vol_final.py [Part 11 / 12]
+# サマリー出力・データ読み込み前半
 # ==============================================================================
-def print_summary(title: str, res: dict[str, Any], show_sector_breakdown: bool = False) -> None:
+def print_summary(title: str, res: dict[str, Any]) -> None:
     if not res:
         print(f"\n=== {title}: 約定データなし ===")
         return
@@ -976,17 +951,6 @@ def print_summary(title: str, res: dict[str, Any], show_sector_breakdown: bool =
     print(f"最終資産(税引前): {res['final_gross']/10000:,.1f}万円 | 最終資産(税引後): {res['final_net']/10000:,.1f}万円")
     for k, st_data in res["by_strategy"].items():
         print(f"  - {STRATEGY_LABELS[k]}: {st_data['count']}回 / 勝率 {st_data['win_rate']:.1f}% / 損益 {st_data['pnl']/10000:+.1f}万円")
-
-    if show_sector_breakdown:
-        all_t = [t for st in res["by_strategy"].values() for t in st.get("trades", [])]
-        sec_stats: dict[str, list[float]] = {}
-        for t in all_t:
-            sec_stats.setdefault(t["sector"], []).append(t["gross_pnl"])
-        print("\n  --- 【業種別 損益ランキング（改善後）】 ---")
-        for sec, pnls in sorted(sec_stats.items(), key=lambda x: sum(x[1]), reverse=True):
-            w_cnt = sum(1 for p in pnls if p > 0)
-            wr = (w_cnt / len(pnls)) * 100.0
-            print(f"  ・{sec}: {len(pnls)}回 / 勝率 {wr:.1f}% / 損益 {sum(pnls)/10000:+.1f}万円")
 
 def main() -> None:
     print(f"[{BT_CONFIG['TF_LABEL']}] TOPIX連動マップ・東証プライム銘柄(業種付き)を取得中...")
@@ -1021,15 +985,13 @@ def main() -> None:
         time.sleep(0.5)
 
 # ==============================================================================
-# backtest_sector_vol_tpsl.py [Part 12 / 12]
-# メイン実行後半（業種別ATR%算出＆4パターン同時シミュレーション実行）
+# backtest_sector_vol_final.py [Part 12 / 12]
+# メイン実行後半（4パターン同時シミュレーション実行）
 # ==============================================================================
     cutoff_date = (datetime.datetime.now() - datetime.timedelta(days=BT_CONFIG["LOOKBACK_DAYS"])).date()
     universe_count_by_date: dict[Any, int] = {}
     pre_panic_by_date: dict[Any, int] = {}
     dsc_count_by_date: dict[Any, int] = {}
-    sector_univ_by_date: dict[tuple[Any, str], int] = {}
-    sector_above25_by_date: dict[tuple[Any, str], int] = {}
     sector_atr_list_by_date: dict[tuple[Any, str], list[float]] = {}
     vol_ratios_by_date: dict[Any, list[float]] = {}
     raw_candidates: list[dict[str, Any]] = []
@@ -1039,7 +1001,6 @@ def main() -> None:
         sigs = extract_raw_candidates(
             code, name, sector, df_d,
             universe_count_by_date, pre_panic_by_date, dsc_count_by_date,
-            sector_univ_by_date, sector_above25_by_date,
             sector_atr_list_by_date, vol_ratios_by_date, cutoff_date,
         )
         raw_candidates.extend(sigs)
@@ -1055,8 +1016,8 @@ def main() -> None:
     median_vr_map = {dt: float(np.median(vrs)) for dt, vrs in vol_ratios_by_date.items() if vrs}
     res_map = {}
 
-    for m_key in MODE_KEYS:
-        cfg = MODE_CONFIGS[m_key]
+    for f_key in FINAL_KEYS:
+        cfg = FINAL_CONFIGS[f_key]
         rng = np.random.default_rng(42)
         sim_signals = [
             {**s, **sim}
@@ -1067,19 +1028,17 @@ def main() -> None:
                 s["limit_buy"], s["sl"],
                 topix_m4_map.get(s["signal_date"].date(), False),
                 sector_atr_map.get((s["signal_date"], s["sector"]), 2.5),
-                cfg["adj_tp"], cfg["adj_sl"], rng,
+                cfg["adj_tp"], cfg["sq_keep"], rng,
             )) is not None
         ]
-        res_map[m_key] = run_portfolio_simulation(
+        res_map[f_key] = run_portfolio_simulation(
             sim_signals, universe_count_by_date, pre_panic_by_date, dsc_count_by_date,
-            sector_univ_by_date, sector_above25_by_date,
-            median_vr_map, cfg["sq_bull60"],
+            median_vr_map, cfg["ex_food"],
         )
 
-    best_key = max(MODE_KEYS, key=lambda k: res_map[k]["final_gross"])
-    for m_key in MODE_KEYS:
-        title = f"{MODE_CONFIGS[m_key]['label']} [{BT_CONFIG['TF_LABEL']}]"
-        print_summary(title, res_map[m_key], show_sector_breakdown=(m_key == best_key))
+    for f_key in FINAL_KEYS:
+        title = f"{FINAL_CONFIGS[f_key]['label']} [{BT_CONFIG['TF_LABEL']}]"
+        print_summary(title, res_map[f_key])
 
     save_and_send_chart(res_map)
 
