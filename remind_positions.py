@@ -1,36 +1,100 @@
 # ==============================================================================
-# manage_positions.py [Part 1 / 5]
-# 設定・休日判定・呼値Tick丸め・営業日計算
+# manage_positions.py [Part 1 / 4]
+# 保有銘柄14:50リマインド（業種ボラ別トリガー連動・配当落ち警告・継続監視対応）
 # ==============================================================================
+import argparse
+import datetime
+import io
+import json
+import logging
+import math
 import os
 import re
-import csv
-import json
-import math
-import datetime
+import time
+from typing import Any
+
+import pandas as pd
 import requests
 import yfinance as yf
-import pandas as pd
+from bs4 import BeautifulSoup
 
-BOT_TOKEN = os.environ["DISCORD_BOT_TOKEN"]
-INPUT_CHANNEL_ID = os.environ["DISCORD_CHANNEL_ID"]
-SCREENING_CHANNEL_ID = "1584101344090787933"
-NOTIFY_CHANNEL_ID = "1585818208886067290"
-STATE_FILE = "positions.json"
-LOG_CSV_PATH = "screening_log.csv"
+logging.getLogger("yfinance").setLevel(logging.CRITICAL)
+
+BOT_TOKEN = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
+POSITION_INPUT_CHANNEL_ID = os.environ.get("DISCORD_POSITION_CHANNEL_ID", "").strip()
+WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
+SKIP_HOLIDAY = os.environ.get("SKIP_HOLIDAY", "true").strip().lower() == "true"
+
+POSITION_STATE_FILE = "positions.json"
+CACHE_CSV_FILE = "prime_tickers_cache.csv"
 JST = datetime.timezone(datetime.timedelta(hours=9))
+HEADERS = {"User-Agent": "Mozilla/5.0"}
+JPX_BASE = "https://" + "www." + "jpx.co.jp"
+WEEKDAY_JP = ["月", "火", "水", "木", "金", "土", "日"]
 
-JP_HOLIDAYS = {
-    "2026-01-01", "2026-01-02", "2026-01-03", "2026-01-12", "2026-02-11",
-    "2026-02-23", "2026-03-20", "2026-04-29", "2026-05-03", "2026-05-04",
-    "2026-05-05", "2026-05-06", "2026-07-20", "2026-08-11", "2026-09-21",
-    "2026-09-22", "2026-09-23", "2026-10-12", "2026-11-03", "2026-11-23",
-    "2026-12-31",
-    "2027-01-01", "2027-01-02", "2027-01-03", "2027-01-11", "2027-02-11",
-    "2027-02-23", "2027-03-22", "2027-04-29", "2027-05-03", "2027-05-04",
-    "2027-05-05", "2027-07-19", "2027-08-11", "2027-09-20", "2027-09-23",
-    "2027-10-11", "2027-11-03", "2027-11-23", "2027-12-31",
-}
+def jst_now() -> datetime.datetime:
+    return datetime.datetime.now(JST)
+
+def _nth_monday(year: int, month: int, n: int) -> datetime.date:
+    first = datetime.date(year, month, 1)
+    offset = (0 - first.weekday()) % 7
+    return first + datetime.timedelta(days=offset + (n - 1) * 7)
+
+def _vernal_equinox_day(year: int) -> int:
+    return int(20.8431 + 0.242194 * (year - 1980) - int((year - 1980) / 4))
+
+def _autumnal_equinox_day(year: int) -> int:
+    return int(23.2488 + 0.242194 * (year - 1980) - int((year - 1980) / 4))
+
+def get_jp_holidays(year: int) -> set[datetime.date]:
+    holidays: set[datetime.date] = set()
+    fixed = [
+        (1, 1), (2, 11), (2, 23), (4, 29), (5, 3), (5, 4), (5, 5),
+        (8, 11), (11, 3), (11, 23),
+    ]
+    for m, d in fixed:
+        holidays.add(datetime.date(year, m, d))
+    holidays.add(_nth_monday(year, 1, 2))
+    holidays.add(_nth_monday(year, 7, 3))
+    holidays.add(_nth_monday(year, 9, 3))
+    holidays.add(_nth_monday(year, 10, 2))
+    holidays.add(datetime.date(year, 3, _vernal_equinox_day(year)))
+    holidays.add(datetime.date(year, 9, _autumnal_equinox_day(year)))
+
+    for h in sorted(list(holidays)):
+        if h.weekday() == 6:
+            sub = h + datetime.timedelta(days=1)
+            while sub in holidays:
+                sub += datetime.timedelta(days=1)
+            holidays.add(sub)
+    for h in sorted(list(holidays)):
+        if (h + datetime.timedelta(days=2)) in holidays and (h + datetime.timedelta(days=1)) not in holidays:
+            holidays.add(h + datetime.timedelta(days=1))
+    return holidays
+
+def is_market_holiday(d: datetime.date) -> bool:
+    if d.weekday() >= 5:
+        return True
+    if (d.month == 12 and d.day == 31) or (d.month == 1 and 1 <= d.day <= 3):
+        return True
+    return d in get_jp_holidays(d.year)
+
+def get_next_trading_day(base_date: datetime.date) -> datetime.date:
+    cur = base_date + datetime.timedelta(days=1)
+    while is_market_holiday(cur):
+        cur += datetime.timedelta(days=1)
+    return cur
+
+def count_held_trading_days(buy_date: datetime.date, current_date: datetime.date) -> int:
+    if current_date < buy_date:
+        return 0
+    cur = buy_date
+    days = 0
+    while cur <= current_date:
+        if not is_market_holiday(cur):
+            days += 1
+        cur += datetime.timedelta(days=1)
+    return days
 
 def round_to_tick(price: float, mode: str = "nearest") -> float:
     if price <= 0:
@@ -56,344 +120,356 @@ def round_to_tick(price: float, mode: str = "nearest") -> float:
     return round(rounded, 1)
 
 def fmt_price(price: float) -> str:
-    if price <= 3000 and (price % 1 != 0):
-        return f"{price:,.1f}"
-    return f"{price:,.0f}"
-
-def is_tse_business_day(d: datetime.date) -> bool:
-    if d.weekday() >= 5:
-        return False
-    return d.strftime("%Y-%m-%d") not in JP_HOLIDAYS
-
-def add_tse_business_days(start_date: datetime.date, n: int) -> datetime.date:
-    cur = start_date
-    added = 0
-    while added < n:
-        cur += datetime.timedelta(days=1)
-        if is_tse_business_day(cur):
-            added += 1
-    return cur
-
-def count_tse_business_days(start_date: datetime.date, end_date: datetime.date) -> int:
-    if end_date <= start_date:
-        return 1
-    cur = start_date
-    days = 1
-    while cur < end_date:
-        cur += datetime.timedelta(days=1)
-        if is_tse_business_day(cur):
-            days += 1
-    return days
+    return f"{price:,.1f}" if (price * 10) % 10 != 0 else f"{int(round(price)):,}"
 # ==============================================================================
-# manage_positions.py [Part 2 / 5]
-# 状態保存・Discord通信・スクリーニング推奨履歴からの自動戦略判定
+# manage_positions.py [Part 2 / 4]
+# 業種情報取得・業種ボラ別トリガー判定・権利落ち日チェック・TOPIX判定
 # ==============================================================================
-def load_state() -> dict:
-    if os.path.exists(STATE_FILE):
-        with open(STATE_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    return {"processed_msg_ids": [], "positions": []}
-
-def save_state(state: dict):
-    with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump(state, f, ensure_ascii=False, indent=2)
-
-def fetch_discord_messages(channel_id: str, limit: int = 50) -> list:
-    host = "discord.com"
-    url = f"https://{host}/api/v10/channels/{channel_id}/messages?limit={limit}"
-    headers = {"Authorization": f"Bot {BOT_TOKEN}"}
-    res = requests.get(url, headers=headers, timeout=15)
-    res.raise_for_status()
-    msgs = res.json()
-    msgs.reverse()
-    return msgs
-
-def send_discord_message(channel_id: str, content: str):
-    host = "discord.com"
-    url = f"https://{host}/api/v10/channels/{channel_id}/messages"
-    headers = {"Authorization": f"Bot {BOT_TOKEN}", "Content-Type": "application/json"}
-    res = requests.post(url, headers=headers, json={"content": content}, timeout=15)
-    res.raise_for_status()
-
-def detect_strategy_from_history(code: str, screening_msgs: list) -> str | None:
-    """スクリーニング投稿チャンネルとCSVログから該当コードの推奨戦略(DSC/M4/通常)を自動判定"""
-    for msg in reversed(screening_msgs):
-        content = msg.get("content", "")
-        if f"[{code}]" not in content:
-            continue
-        is_m4_post = "利益追従" in content
-        for line in content.splitlines():
-            if f"[{code}]" in line:
-                if "1位" in line or "ディープセリクラ" in line:
-                    return "DSC"
-                return "M4" if is_m4_post else "通常"
-
-    if os.path.exists(LOG_CSV_PATH):
+def load_sector_map() -> dict[str, tuple[str, str]]:
+    if os.path.exists(CACHE_CSV_FILE):
         try:
-            with open(LOG_CSV_PATH, "r", encoding="utf-8-sig") as f:
-                rows = list(csv.DictReader(f))
-            for row in reversed(rows):
-                if str(row.get("code", "")).strip().upper() == code:
-                    if str(row.get("strategy", "")).strip().lower() == "dsc":
-                        return "DSC"
-                    return None
+            cdf = pd.read_csv(CACHE_CSV_FILE, encoding="utf-8-sig").fillna("")
+            return {str(r["ticker"]): (str(r["name"]), str(r["sector"])) for _, r in cdf.iterrows()}
         except Exception:
             pass
-    return None
-
-def judge_topix_mode(target_date_str: str) -> str:
     try:
-        df = yf.download("1306.T", period="3mo", interval="1d", progress=False)
-        if df.empty or len(df) < 26:
-            return "M4"
-        if isinstance(df.columns, pd.MultiIndex):
-            df.columns = df.columns.get_level_values(0)
-        df.index = pd.to_datetime(df.index).strftime("%Y-%m-%d")
-        df["MA5"] = df["Close"].rolling(5).mean()
-        df["MA25"] = df["Close"].rolling(25).mean()
-        df["STD20"] = df["Close"].rolling(20).std()
-        df["BB_UP15"] = df["Close"].rolling(20).mean() + 1.5 * df["STD20"]
-        sub = df[df.index <= target_date_str]
-        row = df.iloc[-1] if sub.empty else sub.iloc[-1]
-        close_v = float(row["Close"])
-        ma5_v = float(row["MA5"])
-        ma25_v = float(row["MA25"])
-        bb15_v = float(row["BB_UP15"])
-        if (close_v > ma5_v > ma25_v) and (close_v < bb15_v):
-            return "M4"
-        return "通常"
+        url = f"{JPX_BASE}/markets/statistics-equities/misc/01.html"
+        res = requests.get(url, headers=HEADERS, timeout=25)
+        res.encoding = res.apparent_encoding
+        soup = BeautifulSoup(res.text, "html.parser")
+        xls_url = next(
+            (
+                a["href"] if a["href"].startswith("http") else JPX_BASE + a["href"]
+                for a in soup.find_all("a", href=True)
+                if "data_j" in a["href"] and a["href"].endswith((".xls", ".xlsx"))
+            ),
+            f"{JPX_BASE}/markets/statistics-equities/misc/tvdivq0000001vg2-att/data_j.xls",
+        )
+        df = pd.read_excel(io.BytesIO(requests.get(xls_url, headers=HEADERS, timeout=25).content))
+        tickers = {}
+        for _, row in df.iterrows():
+            vals = [str(v).strip() for v in row.values]
+            if any("プライム" in v for v in vals):
+                for i, v in enumerate(vals):
+                    if len(v) == 4 and v.isdigit():
+                        name = vals[i + 1] if i + 1 < len(vals) else ""
+                        sector = vals[i + 4] if i + 4 < len(vals) else ""
+                        if sector.isdigit() and i + 5 < len(vals):
+                            sector = vals[i + 5]
+                        tickers[f"{v}.T"] = (name, sector)
+                        break
+        return tickers
     except Exception:
-        return "M4"
+        return {}
 
-# ==============================================================================
-# manage_positions.py [Part 3 / 5]
-# 銘柄情報取得（株価・高値・決算日）＆約定メッセージ解析（DSC自動判定対応）
-# ==============================================================================
-def get_stock_info(code: str, entry_date_str: str):
-    ticker_str = f"{code}.T"
-    t = yf.Ticker(ticker_str)
-    name = code
+def estimate_sector_trigger_pct(sector: str, sector_map: dict[str, tuple[str, str]], strategy: str) -> tuple[float, str]:
+    """銘柄の戦略と業種ボラティリティに応じた利益追従トリガー(%)を返す"""
+    if strategy == "dsc":
+        return 7.0, "DSC"
+    if strategy == "squeeze":
+        return 2.5, "保ち合い"
+
+    sec_codes = [tk for tk, (_, sec) in sector_map.items() if sec == sector][:25]
+    if not sec_codes:
+        return 2.5, "中ボラ"
     try:
-        info = t.info
-        name = info.get("shortName") or info.get("longName") or code
+        raw = yf.download(sec_codes, period="1mo", group_by="ticker", threads=True, progress=False)
+        atr_pcts: list[float] = []
+        is_multi = isinstance(raw.columns, pd.MultiIndex)
+        for tk in sec_codes:
+            sub = raw[tk] if is_multi else raw
+            if sub is None or len(sub) < 15:
+                continue
+            h, l, c = sub["High"], sub["Low"], sub["Close"]
+            tr = pd.concat([h - l, (h - c.shift(1)).abs(), (l - c.shift(1)).abs()], axis=1).max(axis=1)
+            atr14 = float(tr.rolling(14).mean().iloc[-1])
+            c_now = float(c.iloc[-1])
+            if pd.notna(atr14) and c_now > 0:
+                atr_pcts.append((atr14 / c_now) * 100.0)
+        if atr_pcts:
+            avg_atr = sum(atr_pcts) / len(atr_pcts)
+            if avg_atr < 2.2:
+                return 1.8, "低ボラ"
+            if avg_atr > 2.8:
+                return 3.2, "高ボラ"
     except Exception:
         pass
-    current_price = None
-    high_since_entry = None
+    return 2.5, "中ボラ"
+
+def check_is_ex_div_tomorrow(ticker_code: str, next_td: datetime.date) -> bool:
     try:
-        hist = yf.download(ticker_str, start=entry_date_str, interval="1d", progress=False)
-        if not hist.empty:
-            if isinstance(hist.columns, pd.MultiIndex):
-                hist.columns = hist.columns.get_level_values(0)
-            current_price = float(hist["Close"].iloc[-1])
-            high_since_entry = float(hist["High"].max())
-    except Exception:
-        pass
-    earnings_date = None
-    try:
+        t = yf.Ticker(ticker_code)
         cal = t.calendar
-        if isinstance(cal, dict) and "Earnings Date" in cal:
-            ed_list = cal["Earnings Date"]
-            if ed_list:
-                ed = ed_list[0]
-                earnings_date = ed.strftime("%Y-%m-%d") if hasattr(ed, "strftime") else str(ed)[:10]
+        ex_date = None
+        if isinstance(cal, dict):
+            ex_d = cal.get("Ex-Dividend Date")
+            if isinstance(ex_d, list) and ex_d:
+                first = ex_d[0]
+                ex_date = first.date() if hasattr(first, "date") else (first if isinstance(first, datetime.date) else None)
+            elif hasattr(ex_d, "date"):
+                ex_date = ex_d.date()
+            elif isinstance(ex_d, datetime.date):
+                ex_date = ex_d
+        if ex_date is None:
+            ts = t.info.get("exDividendDate")
+            if isinstance(ts, (int, float)) and ts > 0:
+                ex_date = datetime.datetime.fromtimestamp(ts, tz=JST).date()
+        return ex_date == next_td
+    except Exception:
+        return False
+
+def is_topix_m4_mode() -> bool:
+    try:
+        raw = yf.download("1306.T", period="3mo", progress=False)
+        if isinstance(raw.columns, pd.MultiIndex):
+            raw.columns = raw.columns.get_level_values(0)
+        c = raw["Close"]
+        now = float(c.iloc[-1])
+        ma5 = float(c.rolling(5).mean().iloc[-1])
+        ma20 = float(c.rolling(20).mean().iloc[-1])
+        std20 = float(c.rolling(20).std().iloc[-1])
+        ma25 = float(c.rolling(25).mean().iloc[-1])
+        bb15 = ma20 + std20 * 1.5
+        return bool((now > ma5) and (ma5 > ma25) and (now < bb15))
+    except Exception:
+        return False
+# ==============================================================================
+# manage_positions.py [Part 3 / 4]
+# Discord保有入力の自動解析・positions.json 同期・現在値取得
+# ==============================================================================
+def load_positions_state() -> dict[str, Any]:
+    if not os.path.exists(POSITION_STATE_FILE):
+        return {"last_message_id": None, "positions": []}
+    try:
+        with open(POSITION_STATE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            if isinstance(data, dict) and "positions" in data:
+                return data
     except Exception:
         pass
-    return name, current_price, high_since_entry, earnings_date
+    return {"last_message_id": None, "positions": []}
 
-def parse_and_update(state: dict, messages: list, screening_msgs: list, today: datetime.date):
-    processed = set(state.get("processed_msg_ids", []))
-    positions = state.get("positions", [])
-    for msg in messages:
-        msg_id = msg["id"]
-        if msg_id in processed:
+def save_positions_state(state: dict[str, Any]) -> None:
+    with open(POSITION_STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=2)
+
+def parse_strategy_hint(text: str) -> str:
+    t = text.lower()
+    if "dsc" in t or "セリクラ" in t or "1位" in t:
+        return "dsc"
+    if "保ち合い" in t or "スクイーズ" in t or "squeeze" in t or "5位" in t:
+        return "squeeze"
+    if "ma25" in t or "25" in t or "2位" in t:
+        return "ma25"
+    if "ma5" in t or "3位" in t:
+        return "ma5"
+    return "rsi"
+
+def sync_positions_from_discord(
+    state: dict[str, Any],
+    sector_map: dict[str, tuple[str, str]],
+    today_date: datetime.date,
+) -> dict[str, Any]:
+    if not BOT_TOKEN or not POSITION_INPUT_CHANNEL_ID:
+        return state
+
+    try:
+        host = "discord.com"
+        url = f"https://{host}/api/v10/channels/{POSITION_INPUT_CHANNEL_ID}/messages?limit=30"
+        res = requests.get(url, headers={"Authorization": f"Bot {BOT_TOKEN}"}, timeout=15)
+        res.raise_for_status()
+        msgs = list(reversed(res.json()))
+    except Exception as e:
+        print(f"[Warn] Discord保有チャンネル取得失敗: {e}")
+        return state
+
+    last_id = state.get("last_message_id")
+    positions: list[dict[str, Any]] = state.get("positions", [])
+    start_processing = last_id is None
+
+    for msg in msgs:
+        mid = str(msg.get("id", ""))
+        if not start_processing:
+            if mid == str(last_id):
+                start_processing = True
             continue
         if msg.get("author", {}).get("bot"):
-            processed.add(msg_id)
+            state["last_message_id"] = mid
             continue
-        text = msg.get("content", "").strip()
-        if not text:
-            processed.add(msg_id)
-            continue
-        ts = datetime.datetime.fromisoformat(msg["timestamp"]).astimezone(JST)
-        default_date_str = ts.strftime("%Y-%m-%d")
-        for line in text.splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            del_match = re.search(r"\b([0-9A-Za-z]{4})\b.*(?:決済|売却|利確|損切|del|close)", line, re.IGNORECASE)
-            del_match2 = re.search(r"(?:del|close|決済|売却)\s*\b([0-9A-Za-z]{4})\b", line, re.IGNORECASE)
-            if del_match or del_match2:
-                code = (del_match or del_match2).group(1).upper()
-                positions = [p for p in positions if p["code"] != code]
-                continue
-            m = re.match(r"^([0-9A-Za-z]{4})\s+([0-9]+(?:\.[0-9]+)?)(.*)$", line)
-            if m:
-                code = m.group(1).upper()
-                entry_price = float(m.group(2))
-                rest = m.group(3).strip()
-                entry_date_str = default_date_str
-                d_iso = re.search(r"(20\d{2}-\d{1,2}-\d{1,2})", rest)
-                d_md = re.search(r"(\d{1,2})/(\d{1,2})", rest)
-                if d_iso:
-                    parts = [int(x) for x in d_iso.group(1).split("-")]
-                    entry_date_str = datetime.date(parts[0], parts[1], parts[2]).strftime("%Y-%m-%d")
-                elif d_md:
-                    mo, da = int(d_md.group(1)), int(d_md.group(2))
-                    entry_date_str = datetime.date(today.year, mo, da).strftime("%Y-%m-%d")
 
-                if re.search(r"DSC|セリクラ", rest, re.IGNORECASE):
-                    mode = "DSC"
-                elif re.search(r"M4|追従", rest, re.IGNORECASE):
-                    mode = "M4"
-                elif re.search(r"通常|固定", rest):
-                    mode = "通常"
+        content = msg.get("content", "").strip()
+        for line in content.splitlines():
+            line_s = line.strip()
+            if not line_s:
+                continue
+
+            # 全売却コマンド
+            if any(w in line_s for w in ("全売却", "全部売却", "リセット", "ノーポジ")):
+                positions = []
+                continue
+
+            # 売却コマンド（例: "9147 売" "9147 利確" "9147 損切" "9147 決済"）
+            m_sell = re.search(r"(\d{4})\D{0,10}(?:売|決済|利確|損切|手仕舞|撤退)", line_s)
+            if m_sell:
+                c_del = m_sell.group(1)
+                positions = [p for p in positions if str(p.get("code")) != c_del]
+                continue
+
+            # 買付登録コマンド（例: "9147 買 2079.5" または "9147 2079.5 12/25"）
+            m_buy = re.search(r"(\d{4})\D{1,12}?(\d+(?:\.\d+)?)", line_s)
+            if m_buy:
+                c_add = m_buy.group(1)
+                price_add = float(m_buy.group(2))
+                if price_add < 10.0:
+                    continue
+
+                # 任意の買付日指定（例: 12/25）
+                m_dt = re.search(r"(\d{1,2})/(\d{1,2})", line_s)
+                if m_dt:
+                    mm, dd = int(m_dt.group(1)), int(m_dt.group(2))
+                    yr = today_date.year - 1 if (mm == 12 and today_date.month == 1) else today_date.year
+                    try:
+                        b_date = datetime.date(yr, mm, dd)
+                    except ValueError:
+                        b_date = today_date
                 else:
-                    detected = detect_strategy_from_history(code, screening_msgs)
-                    mode = detected if detected else judge_topix_mode(entry_date_str)
+                    b_date = today_date
 
-                entry_dt = datetime.date.fromisoformat(entry_date_str)
-                day5_dt = add_tse_business_days(entry_dt, 4)
-                day10_dt = add_tse_business_days(entry_dt, 9)
-                positions = [p for p in positions if p["code"] != code]
+                name, sector = sector_map.get(f"{c_add}.T", ("", "その他"))
+                st_hint = parse_strategy_hint(line_s)
+                positions = [p for p in positions if str(p.get("code")) != c_add]
                 positions.append({
-                    "code": code,
-                    "entry_price": entry_price,
-                    "entry_date": entry_date_str,
-                    "mode": mode,
-                    "day5_date": day5_dt.strftime("%Y-%m-%d"),
-                    "day10_date": day10_dt.strftime("%Y-%m-%d"),
-                    "alert_triggered": False,
-                    "max_high": entry_price,
+                    "code": c_add,
+                    "ticker": f"{c_add}.T",
+                    "name": name,
+                    "sector": sector,
+                    "buy_price": price_add,
+                    "buy_date": b_date.isoformat(),
+                    "strategy": st_hint,
                 })
-        processed.add(msg_id)
-    state["processed_msg_ids"] = list(processed)[-200:]
+
+        state["last_message_id"] = mid
+
     state["positions"] = positions
+    save_positions_state(state)
+    return state
 
-
-# ==============================================================================
-# manage_positions.py [Part 4 / 5]
-# 14:50レポート作成前半（DSC建値ガード・決算・10日目満期・M4追従判定）
-# ==============================================================================
-def build_report(state: dict, today: datetime.date) -> str:
-    today_str = today.strftime("%Y-%m-%d")
-    positions = state.get("positions", [])
-    if not positions:
-        return f"📋 **【14:50 ポジション管理】({today_str})**\n現在保有中の登録銘柄はありません。"
-
-    urgent_alerts = []
-    status_lines = []
-
-    for p in positions:
-        code = p["code"]
-        entry = float(p["entry_price"])
-        mode = p["mode"]
-        entry_dt = datetime.date.fromisoformat(p["entry_date"])
-        hold_days = count_tse_business_days(entry_dt, today)
-        name, cur_price, high_since, earnings_date = get_stock_info(code, p["entry_date"])
-
-        if high_since is not None and high_since > p.get("max_high", entry):
-            p["max_high"] = high_since
-        max_high = max(float(p.get("max_high", entry)), entry)
-
-        pnl_pct = ((cur_price - entry) / entry * 100) if cur_price else 0.0
-        cur_str = f"{fmt_price(cur_price)}円 ({pnl_pct:+.2f}%)" if cur_price else "取得中"
-
-        if earnings_date:
-            ed_dt = datetime.date.fromisoformat(earnings_date)
-            d_chk = ed_dt - datetime.timedelta(days=1)
-            while not is_tse_business_day(d_chk):
-                d_chk -= datetime.timedelta(days=1)
-            if today_str == d_chk.strftime("%Y-%m-%d"):
-                urgent_alerts.append(
-                    f"🚨 **[{code} {name}] 明日({earnings_date})が決算発表日です！本日大引け（引成）で手仕舞いしてください。**"
-                )
-
-        if today_str >= p["day10_date"] or hold_days >= 10:
-            urgent_alerts.append(
-                f"⏰ **[{code} {name}] 10営業日目満期（{p['day10_date']}）です！本日大引け（引成）で強制手仕舞いしてください。**"
-            )
-
-        if mode == "DSC":
-            be_trig = round_to_tick(entry * 1.030, mode="ceil")
-            be_stop = round_to_tick(entry * 1.002, mode="ceil")
-            tp_dsc = round_to_tick(entry * 1.070, mode="ceil")
-            sl_dsc = round_to_tick(entry * 0.950, mode="floor")
-            if max_high >= be_trig:
-                if not p.get("alert_triggered", False):
-                    p["alert_triggered"] = True
-                    urgent_alerts.append(
-                        f"🛡️ **[{code} {name}] DSC +3.0%到達！（高値 {fmt_price(max_high)}円）→ 逆指値を建値+0.2%（{fmt_price(be_stop)}円）へ引上済か確認！**"
-                    )
-                mode_detail = f"🔥DSC（🛡️建値ガード済: **{fmt_price(be_stop)}円** / 利確+7%: {fmt_price(tp_dsc)}円 / 満期: {p['day10_date']}）"
-            else:
-                mode_detail = f"🔥DSC（🛡️+3%アラート: {fmt_price(be_trig)}円→建値{fmt_price(be_stop)}円 / 利確: {fmt_price(tp_dsc)}円 / 初期SL: {fmt_price(sl_dsc)}円 / 満期: {p['day10_date']}）"
-
-
-# ==============================================================================
-# manage_positions.py [Part 5 / 5]
-# 14:50レポート作成後半（M4追従・固定利確判定＆メイン実行）
-# ==============================================================================
-        elif mode == "M4":
-            alert_line = round_to_tick(entry * 1.025, mode="ceil")
-            day5_line = round_to_tick(entry * 1.005, mode="ceil")
-
-            if today_str == p["day5_date"]:
-                if cur_price is not None and cur_price < day5_line:
-                    urgent_alerts.append(
-                        f"⚠️ **[{code} {name}] 5営業日目撤退ライン（{fmt_price(day5_line)}円）未満です！大引け（引成）で撤退してください。**"
-                    )
-                else:
-                    urgent_alerts.append(
-                        f"✅ **[{code} {name}] 5営業日目クリア（現在値 {cur_str} >= {fmt_price(day5_line)}円）。継続保有OK！**"
-                    )
-
-            if max_high >= alert_line:
-                trail_stop = round_to_tick(max_high * 0.99, mode="floor")
-                if not p.get("alert_triggered", False):
-                    p["alert_triggered"] = True
-                    urgent_alerts.append(
-                        f"🔔 **[{code} {name}] +2.5%到達！（高値 {fmt_price(max_high)}円）→ 楽天証券でトレーリングストップ（幅1.0% / 逆指値成売り {fmt_price(trail_stop)}円）へ切替！**"
-                    )
-                mode_detail = f"🚀利益追従（🔔到達済 / 逆指値成売り目安: **{fmt_price(trail_stop)}円** / 満期: {p['day10_date']}）"
-            else:
-                mode_detail = f"🚀利益追従（🔔目標: {fmt_price(alert_line)}円 / 5日目({p['day5_date']})撤退: {fmt_price(day5_line)}円 / 満期: {p['day10_date']}）"
-        else:
-            tp_line = round_to_tick(entry * 1.03, mode="ceil")
-            mode_detail = f"🎯固定利確（+3%指値売り: {fmt_price(tp_line)}円 / 満期: {p['day10_date']}）"
-
-        ed_info = f" / 決算予定: {earnings_date}" if earnings_date else ""
-        status_lines.append(
-            f"・**{code} {name}**（{hold_days}営業日目）\n"
-            f"  約定: {fmt_price(entry)}円 → 現在: {cur_str}\n"
-            f"  {mode_detail}{ed_info}"
-        )
-
-    header = f"📊 **【14:50 ポジション管理リマインド】({today_str})**"
-    parts = [header]
-    if urgent_alerts:
-        parts.append("\n🔥 **【本日の重要アクション】**\n" + "\n".join(urgent_alerts))
-    parts.append("\n📌 **【保有銘柄一覧】**\n" + "\n".join(status_lines))
-    return "\n".join(parts)
-
-def main():
-    now_jst = datetime.datetime.now(JST)
-    today = now_jst.date()
-    event_name = os.environ.get("GITHUB_EVENT_NAME", "")
-    if event_name != "workflow_dispatch" and not is_tse_business_day(today):
-        print("本日は東証休場日のためスキップします。")
-        return
-    state = load_state()
-    messages = fetch_discord_messages(INPUT_CHANNEL_ID)
+def fetch_realtime_quote(ticker_code: str) -> tuple[float | None, float | None]:
     try:
-        screening_msgs = fetch_discord_messages(SCREENING_CHANNEL_ID, limit=30)
+        raw = yf.download(ticker_code, period="5d", interval="1d", progress=False)
+        if raw is None or raw.empty:
+            return None, None
+        if isinstance(raw.columns, pd.MultiIndex):
+            raw.columns = raw.columns.get_level_values(0)
+        now_p = float(raw["Close"].iloc[-1])
+        high_p = float(raw["High"].iloc[-1])
+        return now_p, high_p
     except Exception:
-        screening_msgs = []
-    parse_and_update(state, messages, screening_msgs, today)
-    report = build_report(state, today)
-    save_state(state)
-    send_discord_message(NOTIFY_CHANNEL_ID, report)
-    print("リマインド送信完了")
+        return None, None
+
+# ==============================================================================
+# manage_positions.py [Part 4 / 4]
+# 14:50 大引け前リマインド判定・Discord通知送信
+# ==============================================================================
+def send_discord(lines: list[str]) -> None:
+    if not WEBHOOK_URL:
+        print("\n".join(lines))
+        return
+    text = "\n".join(lines)
+    res = requests.post(WEBHOOK_URL, json={"content": text[:1900]}, timeout=20)
+    res.raise_for_status()
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="保有銘柄 14:50 大引け前リマインド")
+    parser.add_argument("--force", action="store_true", help="休場日でも強制実行する")
+    args = parser.parse_args()
+
+    now_jst = jst_now()
+    today_date = now_jst.date()
+    if SKIP_HOLIDAY and not args.force and is_market_holiday(today_date):
+        print(f"[{today_date}] 東証休場日のためスキップします。")
+        return
+
+    sector_map = load_sector_map()
+    state = load_positions_state()
+    state = sync_positions_from_discord(state, sector_map, today_date)
+    positions = state.get("positions", [])
+
+    if not positions:
+        print(f"[{today_date}] 保有銘柄なし（14:50リマインド通知をスキップ）")
+        return
+
+    next_td = get_next_trading_day(today_date)
+    is_m4 = is_topix_m4_mode()
+    mode_txt = "🔥利益追従モード" if is_m4 else "🛡️固定利確モード"
+    date_str = f"{today_date.year}-{today_date.month:02d}-{today_date.day:02d}({WEEKDAY_JP[today_date.weekday()]})"
+
+    lines = [
+        f"⏰ **【14:50 大引け前チェック】保有銘柄モニタリング** `{date_str}`｜現在TOPIX: **{mode_txt}**",
+    ]
+
+    for idx, p in enumerate(positions, 1):
+        code = str(p["code"])
+        ticker = f"{code}.T"
+        name, sec_from_map = sector_map.get(ticker, (p.get("name", ""), p.get("sector", "その他")))
+        disp_name = name or p.get("name", "")
+        sector = sec_from_map or p.get("sector", "その他")
+        buy_p = float(p["buy_price"])
+        st = p.get("strategy", "rsi")
+
+        try:
+            buy_d = datetime.date.fromisoformat(str(p["buy_date"]))
+        except Exception:
+            buy_d = today_date
+
+        held_days = count_held_trading_days(buy_d, today_date)
+        now_p, today_high = fetch_realtime_quote(ticker)
+        trig_pct, vol_label = estimate_sector_trigger_pct(sector, sector_map, st)
+        trig_price = round_to_tick(buy_p * (1.0 + trig_pct / 100.0), mode="ceil")
+        cut5_price = round_to_tick(buy_p * 1.005, mode="ceil")
+
+        is_ex_div_tmrw = check_is_ex_div_tomorrow(ticker, next_td)
+
+        if now_p is not None and buy_p > 0:
+            pnl_pct = ((now_p - buy_p) / buy_p) * 100.0
+            price_txt = f"現在値: **{fmt_price(now_p)}円** ({pnl_pct:+.2f}%)｜買値: {fmt_price(buy_p)}円"
+        else:
+            pnl_pct = 0.0
+            price_txt = f"買値: **{fmt_price(buy_p)}円**（現在値取得不可）"
+
+        alerts: list[str] = []
+
+        # 1. 配当落ち前日アラート（最優先警告）
+        if is_ex_div_tmrw:
+            alerts.append("💰 **【重要】明日が権利落ち日（配当落ち）です！** 配当落ちの窓開け・逆指値刈られリスクを避ける場合は **本日15:25までに引成で手仕舞い検討**")
+
+        # 2. 保有期限・5日目撤退チェック
+        if held_days >= 10:
+            alerts.append("🚨 **【10営業日目・最終期限】ルール通り本日大引け（引成）で全株手仕舞いしてください！**")
+        elif held_days == 5 and is_m4 and st != "dsc":
+            if now_p is not None and now_p < cut5_price:
+                alerts.append(f"⚠️ **【5営業日目・資金効率撤退】** 現在値が撤退ライン（`{fmt_price(cut5_price)}円` / +0.5%）未満です。ルール通り **本日引成で撤退** してください！")
+            else:
+                alerts.append(f"✅ **【5営業日目クリア】** 撤退ライン（`{fmt_price(cut5_price)}円`）を上回っています。引き続き利益追従で保有継続（残り{10 - held_days}営業日）")
+
+        # 3. 業種ボラ別 利益追従トリガー到達チェック
+        if is_m4 and now_p is not None:
+            peak_ref = max(now_p, today_high or now_p)
+            if peak_ref >= trig_price:
+                trail_sl = round_to_tick(peak_ref * 0.990, mode="floor")
+                alerts.append(f"🔥 **【利益追従トリガー到達】** 業種ボラ[{vol_label}]基準（`{fmt_price(trig_price)}円` / +{trig_pct:.1f}%）を突破！逆指値を高値-1.0%の **`{fmt_price(trail_sl)}円`** へ引き上げてください！")
+            else:
+                alerts.append(f"・利益追従トリガー[{vol_label}]: **`{fmt_price(trig_price)}円`** (+{trig_pct:.1f}%) まであと {((trig_price - now_p) / now_p * 100):+.1f}%（最終期限まで残り{max(0, 10 - held_days)}営業日）")
+        elif not is_m4:
+            alerts.append(f"・固定利確指値[{vol_label}]: **`{fmt_price(trig_price)}円`** (+{trig_pct:.1f}%) で継続（最終期限まで残り{max(0, 10 - held_days)}営業日）")
+
+        lines.append(f"\n**{idx}. [{code}] {disp_name}**（{sector}｜保有 **{held_days}営業日目**）\n{price_txt}")
+        for al in alerts:
+            lines.append(f"　└ {al}")
+
+    send_discord(lines)
+    print(f"[{date_str}] 14:50リマインド完了: {len(positions)}銘柄通知")
 
 if __name__ == "__main__":
     main()
+
