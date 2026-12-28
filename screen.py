@@ -1058,8 +1058,115 @@ def main() -> None:
         time.sleep(0.6)
 
 # ==============================================================================
-# screen.py [Part 12 / 12]
-# 業種ボラ別TP適用・食料品除外・配当落ち除外・最終通知出力
+# screen.py [Part 12A / 12]
+# 保有銘柄の同期・確定終値診断関数
+# ==============================================================================
+def sync_and_diagnose_positions_at_close(
+    tickers_map: dict[str, tuple[str, str]],
+    base_td: datetime.date,
+    is_m4_mode: bool,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    state: dict[str, Any] = {"last_message_id": None, "positions": []}
+    if os.path.exists(POSITION_STATE_FILE):
+        try:
+            with open(POSITION_STATE_FILE, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+                if isinstance(loaded, dict) and "positions" in loaded:
+                    state = loaded
+        except Exception:
+            pass
+
+    if BOT_TOKEN and POSITION_INPUT_CHANNEL_ID:
+        try:
+            host = "discord.com"
+            url = f"https://{host}/api/v10/channels/{POSITION_INPUT_CHANNEL_ID}/messages?limit=30"
+            res = requests.get(url, headers={"Authorization": f"Bot {BOT_TOKEN}"}, timeout=15)
+            res.raise_for_status()
+            msgs = list(reversed(res.json()))
+            last_id = state.get("last_message_id")
+            positions = state.get("positions", [])
+            started = last_id is None
+            for msg in msgs:
+                mid = str(msg.get("id", ""))
+                if not started:
+                    if mid == str(last_id):
+                        started = True
+                    continue
+                if msg.get("author", {}).get("bot"):
+                    state["last_message_id"] = mid
+                    continue
+                for line in msg.get("content", "").splitlines():
+                    ls = line.strip()
+                    if not ls:
+                        continue
+                    if any(w in ls for w in ("全売却", "全部売却", "リセット", "ノーポジ")):
+                        positions = []
+                        continue
+                    m_sell = re.search(r"(\d{4})\D{0,10}(?:売|決済|利確|損切|手仕舞|撤退)", ls)
+                    if m_sell:
+                        positions = [p for p in positions if str(p.get("code")) != m_sell.group(1)]
+                        continue
+                    m_buy = re.search(r"(\d{4})\D{1,12}?(\d+(?:\.\d+)?)", ls)
+                    if m_buy and float(m_buy.group(2)) >= 10.0:
+                        c_add = m_buy.group(1)
+                        name, sec = tickers_map.get(f"{c_add}.T", ("", "その他"))
+                        low_s = ls.lower()
+                        st_h = "dsc" if any(k in low_s for k in ("dsc", "セリクラ", "1位")) else ("squeeze" if any(k in low_s for k in ("保ち合い", "squeeze", "5位")) else "rsi")
+                        positions = [p for p in positions if str(p.get("code")) != c_add]
+                        positions.append({
+                            "code": c_add, "ticker": f"{c_add}.T", "name": name,
+                            "sector": sec, "buy_price": float(m_buy.group(2)),
+                            "buy_date": base_td.isoformat(), "strategy": st_h,
+                        })
+                state["last_message_id"] = mid
+            state["positions"] = positions
+            with open(POSITION_STATE_FILE, "w", encoding="utf-8") as f:
+                json.dump(state, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            print(f"[Warn] 18:00保有同期スキップ: {e}")
+
+    held = state.get("positions", [])
+    if not held:
+        return [], []
+
+    diag_lines = [f"\n💼 **保有銘柄の確定終値診断（現在 {len(held)}銘柄保有中）**"]
+    for p in held:
+        code = str(p["code"])
+        tk = f"{code}.T"
+        name, _ = tickers_map.get(tk, (p.get("name", ""), p.get("sector", "その他")))
+        buy_p = float(p["buy_price"])
+        try:
+            b_dt = datetime.date.fromisoformat(str(p["buy_date"]))
+        except Exception:
+            b_dt = base_td
+        days = 0
+        cur = b_dt
+        while cur <= base_td:
+            if not is_market_holiday(cur):
+                days += 1
+            cur += datetime.timedelta(days=1)
+
+        try:
+            raw = yf.download(tk, period="5d", progress=False)
+            df_q = normalize_ohlcv_df(raw)
+            close_p = float(df_q["Close"].iloc[-1]) if df_q is not None else None
+        except Exception:
+            close_p = None
+
+        pnl_s = f"{((close_p - buy_p) / buy_p * 100):+.2f}%" if close_p else "取得不可"
+        c_s = f"{fmt_price(close_p)}円" if close_p else "-"
+        note = ""
+        if days >= 10:
+            note = " → 🚨**10営業日目満期（翌営業日寄付で手仕舞い推奨）**"
+        elif days == 5 and is_m4_mode and p.get("strategy") != "dsc" and close_p and close_p < round_to_tick(buy_p * 1.005, mode="ceil"):
+            note = " → ⚠️**5営業日目+0.5%未満（翌営業日寄付で資金効率撤退推奨）**"
+        diag_lines.append(f"・**[{code}] {name}**（{days}営業日目）買値 {fmt_price(buy_p)}円 → 確定終値 **{c_s}** ({pnl_s}){note}")
+
+    return held, diag_lines
+
+# ==============================================================================
+# screen.py [Part 12B / 12]
+# 業種ボラ別TP適用・全自動除外・最終通知出力（Part 11 の続き）
 # ==============================================================================
     market_universe_count = len(analyzed)
     median_vol_ratio = float(np.median([x["vol_today_ratio"] for x in analyzed])) if analyzed else None
@@ -1067,13 +1174,14 @@ def main() -> None:
     pre_panic_crash_count = sum(1 for x in analyzed if x["is_rpo"] and x["kairi_25"] <= -7.0 and x["vol_20d"] >= x["est_shares"] * CONFIG["DSC_MIN_VOL_MULT"])
     pre_panic_crash_pct = (pre_panic_crash_count / market_universe_count * 100.0) if market_universe_count > 0 else 0.0
 
-    # 業種別の日次ATR(%)平均を毎日自動算出
     sector_atr_groups: dict[str, list[float]] = {}
     for x in analyzed:
         sector_atr_groups.setdefault(x["sector"], []).append(x["atr14_pct"])
-    sector_atr_map: dict[str, float] = {
-        sec: float(np.mean(vals)) for sec, vals in sector_atr_groups.items() if vals
-    }
+    sector_atr_map: dict[str, float] = {sec: float(np.mean(vals)) for sec, vals in sector_atr_groups.items() if vals}
+
+    held_positions, pos_diag_lines = sync_and_diagnose_positions_at_close(tickers, base_td, is_m4_mode)
+    held_codes = {str(p["code"]) for p in held_positions}
+    remaining_slots = max(0, regime["max_slots"] - len(held_positions))
 
     strategy_priority = {"dsc": 1, "ma25": 2, "ma5": 3, "rsi": 4, "squeeze": 5}
     market_dsc_count = 0
@@ -1087,13 +1195,12 @@ def main() -> None:
         )
         if is_dsc_hit:
             market_dsc_count += 1
-        if not ind["is_tradable"]:
+        if not ind["is_tradable"] or str(ind["code"]) in held_codes:
             continue
 
         sec_atr = sector_atr_map.get(ind["sector"], 2.5)
         tp_mult, trig_mult, sec_vol_label = get_sector_vol_multipliers(sec_atr)
         trail_trig_pct = round((trig_mult - 1.0) * 100.0, 1)
-
         tp_limit_sec = round_to_tick(ind["limit_buy"] * tp_mult, mode="ceil")
         tp_direct_sec = round_to_tick(ind["close"] * tp_mult, mode="ceil")
 
@@ -1103,17 +1210,13 @@ def main() -> None:
 
         if ind["sector"] not in excluded_sectors:
             no_overheat = (ind["daily_gain_pct"] < CONFIG["MAX_DAILY_GAIN"]) and (ind["kairi_5"] < CONFIG["MAX_KAIRI_5MA"])
-
             if no_overheat and ind["had_recent_gc"] and ind["macd"] > 0 and ind["macd"] >= ind["macd_prev"] and ind["low"] < ind["ma25"] and ind["close"] >= ind["ma25"] and ind["is_strong_bull"] and ind["is_rebound_bar"] and ind["ma25_slope_5d"] >= -0.1 and ind["ma25"] > ind["ma75"]:
                 cands.append(("ma25", "📈2位:新MA25押し目(指値)", "limit", ind["limit_buy"], tp_limit_sec, ind["sl_limit"], trail_trig_pct, f"出来高:{ind['vol_today_ratio']:.2f}倍"))
-
             min_k5 = min(ind["kairi_5"], ind["kairi_5_prev"])
             if ind["close"] > ind["ma25"] > ind["ma75"] and ind["ma25"] > ind["ma25_prev"] and ind["ma75"] > ind["ma75_prev"] and ind["rsi"] > 42.0 and ind["close"] > ind["open"] and ind["close"] > ind["prev_close"] and ind["is_rebound_bar"] and min_k5 <= -3.0:
                 cands.append(("ma5", "📉3位:MA5乖離押し目(指値)", "limit", ind["limit_buy"], tp_limit_sec, ind["sl_limit"], trail_trig_pct, f"5MA乖離:{min_k5:.1f}%"))
-
             if no_overheat and ind["ma75"] > ind["ma75_prev"] and ind["ma25"] > ind["ma75"] and ind["rsi_prev"] <= 42.0 and ind["rsi"] > ind["rsi_prev"] and ind["drop_from_30d"] >= CONFIG["MAX_DROP_30D_HIGH"] and ind["close"] > ind["open"] and ind["is_rebound_bar"]:
                 cands.append(("rsi", "⚡4位:RSI押し目(成行)", "direct", ind["close"], tp_direct_sec, ind["sl_direct"], trail_trig_pct, f"RSI:{ind['rsi_prev']:.1f}→{ind['rsi']:.1f}"))
-
             if CONFIG.get("ENABLE_SQUEEZE", True) and pd.notna(ind["bb_width_q20"]) and (-50.0 <= ind["drop_from_60d"] <= -15.0) and (ind["bb_width_now"] <= ind["bb_width_q20"]) and (ind["range_contraction_ratio"] <= 0.55) and (-3.0 <= ind["kairi_25"] <= 3.0) and (ind["ma25_slope_5d"] >= -1.5) and (ind["vol_dry_ratio"] <= 0.40) and (ind["macd"] > ind["macd_sig"]) and (0.2 <= ind["dist_to_break_pct"] <= 3.5):
                 cands.append(("squeeze", "📐5位:三角保ち合い(逆指値)", "stop", ind["stop_buy_squeeze"], ind["tp_squeeze"], ind["sl_squeeze"], 2.5, f"ブレイクまで+{ind['dist_to_break_pct']:.1f}%"))
 
@@ -1130,9 +1233,13 @@ def main() -> None:
                 "entry_price": ep, "tp_price": tp_p, "sl_price": sl_p, "rr": rr, "note": note,
                 "trail_trig_pct": t_trig_pct, "sec_vol_label": sec_vol_label,
             })
-
+# ==============================================================================
+# screen.py [Part 12C / 12]
+# 各種除外フィルター・Discord通知出力・メイン起動
+# ==============================================================================
     market_dsc_pct = (market_dsc_count / market_universe_count * 100.0) if market_universe_count > 0 else 0.0
     is_panic_alert = market_dsc_pct >= CONFIG["PANIC_ALERT_PCT"]
+    is_pre_panic_crash = pre_panic_crash_pct >= CONFIG["PRE_PANIC_CRASH_PCT"]
     filtered_hits = [h for h in raw_hits if (h["strategy_key"] == "dsc" and is_panic_alert) or (h["strategy_key"] != "dsc" and not is_pre_panic_crash)]
 
     ear_passed, excluded_earnings, ear_ok_cnt = filter_out_upcoming_earnings(filtered_hits, next_td)
@@ -1145,23 +1252,25 @@ def main() -> None:
     mode_bar_date = Counter(latest_bar_dates).most_common(1)[0][0] if latest_bar_dates else None
     bar_date_str = f"{mode_bar_date.month}/{mode_bar_date.day}" if mode_bar_date else "不明"
     if not nikkei_ok or not topix_ok:
-        health_alerts.append("指数データ(^N225 / 1306.T)の取得に失敗 → yfinance仕様変更・通信障害を確認")
+        health_alerts.append("指数データ(^N225 / 1306.T)の取得に失敗")
     if mode_bar_date is None or mode_bar_date < expected_latest_td:
-        health_alerts.append(f"株価データが古い可能性（取得最新足: {bar_date_str} / 期待営業日: {expected_latest_td.month}/{expected_latest_td.day}）→ API遅延または休場日判定を確認")
+        health_alerts.append(f"株価データが古い可能性（取得最新足: {bar_date_str}）")
     if not regime.get("calendar_ok", True):
-        health_alerts.append("経済指標カレンダー(みんかぶFX/Yahoo)取得失敗 → HTML構造変更の可能性あり")
+        health_alerts.append("経済指標カレンダー取得失敗")
     if len(filtered_hits) >= 3 and ear_ok_cnt == 0:
-        health_alerts.append(f"決算日データの取得が0件（0/{len(filtered_hits)}件）→ yfinance決算仕様変更の可能性あり")
+        health_alerts.append("決算日データの取得が0件")
     if len(exdiv_passed) >= 2 and margin_ok_cnt < (len(exdiv_passed) * 0.5):
-        health_alerts.append(f"Yahoo信用残の取得率が低下（{margin_ok_cnt}/{len(exdiv_passed)}件）→ HTML仕様変更の可能性あり")
+        health_alerts.append(f"Yahoo信用残の取得率が低下（{margin_ok_cnt}/{len(exdiv_passed)}件）")
 
     lines = [
         f"📊 **日本株スイングスクリーニング（業種ボラ別TP最適化・完成版）** `{date_str}` → 翌営業日 `{next_str}` 向け",
         f"・{nikkei_msg}",
         f"・{topix_exit_msg}",
-        f"・相場判定: **{regime['reason']}**（推奨同時保有上限: **{regime['max_slots']}銘柄** / 予算上限: **{CONFIG['MAX_BUDGET']//10000:,}万円** [{budget_src}]）",
-        f"・全市場急落率: 暴落警戒 **{pre_panic_crash_pct:.2f}%** ({pre_panic_crash_count}/{market_universe_count}社, 閾値{CONFIG['PRE_PANIC_CRASH_PCT']:.1f}%)｜セリクラ **{market_dsc_pct:.2f}%** ({market_dsc_count}/{market_universe_count}社, 閾値{CONFIG['PANIC_ALERT_PCT']:.1f}%)",
+        f"・相場判定: **{regime['reason']}**（推奨同時保有上限: **{regime['max_slots']}銘柄** / 残り新規枠: **{remaining_slots}枠** / 予算: **{CONFIG['MAX_BUDGET']//10000:,}万円** [{budget_src}]）",
+        f"・全市場急落率: 暴落警戒 **{pre_panic_crash_pct:.2f}%** ({pre_panic_crash_count}/{market_universe_count}社)｜セリクラ **{market_dsc_pct:.2f}%** ({market_dsc_count}/{market_universe_count}社)",
     ]
+    if pos_diag_lines:
+        lines.extend(pos_diag_lines)
     if health_alerts:
         lines.append("🚨 **【要システム点検】外部データ取得・鮮度アラート**")
         for ha in health_alerts:
@@ -1170,9 +1279,9 @@ def main() -> None:
         lines.append(f"・取得データ点検: ✅ 全ソース最新・正常（株価基準日: `{bar_date_str}` / 決算取得: `{ear_ok_cnt}/{len(filtered_hits)}件` / 信用残取得: `{margin_ok_cnt}/{len(exdiv_passed)}件`）")
 
     if is_panic_alert:
-        lines.append(f"\n🚨 **セリクラ警報発令中**（全市場 {market_dsc_pct:.2f}% / {market_dsc_count}社）：ディープセリクラ成行買い解禁！")
+        lines.append(f"\n🚨 **セリクラ警報発令中**（全市場 {market_dsc_pct:.2f}%）：ディープセリクラ成行買い解禁！")
     elif is_pre_panic_crash:
-        lines.append(f"\n⚠️ **暴落警戒モード**（全市場 {pre_panic_crash_pct:.2f}% / {pre_panic_crash_count}社）：2〜5位の新規エントリー見送り中")
+        lines.append(f"\n⚠️ **暴落警戒モード**（全市場 {pre_panic_crash_pct:.2f}%）：2〜5位の新規エントリー見送り中")
     if excluded_earnings:
         lines.append(f"🗓️ 決算直前除外（{CONFIG['EXCLUDE_EARNINGS_DAYS']}日以内）: " + ", ".join(f"{e['code']}{e['name']}({e['earnings_date']})" for e in excluded_earnings))
     if excluded_ex_div:
@@ -1180,17 +1289,23 @@ def main() -> None:
     if excluded_margin:
         lines.append(f"⚖️ 信用買残過多除外（{CONFIG['MAX_DAYS_TO_COVER']:.1f}日超）: " + ", ".join(f"{m['code']}{m['name']}({m['days_to_cover']:.1f}日)" for m in excluded_margin))
 
-    lines.append(f"\n🎯 **抽出結果: {len(final_hits)}銘柄**（自動除外フィルター通過済み / 推奨上限: **{regime['max_slots']}枠**）")
-    if not final_hits:
+    lines.append(f"\n🎯 **抽出結果: {len(final_hits)}銘柄**（残り新規枠: **{remaining_slots}枠**）")
+    if remaining_slots == 0:
+        lines.append("🛑 **新規買いなし**（保有銘柄数が推奨上限に達しているため、新規エントリーは見送りです）")
+        send_discord(lines)
+        send_no_new_buy_to_table_channel()
+    elif not final_hits:
         lines.append("・本日の条件合致銘柄はありません（無理なエントリーは見送り推奨）")
+        send_discord(lines)
     else:
         for idx, it in enumerate(final_hits, 1):
             dtc_part = f"｜信用買残/出来高: {it['days_to_cover']:.1f}日" + (f" / 前週比{it['buy_change_pct']:+.1f}%" if it["buy_change_pct"] is not None else "") if it["days_to_cover"] is not None else ""
             lines.append(f"\n**{idx}. [{it['code']}] {it['name']}**（{it['sector']}）｜{it['strategy_label']}\n前日終値: **{fmt_price(it['close'])}円** ({it['daily_gain_pct']:+.1f}%)｜RSI: {it['rsi']:.1f}{dtc_part}｜{it['note']}\n{build_trade_guide(it, day5_td, day10_td, is_m4_mode)}")
+        send_discord(lines)
+        send_discord_table_image(final_hits, date_str, next_str, day5_td, day10_td, is_m4_mode, remaining_slots, has_health_alert=bool(health_alerts))
 
-    send_discord(lines)
-    send_discord_table_image(final_hits, date_str, next_str, day5_td, day10_td, is_m4_mode, regime["max_slots"], has_health_alert=bool(health_alerts))
-    print(f"[{date_str}] スクリーニング完了: {len(final_hits)}件通知 (点検アラート: {len(health_alerts)}件)")
+    print(f"[{date_str}] スクリーニング完了: {len(final_hits)}件通知 (残り枠: {remaining_slots})")
 
 if __name__ == "__main__":
     main()
+
