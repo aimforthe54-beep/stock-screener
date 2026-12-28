@@ -49,8 +49,7 @@ def check_discord_manual_override(state: dict) -> str | None:
     if not BOT_TOKEN or not FX_CHANNEL_ID:
         return None
     try:
-        api_base = "https://" + "https://discord.com"
-        url = f"{api_base}/channels/{FX_CHANNEL_ID}/messages?limit=15"
+        url = f"https://discord.com{FX_CHANNEL_ID}/messages?limit=15"
         res = requests.get(url, headers={"Authorization": f"Bot {BOT_TOKEN}"}, timeout=15)
         res.raise_for_status()
         msgs = list(reversed(res.json()))
@@ -78,10 +77,9 @@ def check_discord_manual_override(state: dict) -> str | None:
         return None
 
 def check_breaking_news() -> str | None:
-    gnews_host = "https://" + "https://google.com"
     rss_urls = [
-        f"{gnews_host}/search?q=%E7%82%BA%E6%9B%BF%E4%BB%8B%E5%85%A5+OR+%E7%B7%8A%E6%80%A5%E4%BC%9A%E5%90%88+OR+%E8%BB%8D%E4%BA%8B%E6%94%BB%E6%92%83+when:1h&hl=ja&gl=JP&ceid=JP:ja",
-        f"{gnews_host}/search?q=%22currency+intervention%22+OR+%22emergency+rate%22+OR+%22military+strike%22+when:1h&hl=en-US&gl=US&ceid=US:en",
+        "https://google.com",
+        "https://google.com",
     ]
     for url in rss_urls:
         try:
@@ -97,8 +95,7 @@ def check_breaking_news() -> str | None:
 
 def check_upcoming_economic_event(now_utc: datetime.datetime) -> str | None:
     try:
-        cal_url = "https://" + "nfs.faireconomy.media/ff_calendar_thisweek.json"
-        res = requests.get(cal_url, timeout=12)
+        res = requests.get("https://faireconomy.media", timeout=12)
         for ev in res.json():
             if ev.get("impact") != "High":
                 continue
