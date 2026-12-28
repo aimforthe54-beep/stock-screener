@@ -1058,114 +1058,112 @@ def main() -> None:
             print(f"[Warn] チャンク取得エラー: {e}")
         time.sleep(0.6)
 
-
 # ==============================================================================
 # screen.py [Part 12A / 12]
-# 保有銘柄の同期・確定終値診断関数
+# 保有銘柄の同期・確定終値診断関数（main内ローカル関数）
 # ==============================================================================
-def sync_and_diagnose_positions_at_close(
-    tickers_map: dict[str, tuple[str, str]],
-    base_td: datetime.date,
-    is_m4_mode: bool,
-) -> tuple[list[dict[str, Any]], list[str]]:
-    state: dict[str, Any] = {"last_message_id": None, "positions": []}
-    if os.path.exists(POSITION_STATE_FILE):
-        try:
-            with open(POSITION_STATE_FILE, "r", encoding="utf-8") as f:
-                loaded = json.load(f)
-                if isinstance(loaded, dict) and "positions" in loaded:
-                    state = loaded
-        except Exception:
-            pass
+    def sync_and_diagnose_positions_at_close(
+        tickers_map: dict[str, tuple[str, str]],
+        base_td: datetime.date,
+        is_m4_mode: bool,
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        state: dict[str, Any] = {"last_message_id": None, "positions": []}
+        if os.path.exists(POSITION_STATE_FILE):
+            try:
+                with open(POSITION_STATE_FILE, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                    if isinstance(loaded, dict) and "positions" in loaded:
+                        state = loaded
+            except Exception:
+                pass
 
-    if BOT_TOKEN and POSITION_INPUT_CHANNEL_ID:
-        try:
-            host = "discord.com"
-            url = f"https://{host}/api/v10/channels/{POSITION_INPUT_CHANNEL_ID}/messages?limit=30"
-            res = requests.get(url, headers={"Authorization": f"Bot {BOT_TOKEN}"}, timeout=15)
-            res.raise_for_status()
-            msgs = list(reversed(res.json()))
-            last_id = state.get("last_message_id")
-            positions = state.get("positions", [])
-            started = last_id is None
-            for msg in msgs:
-                mid = str(msg.get("id", ""))
-                if not started:
-                    if mid == str(last_id):
-                        started = True
-                    continue
-                if msg.get("author", {}).get("bot"):
+        if BOT_TOKEN and POSITION_INPUT_CHANNEL_ID:
+            try:
+                host = "discord.com"
+                url = f"https://{host}/api/v10/channels/{POSITION_INPUT_CHANNEL_ID}/messages?limit=30"
+                res = requests.get(url, headers={"Authorization": f"Bot {BOT_TOKEN}"}, timeout=15)
+                res.raise_for_status()
+                msgs = list(reversed(res.json()))
+                last_id = state.get("last_message_id")
+                positions = state.get("positions", [])
+                started = last_id is None
+                for msg in msgs:
+                    mid = str(msg.get("id", ""))
+                    if not started:
+                        if mid == str(last_id):
+                            started = True
+                        continue
+                    if msg.get("author", {}).get("bot"):
+                        state["last_message_id"] = mid
+                        continue
+                    for line in msg.get("content", "").splitlines():
+                        ls = line.strip()
+                        if not ls:
+                            continue
+                        if any(w in ls for w in ("全売却", "全部売却", "リセット", "ノーポジ")):
+                            positions = []
+                            continue
+                        m_sell = re.search(r"(\d{4})\D{0,10}(?:売|決済|利確|損切|手仕舞|撤退)", ls)
+                        if m_sell:
+                            positions = [p for p in positions if str(p.get("code")) != m_sell.group(1)]
+                            continue
+                        m_buy = re.search(r"(\d{4})\D{1,12}?(\d+(?:\.\d+)?)", ls)
+                        if m_buy and float(m_buy.group(2)) >= 10.0:
+                            c_add = m_buy.group(1)
+                            name, sec = tickers_map.get(f"{c_add}.T", ("", "その他"))
+                            low_s = ls.lower()
+                            st_h = "dsc" if any(k in low_s for k in ("dsc", "セリクラ", "1位")) else ("squeeze" if any(k in low_s for k in ("保ち合い", "squeeze", "5位")) else ("ma5" if any(k in low_s for k in ("ma5", "5ma", "3位")) else "rsi"))
+                            positions = [p for p in positions if str(p.get("code")) != c_add]
+                            positions.append({
+                                "code": c_add, "ticker": f"{c_add}.T", "name": name,
+                                "sector": sec, "buy_price": float(m_buy.group(2)),
+                                "buy_date": base_td.isoformat(), "strategy": st_h,
+                            })
                     state["last_message_id"] = mid
-                    continue
-                for line in msg.get("content", "").splitlines():
-                    ls = line.strip()
-                    if not ls:
-                        continue
-                    if any(w in ls for w in ("全売却", "全部売却", "リセット", "ノーポジ")):
-                        positions = []
-                        continue
-                    m_sell = re.search(r"(\d{4})\D{0,10}(?:売|決済|利確|損切|手仕舞|撤退)", ls)
-                    if m_sell:
-                        positions = [p for p in positions if str(p.get("code")) != m_sell.group(1)]
-                        continue
-                    m_buy = re.search(r"(\d{4})\D{1,12}?(\d+(?:\.\d+)?)", ls)
-                    if m_buy and float(m_buy.group(2)) >= 10.0:
-                        c_add = m_buy.group(1)
-                        name, sec = tickers_map.get(f"{c_add}.T", ("", "その他"))
-                        low_s = ls.lower()
-                        st_h = "dsc" if any(k in low_s for k in ("dsc", "セリクラ", "1位")) else ("squeeze" if any(k in low_s for k in ("保ち合い", "squeeze", "5位")) else ("ma5" if any(k in low_s for k in ("ma5", "5ma", "3位")) else "rsi"))
-                        positions = [p for p in positions if str(p.get("code")) != c_add]
-                        positions.append({
-                            "code": c_add, "ticker": f"{c_add}.T", "name": name,
-                            "sector": sec, "buy_price": float(m_buy.group(2)),
-                            "buy_date": base_td.isoformat(), "strategy": st_h,
-                        })
-                state["last_message_id"] = mid
-            state["positions"] = positions
-            with open(POSITION_STATE_FILE, "w", encoding="utf-8") as f:
-                json.dump(state, f, ensure_ascii=False, indent=2)
-        except Exception as e:
-            print(f"[Warn] 18:00保有同期スキップ: {e}")
+                state["positions"] = positions
+                with open(POSITION_STATE_FILE, "w", encoding="utf-8") as f:
+                    json.dump(state, f, ensure_ascii=False, indent=2)
+            except Exception as e:
+                print(f"[Warn] 18:00保有同期スキップ: {e}")
 
-    held = state.get("positions", [])
-    if not held:
-        return [], []
+        held = state.get("positions", [])
+        if not held:
+            return [], []
 
-    diag_lines = [f"\n💼 **保有銘柄の確定終値診断（現在 {len(held)}銘柄保有中）**"]
-    for p in held:
-        code = str(p["code"])
-        tk = f"{code}.T"
-        name, _ = tickers_map.get(tk, (p.get("name", ""), p.get("sector", "その他")))
-        buy_p = float(p["buy_price"])
-        try:
-            b_dt = datetime.date.fromisoformat(str(p["buy_date"]))
-        except Exception:
-            b_dt = base_td
-        days = 0
-        cur = b_dt
-        while cur <= base_td:
-            if not is_market_holiday(cur):
-                days += 1
-            cur += datetime.timedelta(days=1)
+        diag_lines = [f"\n💼 **保有銘柄の確定終値診断（現在 {len(held)}銘柄保有中）**"]
+        for p in held:
+            code = str(p["code"])
+            tk = f"{code}.T"
+            name, _ = tickers_map.get(tk, (p.get("name", ""), p.get("sector", "その他")))
+            buy_p = float(p["buy_price"])
+            try:
+                b_dt = datetime.date.fromisoformat(str(p["buy_date"]))
+            except Exception:
+                b_dt = base_td
+            days = 0
+            cur = b_dt
+            while cur <= base_td:
+                if not is_market_holiday(cur):
+                    days += 1
+                cur += datetime.timedelta(days=1)
 
-        try:
-            raw = yf.download(tk, period="5d", progress=False)
-            df_q = normalize_ohlcv_df(raw)
-            close_p = float(df_q["Close"].iloc[-1]) if df_q is not None else None
-        except Exception:
-            close_p = None
+            try:
+                raw = yf.download(tk, period="5d", progress=False)
+                df_q = normalize_ohlcv_df(raw)
+                close_p = float(df_q["Close"].iloc[-1]) if df_q is not None else None
+            except Exception:
+                close_p = None
 
-        pnl_s = f"{((close_p - buy_p) / buy_p * 100):+.2f}%" if close_p else "取得不可"
-        c_s = f"{fmt_price(close_p)}円" if close_p else "-"
-        note = ""
-        if days >= 10:
-            note = " → 🚨**10営業日目満期（翌営業日寄付で手仕舞い推奨）**"
-        elif days == 5 and is_m4_mode and p.get("strategy") != "dsc" and close_p and close_p < round_to_tick(buy_p * 1.005, mode="ceil"):
-            note = " → ⚠️**5営業日目+0.5%未満（翌営業日寄付で資金効率撤退推奨）**"
-        diag_lines.append(f"・**[{code}] {name}**（{days}営業日目）買値 {fmt_price(buy_p)}円 → 確定終値 **{c_s}** ({pnl_s}){note}")
+            pnl_s = f"{((close_p - buy_p) / buy_p * 100):+.2f}%" if close_p else "取得不可"
+            c_s = f"{fmt_price(close_p)}円" if close_p else "-"
+            note = ""
+            if days >= 10:
+                note = " → 🚨**10営業日目満期（翌営業日寄付で手仕舞い推奨）**"
+            elif days == 5 and is_m4_mode and p.get("strategy") != "dsc" and close_p and close_p < round_to_tick(buy_p * 1.005, mode="ceil"):
+                note = " → ⚠️**5営業日目+0.5%未満（翌営業日寄付で資金効率撤退推奨）**"
+            diag_lines.append(f"・**[{code}] {name}**（{days}営業日目）買値 {fmt_price(buy_p)}円 → 確定終値 **{c_s}** ({pnl_s}){note}")
 
-    return held, diag_lines
-
+        return held, diag_lines
 
 # ==============================================================================
 # screen.py [Part 12B / 12]
