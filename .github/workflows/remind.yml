@@ -22,12 +22,13 @@ jobs:
 
       - name: Install dependencies
         run: |
-          pip install requests yfinance pandas
+          pip install requests yfinance pandas beautifulsoup4 openpyxl xlrd
 
       - name: Run position reminder
         env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
-          DISCORD_CHANNEL_ID: ${{ secrets.DISCORD_CHANNEL_ID }}
+          DISCORD_POSITION_CHANNEL_ID: ${{ secrets.DISCORD_CHANNEL_ID }}
         run: |
           python remind_positions.py
 
@@ -36,4 +37,4 @@ jobs:
           git config --local user.email "actions@github.com"
           git config --local user.name "github-actions[bot]"
           git add positions.json
-          git diff --quiet && git diff --staged --quiet || (git commit -m "Update positions.json" && git push)
+          git diff --quiet && git diff --staged --quiet || (git commit -m "Update positions.json [skip ci]" && git push)
