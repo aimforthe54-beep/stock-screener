@@ -1,6 +1,6 @@
 # ==============================================================================
-# backtest_fx_v9.py [Part 1 / 4]
-# FX V9：元MQ4ロジックの時間足拡張（1時間足 H1 / 4時間足 H4・過去730日検証）
+# backtest_fx_v10.py [Part 1 / 3]
+# FX V10 最終仕上げ：通貨ペア別成績分解 ＋ 暴れ通貨除外 ＋ 安全固定ロット最適化
 # ==============================================================================
 import datetime
 import logging
@@ -26,19 +26,22 @@ import yfinance as yf
 
 logging.getLogger("yfinance").setLevel(logging.CRITICAL)
 
-FX_V9_CONFIG = {
+FX_V10_CONFIG = {
     "INITIAL_CAPITAL": 1_000_000,       # 初期資金 100万円
     "PERIOD_1H": "730d",                # 過去730日（約2年間）
     "INTERVAL_1H": "1h",
-    "BB_PERIOD": 21,                    # 元MQ4: BBKikan = 21
-    "BB_STD": 3.0,                      # 元MQ4: ±3σ
-    "REENTRY_BARS": 4,                  # 決済後4本待機
-    "OUT_PNG": "backtest_fx_v9.png",
+    "BB_PERIOD": 21,
+    "BB_STD": 3.0,
+    "REENTRY_BARS": 4,
+    "SPACE_PIPS": 85.0,                 # V9優勝パラメータ: 85pips
+    "SL_PIPS": 250.0,                   # V9優勝パラメータ: 250pips
+    "TP1_PIPS": 60.0,                   # V9優勝パラメータ: 60pips
+    "OUT_PNG": "backtest_fx_v10.png",
 }
 
 WEBHOOK_URL = os.environ.get("DISCORD_FX_WEBHOOK_URL", "").strip()
 
-FX_PAIRS_V9: dict[str, tuple[str, float, float, float]] = {
+FX_PAIRS_V10: dict[str, tuple[str, float, float, float]] = {
     "USDJPY=X": ("USD/JPY", 0.5, 0.01,   10.0),
     "EURUSD=X": ("EUR/USD", 0.5, 0.0001, 15.0),
     "GBPUSD=X": ("GBP/USD", 0.8, 0.0001, 15.0),
@@ -47,17 +50,19 @@ FX_PAIRS_V9: dict[str, tuple[str, float, float, float]] = {
     "AUDJPY=X": ("AUD/JPY", 1.0, 0.01,   10.0),
 }
 
-V9_KEYS = ("H1_ORIG50", "H1_SWING85", "H4_SWING130", "H1_DD25_COMPOUND")
-V9_PLANS: dict[str, dict[str, Any]] = {
-    "H1_ORIG50":        {"tf": "1h", "space": 50.0,  "sl": 150.0, "tp1": 35.0, "dd_risk": 0.0,  "label": "Plan1: 1時間足×元幅50pips/SL150（固定0.01）",      "short": "P1: H1 (50/150)"},
-    "H1_SWING85":       {"tf": "1h", "space": 85.0,  "sl": 250.0, "tp1": 60.0, "dd_risk": 0.0,  "label": "Plan2: 1時間足×スイング幅85pips/SL250（固定0.01）", "short": "P2: H1 (85/250)"},
-    "H4_SWING130":      {"tf": "4h", "space": 130.0, "sl": 380.0, "tp1": 90.0, "dd_risk": 0.0,  "label": "Plan3: 4時間足×大波幅130pips/SL380（固定0.01）",    "short": "P3: H4 (130/380)"},
-    "H1_DD25_COMPOUND": {"tf": "1h", "space": 85.0,  "sl": 250.0, "tp1": 60.0, "dd_risk": 0.25, "label": "Plan4: 1時間足×許容DD25%逆算・複利ロット運用",      "short": "P4: H1 DD25% Compound"},
+STABLE_4_PAIRS = {"USDJPY=X", "EURUSD=X", "GBPUSD=X", "EURJPY=X"}
+
+V10_KEYS = ("ALL6_BASE", "STABLE4", "STABLE4_GUARD", "STABLE4_SAFE_LOT")
+V10_PLANS: dict[str, dict[str, Any]] = {
+    "ALL6_BASE":        {"pairs": set(FX_PAIRS_V10.keys()), "guard": False, "lot_mult": 1.0, "label": "Plan1: V9優勝モデル（全6通貨・0.01固定）",         "short": "P1: All 6 (0.01)"},
+    "STABLE4":          {"pairs": STABLE_4_PAIRS,           "guard": False, "lot_mult": 1.0, "label": "Plan2: 暴れ通貨除外（主要4通貨・0.01固定）",        "short": "P2: Stable 4 (0.01)"},
+    "STABLE4_GUARD":    {"pairs": STABLE_4_PAIRS,           "guard": True,  "lot_mult": 1.0, "label": "Plan3: 主要4通貨＋NY指標＆週末ガード（0.01固定）",  "short": "P3: Stable 4 + Guard"},
+    "STABLE4_SAFE_LOT": {"pairs": STABLE_4_PAIRS,           "guard": True,  "lot_mult": 1.5, "label": "Plan4: Plan3＋安全固定ロット1.5倍（MDD15%以内設計）", "short": "P4: Safe Lot (1.5x)"},
 }
 
 # ==============================================================================
-# backtest_fx_v9.py [Part 2 / 4]
-# 1時間足(H1)・4時間足(H4)データ生成＆インジケーター計算
+# backtest_fx_v10.py [Part 2 / 3]
+# データ取得・1時間足シミュレーション（通貨別集計対応）
 # ==============================================================================
 def normalize_ohlc_df(raw_df: pd.DataFrame) -> pd.DataFrame | None:
     if raw_df is None or raw_df.empty:
@@ -86,58 +91,43 @@ def normalize_ohlc_df(raw_df: pd.DataFrame) -> pd.DataFrame | None:
     df = df.dropna(subset=required)
     return df if not df.empty else None
 
-def add_mq4_indicators(df: pd.DataFrame) -> pd.DataFrame:
-    out = df.copy()
-    c = out["Close"]
-    bb_k = FX_V9_CONFIG["BB_PERIOD"]
-    bb_s = FX_V9_CONFIG["BB_STD"]
-
-    ma21 = c.rolling(bb_k).mean()
-    std21 = c.rolling(bb_k).std(ddof=0)
-    out["BB3_UP"] = ma21 + std21 * bb_s
-    out["BB3_LO"] = ma21 - std21 * bb_s
-    out["MACD"] = c.ewm(span=12, adjust=False).mean() - c.ewm(span=26, adjust=False).mean()
-    return out
-
-def fetch_h1_and_h4_data() -> tuple[dict[str, pd.DataFrame], dict[str, pd.DataFrame]]:
+def fetch_h1_data() -> dict[str, pd.DataFrame]:
     h1_map: dict[str, pd.DataFrame] = {}
-    h4_map: dict[str, pd.DataFrame] = {}
+    bb_k, bb_s = FX_V10_CONFIG["BB_PERIOD"], FX_V10_CONFIG["BB_STD"]
 
-    for tk in FX_PAIRS_V9:
+    for tk in FX_PAIRS_V10:
         try:
-            raw = yf.download(tk, period=FX_V9_CONFIG["PERIOD_1H"], interval=FX_V9_CONFIG["INTERVAL_1H"], progress=False)
-            df_1h = normalize_ohlc_df(raw)
-            if df_1h is not None and len(df_1h) >= 200:
-                df_1h.index = df_1h.index.tz_localize("UTC").tz_convert("Asia/Tokyo") if df_1h.index.tz is None else df_1h.index.tz_convert("Asia/Tokyo")
-                h1_map[tk] = add_mq4_indicators(df_1h)
-
-                df_4h = df_1h.resample("4h").agg({"Open": "first", "High": "max", "Low": "min", "Close": "last"}).dropna()
-                if len(df_4h) >= 100:
-                    h4_map[tk] = add_mq4_indicators(df_4h)
+            raw = yf.download(tk, period=FX_V10_CONFIG["PERIOD_1H"], interval=FX_V10_CONFIG["INTERVAL_1H"], progress=False)
+            df = normalize_ohlc_df(raw)
+            if df is not None and len(df) >= 200:
+                df.index = df.index.tz_localize("UTC").tz_convert("Asia/Tokyo") if df.index.tz is None else df.index.tz_convert("Asia/Tokyo")
+                c = df["Close"]
+                ma21 = c.rolling(bb_k).mean()
+                std21 = c.rolling(bb_k).std(ddof=0)
+                df["BB3_UP"] = ma21 + std21 * bb_s
+                df["BB3_LO"] = ma21 - std21 * bb_s
+                df["MACD"] = c.ewm(span=12, adjust=False).mean() - c.ewm(span=26, adjust=False).mean()
+                h1_map[tk] = df
         except Exception as e:
             print(f"[Warn] {tk} 取得失敗: {e}")
 
-    return h1_map, h4_map
+    return h1_map
 
-# ==============================================================================
-# backtest_fx_v9.py [Part 3 / 4]
-# 時間足拡張版 MQ4エンジン（1H / 4H 対応）
-# ==============================================================================
-def simulate_mq4_timeframe(
+def simulate_pair_v10(
     ticker: str,
     df: pd.DataFrame,
-    space_pips: float,
-    sl_pips: float,
-    tp1_pips: float,
+    time_guard: bool,
 ) -> list[dict[str, Any]]:
-    pair_name, spread_pips, pip_size, yen_per_pip_001 = FX_PAIRS_V9[ticker]
+    pair_name, spread_pips, pip_size, yen_per_pip_001 = FX_PAIRS_V10[ticker]
     spread_px = spread_pips * pip_size
+    space_pips = FX_V10_CONFIG["SPACE_PIPS"]
+    sl_pips = FX_V10_CONFIG["SL_PIPS"]
+    tp1_pips = FX_V10_CONFIG["TP1_PIPS"]
     space_px = space_pips * pip_size
     lot_mult = 2.0
     max_pos = 8
     mini_profit_pos = 6
 
-    # ナンピン幅比率に応じて目標利益も比例スケーリング（基準50pips比）
     scale_ratio = space_pips / 50.0
     nanpin_profit_yen = 1000.0 * scale_ratio
     mini_profit_yen = 100.0 * scale_ratio
@@ -148,20 +138,21 @@ def simulate_mq4_timeframe(
     }
     closed_trades: list[dict[str, Any]] = []
 
-    closes = df["Close"].values
-    opens = df["Open"].values
-    highs = df["High"].values
-    lows = df["Low"].values
-    bb_up = df["BB3_UP"].values
-    bb_lo = df["BB3_LO"].values
-    macds = df["MACD"].values
+    closes, opens, highs, lows = df["Close"].values, df["Open"].values, df["High"].values, df["Low"].values
+    bb_up, bb_lo, macds = df["BB3_UP"].values, df["BB3_LO"].values, df["MACD"].values
     times = df.index
 
     for i in range(30, len(df)):
         if pd.isna(bb_up[i]):
             continue
-
         ts = times[i]
+        is_danger = time_guard and (
+            (ts.weekday() == 4 and ts.hour >= 21)
+            or (ts.weekday() == 0 and ts.hour < 8)
+            or (21 <= ts.hour <= 23)
+            or (ts.hour == 6)
+        )
+
         for side in ("BUY", "SELL"):
             st = sides_state[side]
             pos_list: list[tuple[float, float]] = st["positions"]
@@ -171,116 +162,72 @@ def simulate_mq4_timeframe(
                 cnt = len(pos_list)
 
                 if side == "BUY":
-                    worst_px = lows[i] - spread_px
-                    best_px = highs[i] - spread_px
+                    worst_px, best_px = lows[i] - spread_px, highs[i] - spread_px
                     pnl_worst = sum((worst_px - ep) / pip_size * yen_per_pip_001 * l for ep, l in pos_list)
                     pnl_best = sum((best_px - ep) / pip_size * yen_per_pip_001 * l for ep, l in pos_list)
                 else:
-                    worst_px = highs[i] + spread_px
-                    best_px = lows[i] + spread_px
+                    worst_px, best_px = highs[i] + spread_px, lows[i] + spread_px
                     pnl_worst = sum((ep - worst_px) / pip_size * yen_per_pip_001 * l for ep, l in pos_list)
                     pnl_best = sum((ep - best_px) / pip_size * yen_per_pip_001 * l for ep, l in pos_list)
 
-                # 1. 最大損切り判定
                 max_loss_yen = -(sl_pips * tot_lots * yen_per_pip_001)
                 if pnl_worst <= max_loss_yen:
-                    closed_trades.append({
-                        "ticker": ticker, "pair": pair_name, "side": side,
-                        "exit_time": ts, "pnl_yen_001": max_loss_yen,
-                        "worst_loss_001": abs(max_loss_yen), "legs": cnt, "reason": "SL",
-                    })
-                    st["positions"] = []
-                    st["last_exit_idx"] = i
+                    closed_trades.append({"ticker": ticker, "pair": pair_name, "side": side, "exit_time": ts, "pnl_yen": max_loss_yen, "legs": cnt, "reason": "SL"})
+                    st["positions"], st["last_exit_idx"] = [], i
                     continue
 
-                # 2. 利確判定
-                if cnt == 1:
-                    target_yen = tp1_pips * tot_lots * yen_per_pip_001
-                else:
-                    unit_t = nanpin_profit_yen if cnt < mini_profit_pos else mini_profit_yen
-                    target_yen = unit_t * cnt
-
+                target_yen = (tp1_pips * tot_lots * yen_per_pip_001) if cnt == 1 else ((nanpin_profit_yen if cnt < mini_profit_pos else mini_profit_yen) * cnt)
                 if pnl_best >= target_yen:
-                    worst_8_loss = sl_pips * 255.0 * yen_per_pip_001
-                    closed_trades.append({
-                        "ticker": ticker, "pair": pair_name, "side": side,
-                        "exit_time": ts, "pnl_yen_001": target_yen,
-                        "worst_loss_001": worst_8_loss, "legs": cnt, "reason": "TP",
-                    })
-                    st["positions"] = []
-                    st["last_exit_idx"] = i
+                    closed_trades.append({"ticker": ticker, "pair": pair_name, "side": side, "exit_time": ts, "pnl_yen": target_yen, "legs": cnt, "reason": "TP"})
+                    st["positions"], st["last_exit_idx"] = [], i
                     continue
 
-                # 3. 追加ナンピン判定
-                if cnt < max_pos:
+                if cnt < max_pos and not is_danger:
                     if side == "BUY":
-                        lowest_ep = min(ep for ep, _ in pos_list)
-                        last_lot = pos_list[-1][1]
+                        lowest_ep, last_lot = min(ep for ep, _ in pos_list), pos_list[-1][1]
                         if lows[i] <= lowest_ep - space_px:
-                            fill_ep = min(opens[i], lowest_ep - space_px) + spread_px
-                            pos_list.append((fill_ep, round(last_lot * lot_mult, 2)))
+                            pos_list.append((min(opens[i], lowest_ep - space_px) + spread_px, round(last_lot * lot_mult, 2)))
                     else:
-                        highest_ep = max(ep for ep, _ in pos_list)
-                        last_lot = pos_list[-1][1]
+                        highest_ep, last_lot = max(ep for ep, _ in pos_list), pos_list[-1][1]
                         if highs[i] >= highest_ep + space_px:
-                            fill_ep = max(opens[i], highest_ep + space_px) - spread_px
-                            pos_list.append((fill_ep, round(last_lot * lot_mult, 2)))
+                            pos_list.append((max(opens[i], highest_ep + space_px) - spread_px, round(last_lot * lot_mult, 2)))
 
-            # 4. 新規エントリー判定（元MQ4: ±3σ突破 ＋ MACD8本連続フィルター）
-            if not pos_list and (i - st["last_exit_idx"] > FX_V9_CONFIG["REENTRY_BARS"]):
+            if not pos_list and not is_danger and (i - st["last_exit_idx"] > FX_V10_CONFIG["REENTRY_BARS"]):
                 if side == "BUY":
-                    macd_minus_cnt = sum(1 for a in range(1, 9) if macds[i - a] < 0)
-                    if macd_minus_cnt < 8 and lows[i] < bb_lo[i]:
-                        fill_ep = min(opens[i], bb_lo[i]) + spread_px
-                        pos_list.append((fill_ep, 1.0))
+                    if sum(1 for a in range(1, 9) if macds[i - a] < 0) < 8 and lows[i] < bb_lo[i]:
+                        pos_list.append((min(opens[i], bb_lo[i]) + spread_px, 1.0))
                 else:
-                    macd_plus_cnt = sum(1 for a in range(1, 9) if macds[i - a] > 0)
-                    if macd_plus_cnt < 8 and highs[i] > bb_up[i]:
-                        fill_ep = max(opens[i], bb_up[i]) - spread_px
-                        pos_list.append((fill_ep, 1.0))
+                    if sum(1 for a in range(1, 9) if macds[i - a] > 0) < 8 and highs[i] > bb_up[i]:
+                        pos_list.append((max(opens[i], bb_up[i]) - spread_px, 1.0))
 
         if i == len(df) - 1:
             for side in ("BUY", "SELL"):
                 pos_list = sides_state[side]["positions"]
                 if pos_list:
                     c_end = closes[i]
-                    pnl_end = sum(
-                        (((c_end - spread_px) - ep) if side == "BUY" else (ep - (c_end + spread_px))) / pip_size * yen_per_pip_001 * l
-                        for ep, l in pos_list
-                    )
-                    worst_8_loss = sl_pips * 255.0 * yen_per_pip_001
-                    closed_trades.append({
-                        "ticker": ticker, "pair": pair_name, "side": side,
-                        "exit_time": ts, "pnl_yen_001": pnl_end,
-                        "worst_loss_001": worst_8_loss, "legs": len(pos_list), "reason": "END",
-                    })
+                    pnl_end = sum((((c_end - spread_px) - ep) if side == "BUY" else (ep - (c_end + spread_px))) / pip_size * yen_per_pip_001 * l for ep, l in pos_list)
+                    closed_trades.append({"ticker": ticker, "pair": pair_name, "side": side, "exit_time": ts, "pnl_yen": pnl_end, "legs": len(pos_list), "reason": "END"})
                     sides_state[side]["positions"] = []
 
     return closed_trades
 
+
 # ==============================================================================
-# backtest_fx_v9.py [Part 4 / 4]
-# 730日長期ポートフォリオ集計（固定ロット vs 許容DD25%複利ロット）・Discord送信
+# backtest_fx_v10.py [Part 3 / 3]
+# 通貨別内訳・4パターン比較集計・Discord通知・メイン実行
 # ==============================================================================
-def aggregate_v9_portfolio(all_trades: list[dict[str, Any]], dd_risk: float) -> dict[str, Any]:
-    if not all_trades:
+def aggregate_v10(trades: list[dict[str, Any]], lot_mult: float) -> dict[str, Any]:
+    if not trades:
         return {}
-    sorted_t = sorted(all_trades, key=lambda x: x["exit_time"])
-    equity = float(FX_V9_CONFIG["INITIAL_CAPITAL"])
+    sorted_t = sorted(trades, key=lambda x: x["exit_time"])
+    equity = float(FX_V10_CONFIG["INITIAL_CAPITAL"])
     peak_eq = equity
     max_dd = 0.0
     history: list[dict[str, Any]] = []
     pnls: list[float] = []
 
     for t in sorted_t:
-        if dd_risk > 0 and t["worst_loss_001"] > 0:
-            # 最大許容DD率（例: 25%）から初回ロット倍率（0.01lot単位）を自動逆算
-            allowed_loss_yen = equity * dd_risk
-            lot_mult_units = max(1.0, math.floor(allowed_loss_yen / t["worst_loss_001"])) if "math" in globals() else max(1.0, int(allowed_loss_yen // t["worst_loss_001"]))
-            pnl = t["pnl_yen_001"] * lot_mult_units
-        else:
-            pnl = t["pnl_yen_001"]
-
+        pnl = t["pnl_yen"] * lot_mult
         equity += pnl
         pnls.append(pnl)
         peak_eq = max(peak_eq, equity)
@@ -290,8 +237,7 @@ def aggregate_v9_portfolio(all_trades: list[dict[str, Any]], dd_risk: float) -> 
 
     wins = [p for p in pnls if p > 0]
     losses = [p for p in pnls if p <= 0]
-    gp = sum(wins)
-    gl = abs(sum(losses))
+    gp, gl = sum(wins), abs(sum(losses))
     pf = (gp / gl) if gl > 0 else 99.9
     win_rate = (len(wins) / len(pnls) * 100.0) if pnls else 0.0
     sl_cnt = sum(1 for t in sorted_t if t["reason"] == "SL")
@@ -301,19 +247,22 @@ def aggregate_v9_portfolio(all_trades: list[dict[str, Any]], dd_risk: float) -> 
         "final_equity": equity, "max_dd": max_dd, "history": history,
     }
 
-def save_and_send_v9_chart(res_map: dict[str, dict[str, Any]]) -> None:
-    valid_keys = [k for k in V9_KEYS if res_map.get(k, {}).get("history")]
+def save_and_send_v10_chart(
+    res_map: dict[str, dict[str, Any]],
+    pair_breakdown: list[str],
+) -> None:
+    valid_keys = [k for k in V10_KEYS if res_map.get(k, {}).get("history")]
     if not valid_keys:
         return
-    out_png = FX_V9_CONFIG["OUT_PNG"]
+    out_png = FX_V10_CONFIG["OUT_PNG"]
     fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(13, 8), sharex=True, gridspec_kw={"height_ratios": [3, 1.3]})
-    colors = {"H1_ORIG50": "#6B7280", "H1_SWING85": "#2563EB", "H4_SWING130": "#16A34A", "H1_DD25_COMPOUND": "#111827"}
-    styles = {"H1_ORIG50": "--", "H1_SWING85": "-", "H4_SWING130": "-", "H1_DD25_COMPOUND": "-"}
+    colors = {"ALL6_BASE": "#6B7280", "STABLE4": "#2563EB", "STABLE4_GUARD": "#16A34A", "STABLE4_SAFE_LOT": "#111827"}
+    styles = {"ALL6_BASE": "--", "STABLE4": "-", "STABLE4_GUARD": "-", "STABLE4_SAFE_LOT": "-"}
     for k in valid_keys:
         df_h = pd.DataFrame(res_map[k]["history"]).set_index("date")
-        ax1.plot(df_h.index, df_h["equity_man"], label=V9_PLANS[k]["short"], color=colors[k], linestyle=styles[k], linewidth=1.8)
-    ax1.axhline(FX_V9_CONFIG["INITIAL_CAPITAL"] / 10000.0, color="black", linestyle=":", alpha=0.5)
-    ax1.set_title("FX V9: MQ4 BB±3s Extended to H1 & H4 [2-Year / 730d Backtest]", fontsize=12, fontweight="bold")
+        ax1.plot(df_h.index, df_h["equity_man"], label=V10_PLANS[k]["short"], color=colors[k], linestyle=styles[k], linewidth=1.8)
+    ax1.axhline(FX_V10_CONFIG["INITIAL_CAPITAL"] / 10000.0, color="black", linestyle=":", alpha=0.5)
+    ax1.set_title("FX V10 Final: Pair Selection + Safe Fixed Lot [1H 730d]", fontsize=12.5, fontweight="bold")
     ax1.set_ylabel("Equity (10k JPY)")
     ax1.grid(True, linestyle="--", alpha=0.4)
     ax1.legend(loc="upper left", ncol=2, fontsize=9)
@@ -332,37 +281,55 @@ def save_and_send_v9_chart(res_map: dict[str, dict[str, Any]]) -> None:
     plt.close(fig)
 
     if WEBHOOK_URL:
-        lines = ["📊 **FX V9 検証結果（元MQ4ロジックの時間足拡張：1H・4H 過去730日長期テスト）**"]
+        lines = ["📊 **FX V10 最終検証結果（通貨ペア別内訳＆安全固定ロット最適化｜730日1H）**"]
         for k in valid_keys:
             r = res_map[k]
             lines.append(
-                f"・{V9_PLANS[k]['label']}：{r['count']}回 / 勝率 **{r['win_rate']:.1f}%** (SL {r['sl_cnt']}回) / "
+                f"・{V10_PLANS[k]['label']}：{r['count']}回 / 勝率 **{r['win_rate']:.1f}%** (SL {r['sl_cnt']}回) / "
                 f"PF **{r['pf']:.2f}** / MDD {r['max_dd']:.1f}% / 最終 **{r['final_equity']/10000:,.1f}万**"
             )
+        lines.append("\n📌 **通貨ペア別 730日損益内訳（ガードなし基準）**")
+        lines.extend(pair_breakdown)
         with open(out_png, "rb") as f:
             res = requests.post(WEBHOOK_URL, data={"content": "\n".join(lines)[:1950]}, files={"file": (out_png, f, "image/png")}, timeout=25)
             res.raise_for_status()
-        print("Discord FXチャンネルにV9結果を送信しました。")
+        print("Discord FXチャンネルにV10最終結果を送信しました。")
 
 def main() -> None:
-    print("FX V9（元MQ4ロジック 1H/4H 拡張・過去730日長期検証）：データ取得中...")
-    h1_map, h4_map = fetch_h1_and_h4_data()
+    print("FX V10 最終仕上げ検証：1時間足730日データ取得中...")
+    h1_map = fetch_h1_data()
     if not h1_map:
         return
 
+    trades_no_guard: dict[str, list[dict[str, Any]]] = {}
+    trades_with_guard: dict[str, list[dict[str, Any]]] = {}
+    pair_breakdown: list[str] = []
+
+    for tk, df in h1_map.items():
+        t_ng = simulate_pair_v10(tk, df, time_guard=False)
+        t_wg = simulate_pair_v10(tk, df, time_guard=True)
+        trades_no_guard[tk] = t_ng
+        trades_with_guard[tk] = t_wg
+
+        p_sum = sum(t["pnl_yen"] for t in t_ng)
+        sl_c = sum(1 for t in t_ng if t["reason"] == "SL")
+        w_c = sum(1 for t in t_ng if t["pnl_yen"] > 0)
+        wr = (w_c / len(t_ng) * 100.0) if t_ng else 0.0
+        line_str = f"・**{FX_PAIRS_V10[tk][0]}**：{len(t_ng)}回 / 勝率 {wr:.1f}% / SL {sl_c}回 / 損益 **{p_sum/10000:+.1f}万円**"
+        pair_breakdown.append(line_str)
+        print(line_str)
+
     res_map: dict[str, dict[str, Any]] = {}
-    for pk in V9_KEYS:
-        cfg = V9_PLANS[pk]
-        target_map = h1_map if cfg["tf"] == "1h" else h4_map
-        all_t: list[dict[str, Any]] = []
-        for tk, df in target_map.items():
-            all_t.extend(simulate_mq4_timeframe(tk, df, cfg["space"], cfg["sl"], cfg["tp1"]))
-        res_map[pk] = aggregate_v9_portfolio(all_t, cfg["dd_risk"])
+    for pk in V10_KEYS:
+        cfg = V10_PLANS[pk]
+        src = trades_with_guard if cfg["guard"] else trades_no_guard
+        combined = [t for tk in cfg["pairs"] if tk in src for t in src[tk]]
+        res_map[pk] = aggregate_v10(combined, cfg["lot_mult"])
         r = res_map[pk]
         if r:
             print(f"[{cfg['label']}] {r['count']}回 | 勝率:{r['win_rate']:.1f}% (SL:{r['sl_cnt']}回) | PF:{r['pf']:.2f} | MDD:{r['max_dd']:.1f}% | 最終:{r['final_equity']/10000:,.1f}万円")
 
-    save_and_send_v9_chart(res_map)
+    save_and_send_v10_chart(res_map, pair_breakdown)
 
 if __name__ == "__main__":
     main()
