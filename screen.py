@@ -1,6 +1,6 @@
 # ==============================================================================
 # screen.py [Part 1 / 12]
-# 日本株スイングスクリーニング（業種ボラ別TP最適化・確定完全版）
+# 日本株スイングスクリーニング（2・4位業種ボラ別TP最適化・確定完全版）
 # ==============================================================================
 import argparse
 from collections import Counter
@@ -406,7 +406,6 @@ def get_topix_exit_regime() -> tuple[bool, str, bool]:
         )
     except Exception:
         return False, "売り方針: 固定利確 [TOPIX取得エラー]", False
-
 # ==============================================================================
 # screen.py [Part 5 / 12]
 # 東証プライム銘柄(日本語業種名)・Yahoo信用残取得
@@ -842,9 +841,10 @@ def save_log_csv(date_str: str, items: list[dict[str, Any]]) -> None:
                 "earnings_date": it.get("earnings_date", "-"),
             })
 
+
 # ==============================================================================
 # screen.py [Part 10 / 12]
-# Discordテキスト送信・画像表送信（業種ボラ別M4トリガー＆保有上限時通知対応）
+# Discordテキスト送信・画像表送信（2・4位業種ボラ別M4トリガー＆保有上限時通知対応）
 # ==============================================================================
 def send_discord(messages: list[str]) -> None:
     if not WEBHOOK_URL:
@@ -968,9 +968,10 @@ def send_discord_table_image(
         res = requests.post(TABLE_WEBHOOK_URL, data={"content": caption}, files={"file": (out_path, f, "image/png")}, timeout=25)
         res.raise_for_status()
 
+
 # ==============================================================================
 # screen.py [Part 11 / 12]
-# トレードガイド生成（業種ボラ別TP/M4トリガー表示）・メイン処理前半
+# トレードガイド生成（2・4位業種ボラ別TP / 3・5位現行維持）・メイン処理前半
 # ==============================================================================
 def build_trade_guide(it: dict[str, Any], day5_td: datetime.date, day10_td: datetime.date, is_m4_mode: bool) -> str:
     st = it["strategy_key"]
@@ -982,7 +983,7 @@ def build_trade_guide(it: dict[str, Any], day5_td: datetime.date, day10_td: date
     cut5_line = round_to_tick(ep * 1.005, mode="ceil")
     day5_str = f"{day5_td.month}/{day5_td.day}({WEEKDAY_JP[day5_td.weekday()]})"
     day10_str = f"{day10_td.month}/{day10_td.day}({WEEKDAY_JP[day10_td.weekday()]})"
-    vol_tag = f"[{it.get('sec_vol_label', '中ボラ')}]" if st in ("ma25", "ma5", "rsi") else ""
+    vol_tag = f"[{it.get('sec_vol_label', '中ボラ')}]" if st in ("ma25", "rsi") else ""
 
     if st == "squeeze":
         max_open = round_to_tick(ep * 1.01, mode="floor")
@@ -1009,7 +1010,7 @@ def build_trade_guide(it: dict[str, Any], day5_td: datetime.date, day10_td: date
     return f"　┗ 買い: {buy_txt} / {exit_txt} / {sl_txt}"
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="日本株スイングスクリーニング（業種ボラ別TP最適化・完全版）")
+    parser = argparse.ArgumentParser(description="日本株スイングスクリーニング（2・4位業種ボラ別TP最適化・完成版）")
     parser.add_argument("--force", action="store_true", help="休場日でも強制実行する")
     args = parser.parse_args()
 
@@ -1056,6 +1057,7 @@ def main() -> None:
         except Exception as e:
             print(f"[Warn] チャンク取得エラー: {e}")
         time.sleep(0.6)
+
 
 # ==============================================================================
 # screen.py [Part 12A / 12]
@@ -1111,7 +1113,7 @@ def sync_and_diagnose_positions_at_close(
                         c_add = m_buy.group(1)
                         name, sec = tickers_map.get(f"{c_add}.T", ("", "その他"))
                         low_s = ls.lower()
-                        st_h = "dsc" if any(k in low_s for k in ("dsc", "セリクラ", "1位")) else ("squeeze" if any(k in low_s for k in ("保ち合い", "squeeze", "5位")) else "rsi")
+                        st_h = "dsc" if any(k in low_s for k in ("dsc", "セリクラ", "1位")) else ("squeeze" if any(k in low_s for k in ("保ち合い", "squeeze", "5位")) else ("ma5" if any(k in low_s for k in ("ma5", "5ma", "3位")) else "rsi"))
                         positions = [p for p in positions if str(p.get("code")) != c_add]
                         positions.append({
                             "code": c_add, "ticker": f"{c_add}.T", "name": name,
@@ -1164,9 +1166,10 @@ def sync_and_diagnose_positions_at_close(
 
     return held, diag_lines
 
+
 # ==============================================================================
 # screen.py [Part 12B / 12]
-# 業種ボラ別TP適用・全自動除外・最終通知出力（Part 11 の続き）
+# 業種ボラ別TP適用(2・4位限定)＋3・5位維持＋食料品除外（Part 11 の続き）
 # ==============================================================================
     market_universe_count = len(analyzed)
     median_vol_ratio = float(np.median([x["vol_today_ratio"] for x in analyzed])) if analyzed else None
@@ -1202,6 +1205,7 @@ def sync_and_diagnose_positions_at_close(
         tp_mult, trig_mult, sec_vol_label = get_sector_vol_multipliers(sec_atr)
         trail_trig_pct = round((trig_mult - 1.0) * 100.0, 1)
         tp_limit_sec = round_to_tick(ind["limit_buy"] * tp_mult, mode="ceil")
+        tp_limit_base = round_to_tick(ind["limit_buy"] * 1.030, mode="ceil")
         tp_direct_sec = round_to_tick(ind["close"] * tp_mult, mode="ceil")
 
         cands: list[tuple[str, str, str, float, float, float, float, str]] = []
@@ -1214,7 +1218,7 @@ def sync_and_diagnose_positions_at_close(
                 cands.append(("ma25", "📈2位:新MA25押し目(指値)", "limit", ind["limit_buy"], tp_limit_sec, ind["sl_limit"], trail_trig_pct, f"出来高:{ind['vol_today_ratio']:.2f}倍"))
             min_k5 = min(ind["kairi_5"], ind["kairi_5_prev"])
             if ind["close"] > ind["ma25"] > ind["ma75"] and ind["ma25"] > ind["ma25_prev"] and ind["ma75"] > ind["ma75_prev"] and ind["rsi"] > 42.0 and ind["close"] > ind["open"] and ind["close"] > ind["prev_close"] and ind["is_rebound_bar"] and min_k5 <= -3.0:
-                cands.append(("ma5", "📉3位:MA5乖離押し目(指値)", "limit", ind["limit_buy"], tp_limit_sec, ind["sl_limit"], trail_trig_pct, f"5MA乖離:{min_k5:.1f}%"))
+                cands.append(("ma5", "📉3位:MA5乖離押し目(指値)", "limit", ind["limit_buy"], tp_limit_base, ind["sl_limit"], 2.5, f"5MA乖離:{min_k5:.1f}%"))
             if no_overheat and ind["ma75"] > ind["ma75_prev"] and ind["ma25"] > ind["ma75"] and ind["rsi_prev"] <= 42.0 and ind["rsi"] > ind["rsi_prev"] and ind["drop_from_30d"] >= CONFIG["MAX_DROP_30D_HIGH"] and ind["close"] > ind["open"] and ind["is_rebound_bar"]:
                 cands.append(("rsi", "⚡4位:RSI押し目(成行)", "direct", ind["close"], tp_direct_sec, ind["sl_direct"], trail_trig_pct, f"RSI:{ind['rsi_prev']:.1f}→{ind['rsi']:.1f}"))
             if CONFIG.get("ENABLE_SQUEEZE", True) and pd.notna(ind["bb_width_q20"]) and (-50.0 <= ind["drop_from_60d"] <= -15.0) and (ind["bb_width_now"] <= ind["bb_width_q20"]) and (ind["range_contraction_ratio"] <= 0.55) and (-3.0 <= ind["kairi_25"] <= 3.0) and (ind["ma25_slope_5d"] >= -1.5) and (ind["vol_dry_ratio"] <= 0.40) and (ind["macd"] > ind["macd_sig"]) and (0.2 <= ind["dist_to_break_pct"] <= 3.5):
@@ -1233,6 +1237,7 @@ def sync_and_diagnose_positions_at_close(
                 "entry_price": ep, "tp_price": tp_p, "sl_price": sl_p, "rr": rr, "note": note,
                 "trail_trig_pct": t_trig_pct, "sec_vol_label": sec_vol_label,
             })
+
 # ==============================================================================
 # screen.py [Part 12C / 12]
 # 各種除外フィルター・Discord通知出力・メイン起動
@@ -1263,7 +1268,7 @@ def sync_and_diagnose_positions_at_close(
         health_alerts.append(f"Yahoo信用残の取得率が低下（{margin_ok_cnt}/{len(exdiv_passed)}件）")
 
     lines = [
-        f"📊 **日本株スイングスクリーニング（業種ボラ別TP最適化・完成版）** `{date_str}` → 翌営業日 `{next_str}` 向け",
+        f"📊 **日本株スイングスクリーニング（2・4位業種ボラ別TP最適化・完成版）** `{date_str}` → 翌営業日 `{next_str}` 向け",
         f"・{nikkei_msg}",
         f"・{topix_exit_msg}",
         f"・相場判定: **{regime['reason']}**（推奨同時保有上限: **{regime['max_slots']}銘柄** / 残り新規枠: **{remaining_slots}枠** / 予算: **{CONFIG['MAX_BUDGET']//10000:,}万円** [{budget_src}]）",
