@@ -1,6 +1,6 @@
 {
-  "status": "NORMAL",
-  "reason": "",
-  "updated_at": "2026-12-29T04:23:46.577062+09:00",
-  "last_msg_id": null
+  "status": "STOP",
+  "reason": "突発ニュース検知: 外務省に連絡室設置 アメリカのキューバへの軍事攻撃で - TBS NEWS DIG",
+  "updated_at": "2026-12-29T04:27:22.646159+09:00",
+  "last_msg_id": "1587176041376649269"
 }
