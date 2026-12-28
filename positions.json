@@ -1,28 +1,23 @@
 {
-  "processed_msg_ids": [
-    "1585821756591972606",
-    "1585820652395307154"
-  ],
+  "last_message_id": null,
   "positions": [
     {
       "code": "4204",
-      "entry_price": 2691.5,
-      "entry_date": "2026-12-23",
-      "mode": "M4",
-      "day5_date": "2026-12-29",
-      "day10_date": "2027-01-07",
-      "alert_triggered": false,
-      "max_high": 2712.0
+      "ticker": "4204.T",
+      "name": "",
+      "sector": "その他",
+      "buy_price": 2691.5,
+      "buy_date": "2026-12-23",
+      "strategy": "rsi"
     },
     {
       "code": "9147",
-      "entry_price": 5758.0,
-      "entry_date": "2026-12-25",
-      "mode": "M4",
-      "day5_date": "2027-01-04",
-      "day10_date": "2027-01-12",
-      "alert_triggered": false,
-      "max_high": 5782.0
+      "ticker": "9147.T",
+      "name": "",
+      "sector": "その他",
+      "buy_price": 5758.0,
+      "buy_date": "2026-12-25",
+      "strategy": "rsi"
     }
   ]
 }
