@@ -1,6 +1,6 @@
 # ==============================================================================
 # backtest_sector_vol_final.py [Part 1 / 12]
-# 最終仕上げ検証：業種ボラ別TP(2〜4位限定) ＋ 食料品除外 4パターン比較（5m / 1h対応）
+# 最終仕上げ検証：業種ボラ別TP(2・4位限定) ＋ 食料品除外 4パターン比較（5m / 1h対応）
 # ==============================================================================
 import datetime
 import io
@@ -31,7 +31,7 @@ from bs4 import BeautifulSoup
 logging.getLogger("yfinance").setLevel(logging.CRITICAL)
 
 BT_CONFIG = {
-    "TIMEFRAME_MODE": "5m",                  # "1h"（730日・1時間足） or "5m"（60日・5分足）
+    "TIMEFRAME_MODE": "1h",                  # "1h"（730日・1時間足） or "5m"（60日・5分足）
     "INITIAL_CAPITAL": 3_000_000,
     "MAX_POSITIONS": 3,
     "DAILY_PERIOD": "3y",
@@ -85,12 +85,12 @@ STRATEGY_LABELS = {
     "squeeze": "5位:三角保ち合い(逆指値)",
 }
 
-FINAL_KEYS = ("BASE", "VOL_TP", "VOL_234", "VOL_234_NOFOOD")
+FINAL_KEYS = ("BASE", "VOL_234", "VOL_234_NOFOOD", "VOL_24_NOFOOD")
 FINAL_CONFIGS: dict[str, dict[str, Any]] = {
-    "BASE":           {"adj_tp": False, "sq_keep": True,  "ex_food": False, "label": "BASE（現行: 全業種一律 TP+3.0%）",             "short": "BASE: Uniform TP"},
-    "VOL_TP":         {"adj_tp": True,  "sq_keep": False, "ex_food": False, "label": "前回ベスト（全戦略ボラ別TP）",               "short": "Plan1: Vol TP (All)"},
-    "VOL_234":        {"adj_tp": True,  "sq_keep": True,  "ex_food": False, "label": "2〜4位ボラ別TP＋5位現行維持案",             "short": "Plan2: Vol TP (2-4 only)"},
-    "VOL_234_NOFOOD": {"adj_tp": True,  "sq_keep": True,  "ex_food": True,  "label": "完成候補（2〜4位ボラ別TP＋5位維持＋食料品除外）","short": "Plan3: Vol TP + NoFood"},
+    "BASE":           {"adj_tp": False, "sq_keep": True,  "ma5_keep": True,  "ex_food": False, "label": "BASE（現行: 全業種一律 TP+3.0%）",                 "short": "BASE: Uniform TP"},
+    "VOL_234":        {"adj_tp": True,  "sq_keep": True,  "ma5_keep": False, "ex_food": False, "label": "2〜4位ボラ別TP＋5位維持",                        "short": "Plan1: Vol TP (2-4)"},
+    "VOL_234_NOFOOD": {"adj_tp": True,  "sq_keep": True,  "ma5_keep": False, "ex_food": True,  "label": "前回最高（2〜4位ボラ別TP＋5位維持＋食料品除外）",  "short": "Plan2: 2-4 + NoFood"},
+    "VOL_24_NOFOOD":  {"adj_tp": True,  "sq_keep": True,  "ma5_keep": True,  "ex_food": True,  "label": "新候補（2・4位のみボラ別TP＋3・5位維持＋食料品除外）", "short": "Plan3: 2,4 + NoFood"},
 }
 
 # ==============================================================================
@@ -285,7 +285,7 @@ def fetch_intraday_data(codes: list[str]) -> dict[str, pd.DataFrame]:
     return intraday_map
 # ==============================================================================
 # backtest_sector_vol_final.py [Part 4 / 12]
-# 約定・出口シミュレーション前半（5位現行維持オプション対応）
+# 約定・出口シミュレーション前半（3位MA5・5位現行維持オプション対応）
 # ==============================================================================
 def get_sector_vol_multipliers(sec_atr_pct: float, adj_tp: bool) -> tuple[float, float]:
     """業種平均日次ATR(%)に応じた (固定TP倍率, M4発動倍率) を返す"""
@@ -310,6 +310,7 @@ def simulate_trade_outcome_intraday(
     sec_atr_pct: float,
     adj_tp: bool,
     sq_keep: bool,
+    ma5_keep: bool,
     rng: np.random.Generator,
 ) -> dict[str, Any] | None:
     if df_intra is None or df_intra.empty:
@@ -371,7 +372,8 @@ def simulate_trade_outcome_intraday(
     if actual_entry is None or entry_time is None:
         return None
 
-    tp_m, trig_m = get_sector_vol_multipliers(sec_atr_pct, adj_tp)
+    use_adj_tp = adj_tp and not (strategy == "ma5" and ma5_keep)
+    tp_m, trig_m = get_sector_vol_multipliers(sec_atr_pct, use_adj_tp)
 
     if strategy == "dsc":
         actual_tp = round_to_tick(actual_entry * 1.07, mode="ceil")
@@ -897,20 +899,20 @@ def save_and_send_chart(
     tf_label = BT_CONFIG["TF_LABEL"]
 
     df_base = pd.DataFrame(res_map["BASE"]["history"]).set_index("date")
-    df_v1 = pd.DataFrame(res_map["VOL_TP"]["history"]).set_index("date")
-    df_v2 = pd.DataFrame(res_map["VOL_234"]["history"]).set_index("date")
-    df_v3 = pd.DataFrame(res_map["VOL_234_NOFOOD"]["history"]).set_index("date")
+    df_v1 = pd.DataFrame(res_map["VOL_234"]["history"]).set_index("date")
+    df_v2 = pd.DataFrame(res_map["VOL_234_NOFOOD"]["history"]).set_index("date")
+    df_v3 = pd.DataFrame(res_map["VOL_24_NOFOOD"]["history"]).set_index("date")
 
     fig, (ax1, ax2) = plt.subplots(
         2, 1, figsize=(14, 8.5), sharex=True, gridspec_kw={"height_ratios": [3, 1.3]}
     )
 
     ax1.plot(df_base.index, df_base["equity_man"], label=FINAL_CONFIGS["BASE"]["short"], color="#6B7280", linestyle="--", linewidth=1.6)
-    ax1.plot(df_v1.index, df_v1["equity_man"], label=FINAL_CONFIGS["VOL_TP"]["short"], color="#2563EB", linewidth=1.8)
-    ax1.plot(df_v2.index, df_v2["equity_man"], label=FINAL_CONFIGS["VOL_234"]["short"], color="#16A34A", linewidth=1.9)
-    ax1.plot(df_v3.index, df_v3["equity_man"], label=FINAL_CONFIGS["VOL_234_NOFOOD"]["short"], color="#111827", linewidth=2.1)
+    ax1.plot(df_v1.index, df_v1["equity_man"], label=FINAL_CONFIGS["VOL_234"]["short"], color="#2563EB", linewidth=1.8)
+    ax1.plot(df_v2.index, df_v2["equity_man"], label=FINAL_CONFIGS["VOL_234_NOFOOD"]["short"], color="#16A34A", linewidth=1.9)
+    ax1.plot(df_v3.index, df_v3["equity_man"], label=FINAL_CONFIGS["VOL_24_NOFOOD"]["short"], color="#111827", linewidth=2.1)
     ax1.axhline(BT_CONFIG["INITIAL_CAPITAL"] / 10000.0, color="black", linestyle=":", linewidth=1.0, alpha=0.5)
-    ax1.set_title(f"Sector Volatility TP (2-4 only) + NoFood Final Comparison [{tf_label}]", fontsize=13, fontweight="bold")
+    ax1.set_title(f"Sector Volatility TP (2,4 only) + NoFood Final Comparison [{tf_label}]", fontsize=13, fontweight="bold")
     ax1.set_ylabel("Equity (10k JPY)", fontsize=10)
     ax1.grid(True, linestyle="--", alpha=0.4)
     ax1.legend(loc="upper left", ncol=2, fontsize=9.0)
@@ -933,7 +935,7 @@ def save_and_send_chart(
 
     if WEBHOOK_URL:
         try:
-            lines = [f"📊 **最終仕上げ検証：業種ボラ別TP(2〜4位) ＋ 食料品除外 4パターン比較 [{tf_label}]**"]
+            lines = [f"📊 **最終仕上げ検証：業種ボラ別TP(2・4位) ＋ 食料品除外 4パターン比較 [{tf_label}]**"]
             for k in FINAL_KEYS:
                 r = res_map[k]
                 lines.append(
@@ -1038,7 +1040,7 @@ def main() -> None:
                 s["limit_buy"], s["sl"],
                 topix_m4_map.get(s["signal_date"].date(), False),
                 sector_atr_map.get((s["signal_date"], s["sector"]), 2.5),
-                cfg["adj_tp"], cfg["sq_keep"], rng,
+                cfg["adj_tp"], cfg["sq_keep"], cfg["ma5_keep"], rng,
             )) is not None
         ]
         res_map[f_key] = run_portfolio_simulation(
@@ -1054,4 +1056,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
