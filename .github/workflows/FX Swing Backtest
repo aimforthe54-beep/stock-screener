@@ -1,0 +1,24 @@
+name: FX Swing Backtest
+
+on:
+  workflow_dispatch:
+
+jobs:
+  run-fx-backtest:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install yfinance pandas numpy matplotlib requests
+
+      - name: Run FX backtest
+        env:
+          DISCORD_FX_WEBHOOK_URL: ${{ secrets.DISCORD_FX_WEBHOOK_URL }}
+        run: python backtest_fx.py
