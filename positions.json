@@ -1,11 +1,11 @@
 {
-  "last_message_id": null,
+  "last_message_id": "1586300164929224787",
   "positions": [
     {
       "code": "4204",
       "ticker": "4204.T",
-      "name": "",
-      "sector": "その他",
+      "name": "積水化学工業",
+      "sector": "化学",
       "buy_price": 2691.5,
       "buy_date": "2026-12-23",
       "strategy": "rsi"
@@ -13,10 +13,10 @@
     {
       "code": "9147",
       "ticker": "9147.T",
-      "name": "",
-      "sector": "その他",
+      "name": "ＮＩＰＰＯＮ　ＥＸＰＲＥＳＳホールディングス",
+      "sector": "陸運業",
       "buy_price": 5758.0,
-      "buy_date": "2026-12-25",
+      "buy_date": "2026-12-28",
       "strategy": "rsi"
     }
   ]
