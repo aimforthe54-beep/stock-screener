@@ -1,6 +1,6 @@
 # ==============================================================================
 # backtest_sector_vol_final.py [Part 1 / 12]
-# 最終仕上げ検証：業種ボラ別TP(2〜4位限定) ＋ 食料品除外 4パターン比較（1H 730d）
+# 最終仕上げ検証：業種ボラ別TP(2〜4位限定) ＋ 食料品除外 4パターン比較（5m / 1h対応）
 # ==============================================================================
 import datetime
 import io
@@ -31,7 +31,7 @@ from bs4 import BeautifulSoup
 logging.getLogger("yfinance").setLevel(logging.CRITICAL)
 
 BT_CONFIG = {
-    "TIMEFRAME_MODE": "5m",                  # 730日・1時間足で検証
+    "TIMEFRAME_MODE": "5m",                  # "1h"（730日・1時間足） or "5m"（60日・5分足）
     "INITIAL_CAPITAL": 3_000_000,
     "MAX_POSITIONS": 3,
     "DAILY_PERIOD": "3y",
@@ -54,13 +54,22 @@ BT_CONFIG = {
     "TAX_RATE": 0.20315,
     "CHUNK_SIZE": 500,
     "EXACT_TOUCH_FILL_PROB": 0.20,
-    "INTRADAY_PERIOD": "730d",
-    "INTRADAY_INTERVAL": "1h",
-    "LOOKBACK_DAYS": 730,
-    "INTRADAY_CHUNK": 200,
-    "TF_LABEL": "1H (730d)",
-    "OUT_PNG": "backtest_sector_vol_final_1h.png",
 }
+
+if BT_CONFIG["TIMEFRAME_MODE"] == "5m":
+    BT_CONFIG["INTRADAY_PERIOD"] = "60d"
+    BT_CONFIG["INTRADAY_INTERVAL"] = "5m"
+    BT_CONFIG["LOOKBACK_DAYS"] = 58
+    BT_CONFIG["INTRADAY_CHUNK"] = 60
+    BT_CONFIG["TF_LABEL"] = "5M (60d)"
+    BT_CONFIG["OUT_PNG"] = "backtest_sector_vol_final_5m.png"
+else:
+    BT_CONFIG["INTRADAY_PERIOD"] = "730d"
+    BT_CONFIG["INTRADAY_INTERVAL"] = "1h"
+    BT_CONFIG["LOOKBACK_DAYS"] = 730
+    BT_CONFIG["INTRADAY_CHUNK"] = 200
+    BT_CONFIG["TF_LABEL"] = "1H (730d)"
+    BT_CONFIG["OUT_PNG"] = "backtest_sector_vol_final_1h.png"
 
 WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
 HEADERS = {"User-Agent": "Mozilla/5.0"}
@@ -83,6 +92,7 @@ FINAL_CONFIGS: dict[str, dict[str, Any]] = {
     "VOL_234":        {"adj_tp": True,  "sq_keep": True,  "ex_food": False, "label": "2〜4位ボラ別TP＋5位現行維持案",             "short": "Plan2: Vol TP (2-4 only)"},
     "VOL_234_NOFOOD": {"adj_tp": True,  "sq_keep": True,  "ex_food": True,  "label": "完成候補（2〜4位ボラ別TP＋5位維持＋食料品除外）","short": "Plan3: Vol TP + NoFood"},
 }
+
 # ==============================================================================
 # backtest_sector_vol_final.py [Part 2 / 12]
 # Tick丸め・地合い判定・データ正規化
