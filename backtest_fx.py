@@ -1,9 +1,10 @@
 # ==============================================================================
-# backtest_fx_v10.py [Part 1 / 3]
-# FX V10 最終仕上げ：通貨ペア別成績分解 ＋ 暴れ通貨除外 ＋ 安全固定ロット最適化
+# backtest_fx_v11.py [Part 1 / 3]
+# FX V11：ポンド円除外（安定5通貨）＋ 資産連動ステップ可変ロット比較
 # ==============================================================================
 import datetime
 import logging
+import math
 import os
 import subprocess
 import sys
@@ -26,43 +27,40 @@ import yfinance as yf
 
 logging.getLogger("yfinance").setLevel(logging.CRITICAL)
 
-FX_V10_CONFIG = {
+FX_V11_CONFIG = {
     "INITIAL_CAPITAL": 1_000_000,       # 初期資金 100万円
     "PERIOD_1H": "730d",                # 過去730日（約2年間）
     "INTERVAL_1H": "1h",
     "BB_PERIOD": 21,
     "BB_STD": 3.0,
     "REENTRY_BARS": 4,
-    "SPACE_PIPS": 85.0,                 # V9優勝パラメータ: 85pips
-    "SL_PIPS": 250.0,                   # V9優勝パラメータ: 250pips
-    "TP1_PIPS": 60.0,                   # V9優勝パラメータ: 60pips
-    "OUT_PNG": "backtest_fx_v10.png",
+    "SPACE_PIPS": 85.0,                 # V9/V10優勝パラメータ: 85pips
+    "SL_PIPS": 250.0,                   # V9/V10優勝パラメータ: 250pips
+    "TP1_PIPS": 60.0,                   # V9/V10優勝パラメータ: 60pips
+    "OUT_PNG": "backtest_fx_v11.png",
 }
 
 WEBHOOK_URL = os.environ.get("DISCORD_FX_WEBHOOK_URL", "").strip()
 
+# ポンド円(GBP/JPY)を完全除外した安定5通貨ペア
 FX_PAIRS_V10: dict[str, tuple[str, float, float, float]] = {
     "USDJPY=X": ("USD/JPY", 0.5, 0.01,   10.0),
     "EURUSD=X": ("EUR/USD", 0.5, 0.0001, 15.0),
     "GBPUSD=X": ("GBP/USD", 0.8, 0.0001, 15.0),
     "EURJPY=X": ("EUR/JPY", 0.8, 0.01,   10.0),
-    "GBPJPY=X": ("GBP/JPY", 1.4, 0.01,   10.0),
     "AUDJPY=X": ("AUD/JPY", 1.0, 0.01,   10.0),
 }
 
-STABLE_4_PAIRS = {"USDJPY=X", "EURUSD=X", "GBPUSD=X", "EURJPY=X"}
-
-V10_KEYS = ("ALL6_BASE", "STABLE4", "STABLE4_GUARD", "STABLE4_SAFE_LOT")
-V10_PLANS: dict[str, dict[str, Any]] = {
-    "ALL6_BASE":        {"pairs": set(FX_PAIRS_V10.keys()), "guard": False, "lot_mult": 1.0, "label": "Plan1: V9優勝モデル（全6通貨・0.01固定）",         "short": "P1: All 6 (0.01)"},
-    "STABLE4":          {"pairs": STABLE_4_PAIRS,           "guard": False, "lot_mult": 1.0, "label": "Plan2: 暴れ通貨除外（主要4通貨・0.01固定）",        "short": "P2: Stable 4 (0.01)"},
-    "STABLE4_GUARD":    {"pairs": STABLE_4_PAIRS,           "guard": True,  "lot_mult": 1.0, "label": "Plan3: 主要4通貨＋NY指標＆週末ガード（0.01固定）",  "short": "P3: Stable 4 + Guard"},
-    "STABLE4_SAFE_LOT": {"pairs": STABLE_4_PAIRS,           "guard": True,  "lot_mult": 1.5, "label": "Plan4: Plan3＋安全固定ロット1.5倍（MDD15%以内設計）", "short": "P4: Safe Lot (1.5x)"},
+V11_KEYS = ("FIXED_001", "STEP_80M", "STEP_60M", "STEP_45M")
+V11_PLANS: dict[str, dict[str, Any]] = {
+    "FIXED_001": {"step_yen": 0,         "label": "Plan1: 固定ロット（常に0.01ロット）",             "short": "P1: Fixed 0.01"},
+    "STEP_80M":  {"step_yen": 800_000,   "label": "Plan2: 安全可変（残高80万円ごとに+0.01ロット）",    "short": "P2: Step 800k"},
+    "STEP_60M":  {"step_yen": 600_000,   "label": "Plan3: 標準可変（残高60万円ごとに+0.01ロット）",    "short": "P3: Step 600k"},
+    "STEP_45M":  {"step_yen": 450_000,   "label": "Plan4: 積極可変（残高45万円ごとに+0.01ロット）",    "short": "P4: Step 450k"},
 }
-
 # ==============================================================================
-# backtest_fx_v10.py [Part 2 / 3]
-# データ取得・1時間足シミュレーション（通貨別集計対応）
+# backtest_fx_v11.py [Part 2 / 3]
+# データ取得・1時間足シミュレーション（安定5通貨対応）
 # ==============================================================================
 def normalize_ohlc_df(raw_df: pd.DataFrame) -> pd.DataFrame | None:
     if raw_df is None or raw_df.empty:
@@ -93,11 +91,11 @@ def normalize_ohlc_df(raw_df: pd.DataFrame) -> pd.DataFrame | None:
 
 def fetch_h1_data() -> dict[str, pd.DataFrame]:
     h1_map: dict[str, pd.DataFrame] = {}
-    bb_k, bb_s = FX_V10_CONFIG["BB_PERIOD"], FX_V10_CONFIG["BB_STD"]
+    bb_k, bb_s = FX_V11_CONFIG["BB_PERIOD"], FX_V11_CONFIG["BB_STD"]
 
     for tk in FX_PAIRS_V10:
         try:
-            raw = yf.download(tk, period=FX_V10_CONFIG["PERIOD_1H"], interval=FX_V10_CONFIG["INTERVAL_1H"], progress=False)
+            raw = yf.download(tk, period=FX_V11_CONFIG["PERIOD_1H"], interval=FX_V11_CONFIG["INTERVAL_1H"], progress=False)
             df = normalize_ohlc_df(raw)
             if df is not None and len(df) >= 200:
                 df.index = df.index.tz_localize("UTC").tz_convert("Asia/Tokyo") if df.index.tz is None else df.index.tz_convert("Asia/Tokyo")
@@ -116,13 +114,13 @@ def fetch_h1_data() -> dict[str, pd.DataFrame]:
 def simulate_pair_v10(
     ticker: str,
     df: pd.DataFrame,
-    time_guard: bool,
+    time_guard: bool = False,
 ) -> list[dict[str, Any]]:
     pair_name, spread_pips, pip_size, yen_per_pip_001 = FX_PAIRS_V10[ticker]
     spread_px = spread_pips * pip_size
-    space_pips = FX_V10_CONFIG["SPACE_PIPS"]
-    sl_pips = FX_V10_CONFIG["SL_PIPS"]
-    tp1_pips = FX_V10_CONFIG["TP1_PIPS"]
+    space_pips = FX_V11_CONFIG["SPACE_PIPS"]
+    sl_pips = FX_V11_CONFIG["SL_PIPS"]
+    tp1_pips = FX_V11_CONFIG["TP1_PIPS"]
     space_px = space_pips * pip_size
     lot_mult = 2.0
     max_pos = 8
@@ -192,7 +190,7 @@ def simulate_pair_v10(
                         if highs[i] >= highest_ep + space_px:
                             pos_list.append((max(opens[i], highest_ep + space_px) - spread_px, round(last_lot * lot_mult, 2)))
 
-            if not pos_list and not is_danger and (i - st["last_exit_idx"] > FX_V10_CONFIG["REENTRY_BARS"]):
+            if not pos_list and not is_danger and (i - st["last_exit_idx"] > FX_V11_CONFIG["REENTRY_BARS"]):
                 if side == "BUY":
                     if sum(1 for a in range(1, 9) if macds[i - a] < 0) < 8 and lows[i] < bb_lo[i]:
                         pos_list.append((min(opens[i], bb_lo[i]) + spread_px, 1.0))
@@ -210,24 +208,29 @@ def simulate_pair_v10(
                     sides_state[side]["positions"] = []
 
     return closed_trades
-
-
 # ==============================================================================
-# backtest_fx_v10.py [Part 3 / 3]
-# 通貨別内訳・4パターン比較集計・Discord通知・メイン実行
+# backtest_fx_v11.py [Part 3 / 3]
+# 資産連動ステップ可変ロット集計・グラフ出力・メイン実行
 # ==============================================================================
-def aggregate_v10(trades: list[dict[str, Any]], lot_mult: float) -> dict[str, Any]:
+def aggregate_v11(trades: list[dict[str, Any]], step_yen: float) -> dict[str, Any]:
     if not trades:
         return {}
     sorted_t = sorted(trades, key=lambda x: x["exit_time"])
-    equity = float(FX_V10_CONFIG["INITIAL_CAPITAL"])
+    equity = float(FX_V11_CONFIG["INITIAL_CAPITAL"])
     peak_eq = equity
     max_dd = 0.0
     history: list[dict[str, Any]] = []
     pnls: list[float] = []
+    max_lot_used = 0.01
 
     for t in sorted_t:
-        pnl = t["pnl_yen"] * lot_mult
+        if step_yen > 0:
+            mult = max(1.0, float(math.floor(equity / step_yen)))
+        else:
+            mult = 1.0
+
+        max_lot_used = max(max_lot_used, mult * 0.01)
+        pnl = t["pnl_yen"] * mult
         equity += pnl
         pnls.append(pnl)
         peak_eq = max(peak_eq, equity)
@@ -244,25 +247,22 @@ def aggregate_v10(trades: list[dict[str, Any]], lot_mult: float) -> dict[str, An
 
     return {
         "count": len(sorted_t), "win_rate": win_rate, "pf": pf, "sl_cnt": sl_cnt,
-        "final_equity": equity, "max_dd": max_dd, "history": history,
+        "max_lot": max_lot_used, "final_equity": equity, "max_dd": max_dd, "history": history,
     }
 
-def save_and_send_v10_chart(
-    res_map: dict[str, dict[str, Any]],
-    pair_breakdown: list[str],
-) -> None:
-    valid_keys = [k for k in V10_KEYS if res_map.get(k, {}).get("history")]
+def save_and_send_v11_chart(res_map: dict[str, dict[str, Any]]) -> None:
+    valid_keys = [k for k in V11_KEYS if res_map.get(k, {}).get("history")]
     if not valid_keys:
         return
-    out_png = FX_V10_CONFIG["OUT_PNG"]
+    out_png = FX_V11_CONFIG["OUT_PNG"]
     fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(13, 8), sharex=True, gridspec_kw={"height_ratios": [3, 1.3]})
-    colors = {"ALL6_BASE": "#6B7280", "STABLE4": "#2563EB", "STABLE4_GUARD": "#16A34A", "STABLE4_SAFE_LOT": "#111827"}
-    styles = {"ALL6_BASE": "--", "STABLE4": "-", "STABLE4_GUARD": "-", "STABLE4_SAFE_LOT": "-"}
+    colors = {"FIXED_001": "#6B7280", "STEP_80M": "#2563EB", "STEP_60M": "#16A34A", "STEP_45M": "#111827"}
+    styles = {"FIXED_001": "--", "STEP_80M": "-", "STEP_60M": "-", "STEP_45M": "-"}
     for k in valid_keys:
         df_h = pd.DataFrame(res_map[k]["history"]).set_index("date")
-        ax1.plot(df_h.index, df_h["equity_man"], label=V10_PLANS[k]["short"], color=colors[k], linestyle=styles[k], linewidth=1.8)
-    ax1.axhline(FX_V10_CONFIG["INITIAL_CAPITAL"] / 10000.0, color="black", linestyle=":", alpha=0.5)
-    ax1.set_title("FX V10 Final: Pair Selection + Safe Fixed Lot [1H 730d]", fontsize=12.5, fontweight="bold")
+        ax1.plot(df_h.index, df_h["equity_man"], label=V11_PLANS[k]["short"], color=colors[k], linestyle=styles[k], linewidth=1.8)
+    ax1.axhline(FX_V11_CONFIG["INITIAL_CAPITAL"] / 10000.0, color="black", linestyle=":", alpha=0.5)
+    ax1.set_title("FX V11: No-GBPJPY (5 Stable Pairs) + Equity-Based Step Lots [1H 730d]", fontsize=12.5, fontweight="bold")
     ax1.set_ylabel("Equity (10k JPY)")
     ax1.grid(True, linestyle="--", alpha=0.4)
     ax1.legend(loc="upper left", ncol=2, fontsize=9)
@@ -281,56 +281,37 @@ def save_and_send_v10_chart(
     plt.close(fig)
 
     if WEBHOOK_URL:
-        lines = ["📊 **FX V10 最終検証結果（通貨ペア別内訳＆安全固定ロット最適化｜730日1H）**"]
+        lines = ["📊 **FX V11 検証結果（ポンド円除外・安定5通貨 ＋ 資産連動ステップ可変ロット｜730日）**"]
         for k in valid_keys:
             r = res_map[k]
             lines.append(
-                f"・{V10_PLANS[k]['label']}：{r['count']}回 / 勝率 **{r['win_rate']:.1f}%** (SL {r['sl_cnt']}回) / "
-                f"PF **{r['pf']:.2f}** / MDD {r['max_dd']:.1f}% / 最終 **{r['final_equity']/10000:,.1f}万**"
+                f"・{V11_PLANS[k]['label']}：勝率 **{r['win_rate']:.1f}%** (SL {r['sl_cnt']}回) / "
+                f"PF **{r['pf']:.2f}** / 最大ロット {r['max_lot']:.2f} / MDD {r['max_dd']:.1f}% / 最終 **{r['final_equity']/10000:,.1f}万**"
             )
-        lines.append("\n📌 **通貨ペア別 730日損益内訳（ガードなし基準）**")
-        lines.extend(pair_breakdown)
         with open(out_png, "rb") as f:
             res = requests.post(WEBHOOK_URL, data={"content": "\n".join(lines)[:1950]}, files={"file": (out_png, f, "image/png")}, timeout=25)
             res.raise_for_status()
-        print("Discord FXチャンネルにV10最終結果を送信しました。")
+        print("Discord FXチャンネルにV11結果を送信しました。")
 
 def main() -> None:
-    print("FX V10 最終仕上げ検証：1時間足730日データ取得中...")
+    print("FX V11（安定5通貨＋資産連動ステップ可変ロット）：データ取得中...")
     h1_map = fetch_h1_data()
     if not h1_map:
         return
 
-    trades_no_guard: dict[str, list[dict[str, Any]]] = {}
-    trades_with_guard: dict[str, list[dict[str, Any]]] = {}
-    pair_breakdown: list[str] = []
-
+    all_trades: list[dict[str, Any]] = []
     for tk, df in h1_map.items():
-        t_ng = simulate_pair_v10(tk, df, time_guard=False)
-        t_wg = simulate_pair_v10(tk, df, time_guard=True)
-        trades_no_guard[tk] = t_ng
-        trades_with_guard[tk] = t_wg
-
-        p_sum = sum(t["pnl_yen"] for t in t_ng)
-        sl_c = sum(1 for t in t_ng if t["reason"] == "SL")
-        w_c = sum(1 for t in t_ng if t["pnl_yen"] > 0)
-        wr = (w_c / len(t_ng) * 100.0) if t_ng else 0.0
-        line_str = f"・**{FX_PAIRS_V10[tk][0]}**：{len(t_ng)}回 / 勝率 {wr:.1f}% / SL {sl_c}回 / 損益 **{p_sum/10000:+.1f}万円**"
-        pair_breakdown.append(line_str)
-        print(line_str)
+        all_trades.extend(simulate_pair_v10(tk, df, time_guard=False))
 
     res_map: dict[str, dict[str, Any]] = {}
-    for pk in V10_KEYS:
-        cfg = V10_PLANS[pk]
-        src = trades_with_guard if cfg["guard"] else trades_no_guard
-        combined = [t for tk in cfg["pairs"] if tk in src for t in src[tk]]
-        res_map[pk] = aggregate_v10(combined, cfg["lot_mult"])
+    for pk in V11_KEYS:
+        cfg = V11_PLANS[pk]
+        res_map[pk] = aggregate_v11(all_trades, cfg["step_yen"])
         r = res_map[pk]
         if r:
-            print(f"[{cfg['label']}] {r['count']}回 | 勝率:{r['win_rate']:.1f}% (SL:{r['sl_cnt']}回) | PF:{r['pf']:.2f} | MDD:{r['max_dd']:.1f}% | 最終:{r['final_equity']/10000:,.1f}万円")
+            print(f"[{cfg['label']}] {r['count']}回 | 勝率:{r['win_rate']:.1f}% (SL:{r['sl_cnt']}回) | PF:{r['pf']:.2f} | 最大ロット:{r['max_lot']:.2f} | MDD:{r['max_dd']:.1f}% | 最終:{r['final_equity']/10000:,.1f}万円")
 
-    save_and_send_v10_chart(res_map, pair_breakdown)
+    save_and_send_v11_chart(res_map)
 
 if __name__ == "__main__":
     main()
-
