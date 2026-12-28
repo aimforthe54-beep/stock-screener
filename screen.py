@@ -365,7 +365,7 @@ def get_nikkei_status() -> tuple[str, bool, bool]:
         return "日経平均: 取得エラー", True, False
 
 # ==============================================================================
-# screen.py [Part 5 / 12]
+# screen.py [Part 5 / 12]（業種名の日本語表示修正版）
 # ==============================================================================
 def get_topix_exit_regime() -> tuple[bool, str, bool]:
     try:
@@ -425,8 +425,10 @@ def get_prime_tickers() -> dict[str, tuple[str, str]]:
                     for i, v in enumerate(vals):
                         if len(v) == 4 and v.isdigit():
                             name = vals[i + 1] if i + 1 < len(vals) else ""
-                            sector = vals[i + 3] if i + 3 < len(vals) else ""
-                            if sector in ("-", "nan", "None"):
+                            sector = vals[i + 4] if i + 4 < len(vals) else ""
+                            if sector.isdigit() and i + 5 < len(vals):
+                                sector = vals[i + 5]
+                            if sector in ("-", "nan", "None") or sector.isdigit():
                                 sector = ""
                             tickers[f"{v}.T"] = (name, sector)
                             break
