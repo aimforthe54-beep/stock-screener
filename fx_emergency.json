@@ -1,8 +1,8 @@
 {
-  "status": "NORMAL",
-  "reason": "Discord手動再開",
-  "updated_at": "2026-12-29T20:42:02.748150+09:00",
-  "last_msg_id": "1587435195861041285",
+  "status": "STOP",
+  "reason": "Discord手動緊急停止",
+  "updated_at": "2026-12-29T21:43:33.817173+09:00",
+  "last_msg_id": "1587435528490324043",
   "fail_counts": {
     "news": 0,
     "calendar": 0
