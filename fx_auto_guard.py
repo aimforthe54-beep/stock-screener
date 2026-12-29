@@ -14,7 +14,7 @@ BOT_TOKEN = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
 FX_CHANNEL_ID = os.environ.get("DISCORD_FX_GUARD_CHANNEL_ID", "").strip()
 
 # MT4監視EAの定時レポート間隔に合わせて調整（例：1時間おきなら75、2時間おきなら135）
-HEARTBEAT_TIMEOUT_MIN = 135
+HEARTBEAT_TIMEOUT_MIN = 45
 
 HIGH_IMPACT_EVENTS = (
     "Non-Farm", "Nonfarm", "NFP", "CPI", "Consumer Price Index",
