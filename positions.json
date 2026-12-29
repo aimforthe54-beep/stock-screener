@@ -8,7 +8,8 @@
       "sector": "化学",
       "buy_price": 2691.5,
       "buy_date": "2026-12-23",
-      "strategy": "rsi"
+      "strategy": "rsi",
+      "shares": null
     },
     {
       "code": "9147",
@@ -17,7 +18,8 @@
       "sector": "陸運業",
       "buy_price": 5758.0,
       "buy_date": "2026-12-28",
-      "strategy": "rsi"
+      "strategy": "rsi",
+      "shares": null
     }
   ]
 }
