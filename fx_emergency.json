@@ -1,11 +1,11 @@
 {
   "status": "NORMAL",
   "reason": "Discord手動再開",
-  "updated_at": "2026-12-30T07:59:01.822168+09:00",
+  "updated_at": "2026-12-30T08:30:39.474432+09:00",
   "last_msg_id": "1587599461323112609",
   "fail_counts": {
     "news": 0,
     "calendar": 0
   },
-  "heartbeat_alerted": false
+  "heartbeat_alerted": true
 }
