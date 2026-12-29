@@ -1,6 +1,6 @@
 # ==============================================================================
 # manage_positions.py [Part 1 / 4]
-# 保有銘柄14:50リマインド（業種ボラ別TP/トリガー・権利落ち配当額＆実質損益表示対応）
+# 保有銘柄14:50リマインド（保有株数指定・業種ボラ別TP/トリガー・配当＆実質損益対応）
 # ==============================================================================
 import argparse
 import datetime
@@ -248,13 +248,17 @@ def is_topix_m4_mode() -> bool:
         if isinstance(raw.columns, pd.MultiIndex):
             raw.columns = raw.columns.get_level_values(0)
         c = raw["Close"]
-        now, ma5, ma20, std20, ma25 = float(c.iloc[-1]), float(c.rolling(5).mean().iloc[-1]), float(c.rolling(20).mean().iloc[-1]), float(c.rolling(20).std().iloc[-1]), float(c.rolling(25).mean().iloc[-1])
+        now = float(c.iloc[-1])
+        ma5 = float(c.rolling(5).mean().iloc[-1])
+        ma20 = float(c.rolling(20).mean().iloc[-1])
+        std20 = float(c.rolling(20).std().iloc[-1])
+        ma25 = float(c.rolling(25).mean().iloc[-1])
         return bool((now > ma5) and (ma5 > ma25) and (now < (ma20 + std20 * 1.5)))
     except Exception:
         return False
 # ==============================================================================
 # manage_positions.py [Part 3 / 4]
-# Discord保有入力・予算取得・positions.json 同期
+# Discord保有入力（株数対応）・予算取得・positions.json 同期
 # ==============================================================================
 def fetch_current_budget(default_budget: int = 1_000_000) -> int:
     if not BOT_TOKEN or not BUDGET_CHANNEL_ID:
@@ -298,10 +302,13 @@ def normalize_position_record(raw_p: dict[str, Any], default_date: datetime.date
     if buy_val is None or buy_val <= 0:
         return None
     b_date_str = str(raw_p.get("buy_date") or raw_p.get("entry_date") or raw_p.get("date") or default_date.isoformat())
+    raw_shares = raw_p.get("shares")
+    shares_val = int(raw_shares) if isinstance(raw_shares, (int, float)) and int(raw_shares) > 0 else None
     return {
         "code": code, "ticker": f"{code}.T", "name": str(raw_p.get("name", "")),
         "sector": str(raw_p.get("sector", "その他")), "buy_price": buy_val,
         "buy_date": b_date_str, "strategy": str(raw_p.get("strategy", "rsi")),
+        "shares": shares_val,
     }
 
 def load_positions_state(default_date: datetime.date) -> dict[str, Any]:
@@ -333,6 +340,32 @@ def parse_strategy_hint(text: str) -> str:
     if "ma5" in t or "3位" in t:
         return "ma5"
     return "rsi"
+
+def parse_shares_hint(line_s: str, code: str, buy_price: float) -> int | None:
+    m_kabu = re.search(r"(\d+)\s*株", line_s)
+    if m_kabu:
+        val = int(m_kabu.group(1))
+        if val > 0:
+            return val
+    cleaned = re.sub(r"\d{1,2}/\d{1,2}", " ", line_s)
+    skipped_code = False
+    skipped_price = False
+    for tok in cleaned.split():
+        if not skipped_code and tok == code:
+            skipped_code = True
+            continue
+        if not skipped_price:
+            try:
+                if abs(float(tok) - buy_price) < 1e-6:
+                    skipped_price = True
+                    continue
+            except ValueError:
+                pass
+        if tok.isdigit():
+            val = int(tok)
+            if 100 <= val <= 10000 and val % 100 == 0:
+                return val
+    return None
 
 def sync_positions_from_discord(
     state: dict[str, Any],
@@ -381,6 +414,7 @@ def sync_positions_from_discord(
             if m_buy and float(m_buy.group(2)) >= 10.0:
                 c_add = m_buy.group(1)
                 price_add = float(m_buy.group(2))
+                shares_add = parse_shares_hint(line_s, c_add, price_add)
                 m_dt = re.search(r"(\d{1,2})/(\d{1,2})", line_s)
                 if m_dt:
                     mm, dd = int(m_dt.group(1)), int(m_dt.group(2))
@@ -395,7 +429,9 @@ def sync_positions_from_discord(
                 positions = [p for p in positions if str(p.get("code")) != c_add]
                 positions.append({
                     "code": c_add, "ticker": f"{c_add}.T", "name": name, "sector": sector,
-                    "buy_price": price_add, "buy_date": b_date.isoformat(), "strategy": parse_strategy_hint(line_s),
+                    "buy_price": price_add, "buy_date": b_date.isoformat(),
+                    "strategy": parse_strategy_hint(line_s),
+                    "shares": shares_add,
                 })
         state["last_message_id"] = mid
 
@@ -450,8 +486,11 @@ def main() -> None:
     mode_txt = "🔥利益追従モード" if is_m4 else "🛡️固定利確モード"
     date_str = f"{today_date.year}-{today_date.month:02d}-{today_date.day:02d}({WEEKDAY_JP[today_date.weekday()]})"
 
+    is_after_close = (now_jst.hour > 15) or (now_jst.hour == 15 and now_jst.minute >= 30)
+    delay_prefix = "⚠️**【遅延通知・大引け後】** " if is_after_close else ""
+
     lines = [
-        f"⏰ **【14:50 大引け前チェック】保有銘柄モニタリング** `{date_str}`｜現在TOPIX: **{mode_txt}**",
+        f"{delay_prefix}⏰ **【14:50 大引け前チェック】保有銘柄モニタリング** `{date_str}`｜現在TOPIX: **{mode_txt}**",
     ]
 
     for idx, p in enumerate(positions, 1):
@@ -475,7 +514,14 @@ def main() -> None:
         trig_price = round_to_tick(buy_p * (1.0 + trig_pct / 100.0), mode="ceil")
         cut5_price = round_to_tick(buy_p * 1.005, mode="ceil")
 
-        est_shares = max(100, math.floor(budget / (buy_p * 100)) * 100) if buy_p * 100 <= budget else 100
+        saved_shares = p.get("shares")
+        if isinstance(saved_shares, int) and saved_shares > 0:
+            est_shares = saved_shares
+            shares_label = f"{est_shares}株"
+        else:
+            est_shares = max(100, math.floor(budget / (buy_p * 100)) * 100) if buy_p * 100 <= budget else 100
+            shares_label = f"推定{est_shares}株"
+
         is_ex_div_tmrw, next_div_ps, earned_div_ps = fetch_dividend_status(ticker, buy_d, today_date, next_td)
 
         if now_p is not None and buy_p > 0:
@@ -487,20 +533,20 @@ def main() -> None:
                 tot_pct = ((now_p + earned_div_ps - buy_p) / buy_p) * 100.0
                 judge = "実質プラス圏" if tot_yen >= 0 else "配当込みでもマイナス"
                 price_txt = (
-                    f"現在値: **{fmt_price(now_p)}円**（買値: {fmt_price(buy_p)}円 / 推定{est_shares}株）\n"
+                    f"現在値: **{fmt_price(now_p)}円**（買値: {fmt_price(buy_p)}円 / {shares_label}）\n"
                     f"　└ 損益内訳: 株価のみ {cap_pct:+.2f}%({cap_yen:+,.0f}円) ＋ 💰獲得配当 **+{earned_div_ps:.1f}円/株(+{div_yen:,.0f}円)** ＝ **実質 {tot_pct:+.2f}%({tot_yen:+,.0f}円｜{judge})**"
                 )
             else:
-                price_txt = f"現在値: **{fmt_price(now_p)}円** ({cap_pct:+.2f}% / {cap_yen:+,.0f}円)｜買値: {fmt_price(buy_p)}円"
+                price_txt = f"現在値: **{fmt_price(now_p)}円** ({cap_pct:+.2f}% / {cap_yen:+,.0f}円)｜買値: {fmt_price(buy_p)}円（{shares_label}）"
         else:
-            price_txt = f"買値: **{fmt_price(buy_p)}円**（現在値取得不可）"
+            price_txt = f"買値: **{fmt_price(buy_p)}円**（{shares_label} / 現在値取得不可）"
 
         alerts: list[str] = []
 
         if is_ex_div_tmrw:
             if next_div_ps > 0:
                 tmrw_div_yen = next_div_ps * est_shares
-                alerts.append(f"💰 **【明日が権利落ち日】** 跨いで保有すると予想配当 **+{next_div_ps:.1f}円/株（{est_shares}株で約+{tmrw_div_yen:,.0f}円）** を獲得できます！")
+                alerts.append(f"💰 **【明日が権利落ち日】** 跨いで保有すると予想配当 **+{next_div_ps:.1f}円/株（{shares_label}で約+{tmrw_div_yen:,.0f}円）** を獲得できます！")
             else:
                 alerts.append("💰 **【明日が権利落ち日】** 跨いで保有すると配当獲得の権利が確定します。")
 
