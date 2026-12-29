@@ -2,7 +2,7 @@ name: Daily Position Reminder
 
 on:
   schedule:
-    - cron: '50 5 * * 1-5'
+    - cron: '12 3 * * 1-5'
   workflow_dispatch:
 
 permissions:
