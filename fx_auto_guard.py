@@ -1,6 +1,6 @@
 # ==============================================================================
 # fx_auto_guard.py [Part 1 / 2]
-# FX自動緊急停止ガード（金融突発ニュース・重要経済指標・Discordコマンド・死活監視）
+# FX自動緊急停止ガード（金融突発ニュース・重要経済指標・Discordコマンド・状況確認対応）
 # ==============================================================================
 import datetime
 import json
@@ -46,16 +46,30 @@ def save_state(state: dict) -> None:
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
 
-def notify_discord(msg: str) -> None:
+def notify_discord(msg: str, reply_to_channel: bool = False) -> None:
+    text = msg[:1900]
     if WEBHOOK_URL:
         try:
-            requests.post(WEBHOOK_URL, json={"content": msg[:1900]}, timeout=15)
+            requests.post(WEBHOOK_URL, json={"content": text}, timeout=15)
+        except Exception:
+            pass
+    if reply_to_channel and BOT_TOKEN and FX_CHANNEL_ID:
+        try:
+            host = "discord" + ".com"
+            url = f"https://{host}/api/v10/channels/{FX_CHANNEL_ID}/messages"
+            requests.post(
+                url,
+                headers={"Authorization": f"Bot {BOT_TOKEN}", "Content-Type": "application/json"},
+                json={"content": text},
+                timeout=15,
+            )
         except Exception:
             pass
 
-def check_discord_manual_override(state: dict) -> str | None:
+def check_discord_commands(state: dict) -> tuple[str | None, bool]:
+    """戻り値: (手動指示 'MANUAL_STOP'/'MANUAL_RESUME'/None, 状況確認リクエスト有無)"""
     if not BOT_TOKEN or not FX_CHANNEL_ID:
-        return None
+        return None, False
     try:
         host = "discord" + ".com"
         url = f"https://{host}/api/v10/channels/{FX_CHANNEL_ID}/messages?limit=15"
@@ -65,6 +79,7 @@ def check_discord_manual_override(state: dict) -> str | None:
         last_id = state.get("last_msg_id")
         started = last_id is None
         decision = None
+        ask_status = False
 
         for m in msgs:
             mid = str(m.get("id", ""))
@@ -73,21 +88,26 @@ def check_discord_manual_override(state: dict) -> str | None:
                     started = True
                 continue
             if m.get("author", {}).get("bot"):
-                state["last_message_id"] = mid
+                state["last_msg_id"] = mid
                 continue
             txt = m.get("content", "").strip()
+            low = txt.lower()
             if any(w in txt for w in ("緊急停止", "全決済", "ストップ", "STOP")):
                 decision = "MANUAL_STOP"
             elif any(w in txt for w in ("再開", "解除", "NORMAL")):
                 decision = "MANUAL_RESUME"
+            elif any(w in low for w in ("確認", "稼働状況", "状況", "状態", "status")):
+                ask_status = True
             state["last_msg_id"] = mid
-        return decision
+        return decision, ask_status
     except Exception as e:
         print(f"[Warn] Discord読み取りエラー: {e}")
-        return None
-
+        return None, False
+# ==============================================================================
+# fx_auto_guard.py [Part 2 / 2]
+# ニュース・経済指標チェック・状況返信・メイン判定
+# ==============================================================================
 def check_breaking_news() -> tuple[str | None, bool]:
-    """戻り値: (危険検知理由, 通信成功フラグ)"""
     g_host = "news.google" + ".com"
     rss_urls = [
         f"https://{g_host}/rss/search?q=%E7%82%BA%E6%9B%BF%E4%BB%8B%E5%85%A5+OR+%E3%83%AC%E3%83%BC%E3%83%88%E3%83%81%E3%82%A7%E3%83%83%E3%82%AF+OR+%E7%B7%8A%E6%80%A5%E4%BC%9A%E5%90%88&hl=ja&gl=JP&ceid=JP:ja",
@@ -109,12 +129,8 @@ def check_breaking_news() -> tuple[str | None, bool]:
             print(f"[Warn] ニュースRSS取得失敗: {e}")
             continue
     return None, any_success
-# ==============================================================================
-# fx_auto_guard.py [Part 2 / 2]
-# 重要経済指標チェック・メイン判定・起動
-# ==============================================================================
+
 def check_upcoming_economic_event(now_utc: datetime.datetime) -> tuple[str | None, bool]:
-    """戻り値: (危険検知理由, 通信成功フラグ)"""
     try:
         cal_host = "nfs.faireconomy" + ".media"
         res = requests.get(f"https://{cal_host}/ff_calendar_thisweek.json", timeout=12)
@@ -141,6 +157,14 @@ def check_upcoming_economic_event(now_utc: datetime.datetime) -> tuple[str | Non
         print(f"[Warn] 経済指標カレンダー取得失敗: {e}")
         return None, False
 
+def format_status_report(state: dict) -> str:
+    st = state.get("status", "NORMAL")
+    reason = state.get("reason") or "なし"
+    updated = state.get("updated_at") or "不明"
+    if st == "NORMAL":
+        return f"🟢 **【現在のFX自動売買ステータス：稼働中（NORMAL）】**\n・直近の理由: {reason}\n・最終チェック時刻: `{updated}`"
+    return f"🚨 **【現在のFX自動売買ステータス：停止中（STOP）】**\n・停止理由: {reason}\n・最終チェック時刻: `{updated}`"
+
 def main() -> None:
     now_jst = datetime.datetime.now(JST)
     now_utc = now_jst.astimezone(datetime.timezone.utc)
@@ -148,33 +172,32 @@ def main() -> None:
     prev_status = state.get("status", "NORMAL")
     fails = state.setdefault("fail_counts", {"news": 0, "calendar": 0})
 
-    manual = check_discord_manual_override(state)
+    manual, ask_status = check_discord_commands(state)
     if manual == "MANUAL_STOP":
         state.update({"status": "STOP", "reason": "Discord手動緊急停止", "updated_at": now_jst.isoformat()})
         save_state(state)
-        notify_discord("🚨 **【FX緊急停止発動】** Discordコマンドにより全ポジション決済＆新規停止を指示しました。")
+        notify_discord("🚨 **【FX緊急停止発動】** Discordコマンドにより全ポジション決済＆新規停止を指示しました。", reply_to_channel=True)
         return
     if manual == "MANUAL_RESUME":
         state.update({"status": "NORMAL", "reason": "Discord手動再開", "updated_at": now_jst.isoformat()})
         save_state(state)
-        notify_discord("✅ **【FX自動売買再開】** 緊急停止を解除し、通常稼働（NORMAL）に戻しました。")
+        notify_discord("✅ **【FX自動売買再開】** 緊急停止を解除し、通常稼働（NORMAL）に戻しました。", reply_to_channel=True)
         return
 
     news_reason, news_ok = check_breaking_news()
     cal_reason, cal_ok = check_upcoming_economic_event(now_utc)
 
-    # URL変更・通信失敗の連続検知アラート
     if not news_ok:
         fails["news"] = fails.get("news", 0) + 1
         if fails["news"] == 2:
-            notify_discord("⚠️ **【監視エラー警告】** ニュース速報（Google News RSS）の取得に連続失敗しました。URLまたは仕様変更の可能性があります。")
+            notify_discord("⚠️ **【監視エラー警告】** ニュース速報（Google News RSS）の取得に連続失敗しました。")
     else:
         fails["news"] = 0
 
     if not cal_ok:
         fails["calendar"] = fails.get("calendar", 0) + 1
         if fails["calendar"] == 2:
-            notify_discord("⚠️ **【監視エラー警告】** 経済指標カレンダーの取得に連続失敗しました。URLまたは仕様変更の可能性があります。")
+            notify_discord("⚠️ **【監視エラー警告】** 経済指標カレンダーの取得に連続失敗しました。")
     else:
         fails["calendar"] = 0
 
@@ -183,15 +206,18 @@ def main() -> None:
         state.update({"status": "STOP", "reason": danger_reason, "updated_at": now_jst.isoformat()})
         save_state(state)
         if prev_status != "STOP":
-            notify_discord(f"🚨 **【FX自動緊急停止】** `{danger_reason}` を検知したため、MT4へ全決済＆新規ロックを発信しました。")
+            notify_discord(f"🚨 **【FX自動緊急停止】** `{danger_reason}` を検知したため、MT4へ全決済＆新規ロックを発信しました。", reply_to_channel=True)
     else:
         if prev_status == "STOP" and state.get("reason") != "Discord手動緊急停止":
             state.update({"status": "NORMAL", "reason": "警戒時間帯終了・自動復旧", "updated_at": now_jst.isoformat()})
             save_state(state)
-            notify_discord("✅ **【FX自動復旧】** 重要指標・警戒時間帯が終了したため、通常稼働（NORMAL）へ自動復帰しました。")
+            notify_discord("✅ **【FX自動復旧】** 重要指標・警戒時間帯が終了したため、通常稼働（NORMAL）へ自動復帰しました。", reply_to_channel=True)
         else:
             state["updated_at"] = now_jst.isoformat()
             save_state(state)
+
+    if ask_status:
+        notify_discord(format_status_report(state), reply_to_channel=True)
 
 if __name__ == "__main__":
     main()
