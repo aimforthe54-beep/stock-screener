@@ -13,7 +13,7 @@ WEBHOOK_URL = os.environ.get("DISCORD_FX_GUARD_WEBHOOK_URL", "").strip()
 BOT_TOKEN = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
 FX_CHANNEL_ID = os.environ.get("DISCORD_FX_GUARD_CHANNEL_ID", "").strip()
 
-# MT4監視EAの定時レポート間隔に合わせて調整（例：1時間おきなら75、2時間おきなら135）
+# MT4監視EAの定時レポート（30分おき）＋余裕15分
 HEARTBEAT_TIMEOUT_MIN = 45
 
 HIGH_IMPACT_EVENTS = (
@@ -55,7 +55,8 @@ def notify_discord(msg: str) -> None:
             print(f"[Warn] Webhook送信失敗: {e}")
     if BOT_TOKEN and FX_CHANNEL_ID:
         try:
-            url = f"https://discord.com{FX_CHANNEL_ID}/messages"
+            host = "discord" + ".com"
+            url = f"https://{host}/api/v10/channels/{FX_CHANNEL_ID}/messages"
             r = requests.post(
                 url,
                 headers={"Authorization": f"Bot {BOT_TOKEN}", "Content-Type": "application/json"},
@@ -70,7 +71,8 @@ def check_discord_and_heartbeat(state: dict, now_utc: datetime.datetime) -> tupl
     if not BOT_TOKEN or not FX_CHANNEL_ID:
         return None, False, None
     try:
-        url = f"https://discord.com{FX_CHANNEL_ID}/messages?limit=20"
+        host = "discord" + ".com"
+        url = f"https://{host}/api/v10/channels/{FX_CHANNEL_ID}/messages?limit=25"
         res = requests.get(url, headers={"Authorization": f"Bot {BOT_TOKEN}"}, timeout=15)
         res.raise_for_status()
         msgs = list(reversed(res.json()))
@@ -82,8 +84,8 @@ def check_discord_and_heartbeat(state: dict, now_utc: datetime.datetime) -> tupl
         for m in msgs:
             mid = str(m.get("id", ""))
             content = m.get("content", "").strip()
-            # MT4側（AccountManager）の定時レポートや応答を検知して時刻を記録
-            if m.get("author", {}).get("bot") and ("口座残高" in content or "MT4" in content):
+            # Captain Hook（MT4側）の定時レポート・照会応答・約定通知のすべてに含まれる文言で生存時刻を記録
+            if m.get("author", {}).get("bot") and ("有効証拠金" in content):
                 ts = m.get("timestamp", "")
                 if ts:
                     latest_mt4_dt = datetime.datetime.fromisoformat(ts).astimezone(datetime.timezone.utc)
@@ -100,7 +102,7 @@ def check_discord_and_heartbeat(state: dict, now_utc: datetime.datetime) -> tupl
             low = content.lower()
             if any(w in content for w in ("緊急停止", "全決済", "ストップ", "STOP")):
                 decision = "MANUAL_STOP"
-            elif any(w in content for w in ("再開", "解除", "NORMAL")):
+            elif any(w in txt for w in ("再開", "解除", "NORMAL")) if (txt := content) else False:
                 decision = "MANUAL_RESUME"
             elif any(w in low for w in ("確認", "稼働状況", "状況", "状態", "status", "?")):
                 ask_status = True
@@ -111,6 +113,7 @@ def check_discord_and_heartbeat(state: dict, now_utc: datetime.datetime) -> tupl
     except Exception as e:
         print(f"[Warn] Discord読み取りエラー: {e}")
         return None, False, None
+
 # ==============================================================================
 # fx_auto_guard.py [Part 2 / 2]
 # 重要経済指標チェック・PC停止警告・メイン処理
@@ -126,7 +129,8 @@ def is_fx_market_open(now_utc: datetime.datetime) -> bool:
 
 def check_upcoming_economic_event(now_utc: datetime.datetime) -> tuple[str | None, bool]:
     try:
-        res = requests.get("https://faireconomy.media", timeout=12)
+        cal_host = "nfs.faireconomy" + ".media"
+        res = requests.get(f"https://{cal_host}/ff_calendar_thisweek.json", timeout=12)
         res.raise_for_status()
         events = res.json()
         if not isinstance(events, list):
@@ -167,7 +171,7 @@ def main() -> None:
     if is_fx_market_open(now_utc) and silent_min is not None:
         if silent_min >= HEARTBEAT_TIMEOUT_MIN:
             if not state.get("heartbeat_alerted", False):
-                notify_discord(f"⚠️ **【自宅PC・MT4通信断の疑い】** MT4からの定期報告が `{int(silent_min)}分` 途絶えています。PC電源・ネット回線・MT4アプリを確認してください。")
+                notify_discord(f"⚠️ **【自宅PC・MT4通信断の疑い】** MT4からの報告が `{int(silent_min)}分` 途絶えています。PC電源・ネット回線・MT4アプリを確認してください。")
                 state["heartbeat_alerted"] = True
         else:
             if state.get("heartbeat_alerted", False):
@@ -209,3 +213,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
