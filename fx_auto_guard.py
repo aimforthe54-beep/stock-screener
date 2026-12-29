@@ -1,6 +1,6 @@
 # ==============================================================================
 # fx_auto_guard.py [Part 1 / 2]
-# FX自動緊急停止ガード（重要経済指標・Discordコマンド・状況確認対応）
+# FX自動緊急停止ガード（重要経済指標・Discordコマンド・長文誤反応防止対応）
 # ==============================================================================
 import datetime
 import json
@@ -89,6 +89,10 @@ def check_discord_commands(state: dict) -> tuple[str | None, bool]:
                 state["last_msg_id"] = mid
                 continue
             txt = m.get("content", "").strip()
+            # 20文字以上の長文（マニュアルやメモ等）はコマンド誤爆防止のため無視する
+            if len(txt) >= 20:
+                state["last_msg_id"] = mid
+                continue
             low = txt.lower()
             if any(w in txt for w in ("緊急停止", "全決済", "ストップ", "STOP")):
                 decision = "MANUAL_STOP"
@@ -101,6 +105,7 @@ def check_discord_commands(state: dict) -> tuple[str | None, bool]:
     except Exception as e:
         print(f"[Warn] Discord読み取りエラー: {e}")
         return None, False
+
 # ==============================================================================
 # fx_auto_guard.py [Part 2 / 2]
 # 重要経済指標チェック・ステータス表示・メイン処理
