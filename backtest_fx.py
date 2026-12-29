@@ -201,10 +201,25 @@ def simulate_pair_v13(
                     sides_state[side]["positions"] = []
 
     return closed_trades
+
 # ==============================================================================
 # backtest_fx_v13.py [Part 3 / 3]
-# 45万〜60万 中間ステップ可変ロット集計・グラフ出力・メイン実行
+# 45万〜60万 中間ステップ可変ロット集計・段数内訳・グラフ出力・メイン実行
 # ==============================================================================
+def get_legs_breakdown(trades: list[dict[str, Any]]) -> str:
+    total = len(trades)
+    if total == 0:
+        return ""
+    lines = ["📋 **決済段数（ナンピン回数）の内訳（全通貨合算）**"]
+    for leg in range(1, 9):
+        sub = [t for t in trades if t.get("legs") == leg]
+        cnt = len(sub)
+        sl_c = sum(1 for t in sub if t.get("reason") == "SL")
+        pct = (cnt / total) * 100.0
+        sl_txt = f" ※うちSL {sl_c}回" if sl_c > 0 else ""
+        lines.append(f"・**{leg}段目**決着: {cnt}回 ({pct:.1f}%){sl_txt}")
+    return "\n".join(lines)
+
 def aggregate_v13(trades: list[dict[str, Any]], step_yen: float) -> dict[str, Any]:
     if not trades:
         return {}
@@ -239,7 +254,7 @@ def aggregate_v13(trades: list[dict[str, Any]], step_yen: float) -> dict[str, An
         "max_lot": max_lot_used, "final_equity": equity, "max_dd": max_dd, "history": history,
     }
 
-def save_and_send_v13_chart(res_map: dict[str, dict[str, Any]]) -> None:
+def save_and_send_v13_chart(res_map: dict[str, dict[str, Any]], legs_text: str) -> None:
     valid_keys = [k for k in V13_KEYS if res_map.get(k, {}).get("history")]
     if not valid_keys:
         return
@@ -277,6 +292,7 @@ def save_and_send_v13_chart(res_map: dict[str, dict[str, Any]]) -> None:
                 f"・{V13_PLANS[k]['label']}：勝率 **{r['win_rate']:.1f}%** (SL {r['sl_cnt']}回) / "
                 f"PF **{r['pf']:.2f}** / 最大ロット {r['max_lot']:.2f} / MDD {r['max_dd']:.1f}% / 最終 **{r['final_equity']/10000:,.1f}万**"
             )
+        lines.append("\n" + legs_text)
         with open(out_png, "rb") as f:
             res = requests.post(WEBHOOK_URL, data={"content": "\n".join(lines)[:1950]}, files={"file": (out_png, f, "image/png")}, timeout=25)
             res.raise_for_status()
@@ -292,6 +308,9 @@ def main() -> None:
     for tk, df in h1_map.items():
         all_trades.extend(simulate_pair_v13(tk, df))
 
+    legs_text = get_legs_breakdown(all_trades)
+    print("\n" + legs_text + "\n")
+
     res_map: dict[str, dict[str, Any]] = {}
     for pk in V13_KEYS:
         cfg = V13_PLANS[pk]
@@ -300,7 +319,7 @@ def main() -> None:
         if r:
             print(f"[{cfg['label']}] {r['count']}回 | 勝率:{r['win_rate']:.1f}% (SL:{r['sl_cnt']}回) | PF:{r['pf']:.2f} | 最大ロット:{r['max_lot']:.2f} | MDD:{r['max_dd']:.1f}% | 最終:{r['final_equity']/10000:,.1f}万円")
 
-    save_and_send_v13_chart(res_map)
+    save_and_send_v13_chart(res_map, legs_text)
 
 if __name__ == "__main__":
     main()
