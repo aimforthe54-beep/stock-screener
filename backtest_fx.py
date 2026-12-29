@@ -1,6 +1,6 @@
 # ==============================================================================
-# backtest_fx_v14.py [Part 1 / 3]
-# FX V14：エントリー指標比較検証（現行V13 vs MACD本数 vs RSI vs 長期EMA）
+# backtest_fx_v15.py [Part 1 / 3]
+# FX V15：v2.3準拠「同時保有 最大3通貨制限」vs「無制限(5通貨)」730日比較検証
 # ==============================================================================
 import logging
 import math
@@ -29,6 +29,8 @@ logging.getLogger("yfinance").setLevel(logging.CRITICAL)
 CFG = {
     "INITIAL_CAPITAL": 1_000_000,
     "STEP_YEN": 500_000,        # V13最適: 50万円ごとに+0.01lot
+    "MAX_FIRST_LOT": 0.50,      # 初回ロット上限キャップ
+    "MAX_DD_GUARD": 0.35,       # 口座全体の35%DD緊急全決済ガード
     "PERIOD_1H": "730d",
     "INTERVAL_1H": "1h",
     "BB_PERIOD": 21,
@@ -37,7 +39,7 @@ CFG = {
     "SPACE_PIPS": 85.0,
     "SL_PIPS": 250.0,
     "TP1_PIPS": 60.0,
-    "OUT_PNG": "backtest_fx_v14.png",
+    "OUT_PNG": "backtest_fx_v15_max3.png",
 }
 
 WEBHOOK_URL = os.environ.get("DISCORD_FX_WEBHOOK_URL", "").strip()
@@ -50,17 +52,10 @@ FX_PAIRS: dict[str, tuple[str, float, float, float]] = {
     "AUDJPY=X": ("AUD/JPY", 1.0, 0.01,   10.0),
 }
 
-MODES = ("V13_BASE", "MACD_6", "MACD_10", "RSI_ONLY", "V13_EMA200")
-MODE_INFO = {
-    "V13_BASE":   {"label": "現行V13 (BB3σ + MACD8本)",     "color": "#16A34A", "ls": "-"},
-    "MACD_6":     {"label": "案1: MACD6本除外 (緩和)",      "color": "#2563EB", "ls": "--"},
-    "MACD_10":    {"label": "案2: MACD10本除外 (厳格)",     "color": "#7C3AED", "ls": "--"},
-    "RSI_ONLY":   {"label": "案3: BB3σ + RSI(14) 30/70",   "color": "#EA580C", "ls": "-."},
-    "V13_EMA200": {"label": "案4: 現行V13 + 200EMA順張り",  "color": "#111827", "ls": ":"},
-}
+def fetch_aligned_data() -> tuple[pd.DatetimeIndex, dict[str, pd.DataFrame]]:
+    raw_map: dict[str, pd.DataFrame] = {}
+    all_times: set[pd.Timestamp] = set()
 
-def fetch_data() -> dict[str, pd.DataFrame]:
-    h1_map: dict[str, pd.DataFrame] = {}
     for tk in FX_PAIRS:
         raw = yf.download(tk, period=CFG["PERIOD_1H"], interval=CFG["INTERVAL_1H"], progress=False)
         if raw is None or raw.empty:
@@ -69,7 +64,7 @@ def fetch_data() -> dict[str, pd.DataFrame]:
         if isinstance(df.columns, pd.MultiIndex):
             df.columns = df.columns.get_level_values(0 if "Close" in df.columns.get_level_values(0) else -1)
         df = df.loc[:, ~df.columns.duplicated()].dropna(subset=["Open", "High", "Low", "Close"])
-        if len(df) < 220:
+        if len(df) < 100:
             continue
         df.index = df.index.tz_localize("UTC").tz_convert("Asia/Tokyo") if df.index.tz is None else df.index.tz_convert("Asia/Tokyo")
         c = df["Close"]
@@ -78,161 +73,194 @@ def fetch_data() -> dict[str, pd.DataFrame]:
         df["BB3_UP"] = ma21 + std21 * CFG["BB_STD"]
         df["BB3_LO"] = ma21 - std21 * CFG["BB_STD"]
         df["MACD"] = c.ewm(span=12, adjust=False).mean() - c.ewm(span=26, adjust=False).mean()
-        df["EMA200"] = c.ewm(span=200, adjust=False).mean()
-        delta = c.diff()
-        gain = delta.clip(lower=0).ewm(alpha=1/14, adjust=False).mean()
-        loss = (-delta.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean()
-        df["RSI"] = 100.0 - (100.0 / (1.0 + gain / loss.replace(0, np.nan)))
-        h1_map[tk] = df
-    return h1_map
+        raw_map[tk] = df
+        all_times.update(df.index)
+
+    timeline = pd.DatetimeIndex(sorted(all_times))
+    aligned: dict[str, pd.DataFrame] = {}
+    for tk, df in raw_map.items():
+        aligned[tk] = df.reindex(timeline)
+    return timeline, aligned
 # ==============================================================================
-# backtest_fx_v14.py [Part 2 / 3]
-# モード別エントリー判定・1時間足シミュレーション
+# backtest_fx_v15.py [Part 2 / 3]
+# 時系列同期シミュレーション（最大3通貨制限 ＆ 35%DDガード完全再現）
 # ==============================================================================
-def check_entry(mode: str, side: str, i: int, macds: np.ndarray, rsis: np.ndarray, ema200: np.ndarray, closes: np.ndarray) -> bool:
-    if mode == "V13_BASE":
-        if side == "BUY":
-            return sum(1 for a in range(1, 9) if macds[i - a] < 0) < 8
-        return sum(1 for a in range(1, 9) if macds[i - a] > 0) < 8
-
-    if mode == "MACD_6":
-        if side == "BUY":
-            return sum(1 for a in range(1, 7) if macds[i - a] < 0) < 6
-        return sum(1 for a in range(1, 7) if macds[i - a] > 0) < 6
-
-    if mode == "MACD_10":
-        if side == "BUY":
-            return sum(1 for a in range(1, 11) if macds[i - a] < 0) < 10
-        return sum(1 for a in range(1, 11) if macds[i - a] > 0) < 10
-
-    if mode == "RSI_ONLY":
-        if np.isnan(rsis[i - 1]):
-            return False
-        return (rsis[i - 1] <= 30.0) if side == "BUY" else (rsis[i - 1] >= 70.0)
-
-    if mode == "V13_EMA200":
-        if side == "BUY":
-            return (closes[i - 1] > ema200[i - 1]) and (sum(1 for a in range(1, 9) if macds[i - a] < 0) < 8)
-        return (closes[i - 1] < ema200[i - 1]) and (sum(1 for a in range(1, 9) if macds[i - a] > 0) < 8)
-
-    return False
-
-def simulate_pair(ticker: str, df: pd.DataFrame, mode: str) -> list[dict[str, Any]]:
-    pair_name, spread_pips, pip_size, yen_per_pip_001 = FX_PAIRS[ticker]
-    spread_px = spread_pips * pip_size
-    space_px = CFG["SPACE_PIPS"] * pip_size
-    sl_pips, tp1_pips = CFG["SL_PIPS"], CFG["TP1_PIPS"]
+def run_portfolio_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], max_active_pairs: int) -> dict[str, Any]:
+    equity = float(CFG["INITIAL_CAPITAL"])
+    peak_eq = equity
+    max_dd = 0.0
     scale_ratio = CFG["SPACE_PIPS"] / 50.0
-    nanpin_profit_yen, mini_profit_yen = 1000.0 * scale_ratio, 100.0 * scale_ratio
+    nanpin_profit_base = 1000.0 * scale_ratio
+    mini_profit_base = 100.0 * scale_ratio
 
-    states = {"BUY": {"pos": [], "last_exit": -999}, "SELL": {"pos": [], "last_exit": -999}}
-    trades: list[dict[str, Any]] = []
-
-    closes, opens, highs, lows = df["Close"].values, df["Open"].values, df["High"].values, df["Low"].values
-    bb_up, bb_lo = df["BB3_UP"].values, df["BB3_LO"].values
-    macds, rsis, ema200 = df["MACD"].values, df["RSI"].values, df["EMA200"].values
-    times = df.index
-
-    for i in range(205, len(df)):
-        if pd.isna(bb_up[i]):
-            continue
-        ts = times[i]
-        for side in ("BUY", "SELL"):
-            st = states[side]
-            pos = st["pos"]
-            if pos:
-                tot_lots = sum(l for _, l in pos)
-                cnt = len(pos)
-                if side == "BUY":
-                    pnl_w = sum(((lows[i] - spread_px) - ep) / pip_size * yen_per_pip_001 * l for ep, l in pos)
-                    pnl_b = sum(((highs[i] - spread_px) - ep) / pip_size * yen_per_pip_001 * l for ep, l in pos)
-                else:
-                    pnl_w = sum((ep - (highs[i] + spread_px)) / pip_size * yen_per_pip_001 * l for ep, l in pos)
-                    pnl_b = sum((ep - (lows[i] + spread_px)) / pip_size * yen_per_pip_001 * l for ep, l in pos)
-
-                max_loss = -(sl_pips * tot_lots * yen_per_pip_001)
-                if pnl_w <= max_loss:
-                    trades.append({"exit_time": ts, "pnl_yen": max_loss, "legs": cnt, "reason": "SL"})
-                    st["pos"], st["last_exit"] = [], i
-                    continue
-
-                target = (tp1_pips * tot_lots * yen_per_pip_001) if cnt == 1 else ((nanpin_profit_yen if cnt < 6 else mini_profit_yen) * cnt)
-                if pnl_b >= target:
-                    trades.append({"exit_time": ts, "pnl_yen": target, "legs": cnt, "reason": "TP"})
-                    st["pos"], st["last_exit"] = [], i
-                    continue
-
-                if cnt < 8:
-                    if side == "BUY" and lows[i] <= min(ep for ep, _ in pos) - space_px:
-                        pos.append((min(opens[i], min(ep for ep, _ in pos) - space_px) + spread_px, round(pos[-1][1] * 2.0, 2)))
-                    elif side == "SELL" and highs[i] >= max(ep for ep, _ in pos) + space_px:
-                        pos.append((max(opens[i], max(ep for ep, _ in pos) + space_px) - spread_px, round(pos[-1][1] * 2.0, 2)))
-
-            if not pos and (i - st["last_exit"] > CFG["REENTRY_BARS"]):
-                if side == "BUY" and lows[i] < bb_lo[i] and check_entry(mode, "BUY", i, macds, rsis, ema200, closes):
-                    pos.append((min(opens[i], bb_lo[i]) + spread_px, 1.0))
-                elif side == "SELL" and highs[i] > bb_up[i] and check_entry(mode, "SELL", i, macds, rsis, ema200, closes):
-                    pos.append((max(opens[i], bb_up[i]) - spread_px, 1.0))
-    return trades
-# ==============================================================================
-# backtest_fx_v14.py [Part 3 / 3]
-# 集計・比較グラフ・Discord送信・メイン実行
-# ==============================================================================
-def summarize(trades: list[dict[str, Any]]) -> dict[str, Any]:
-    sorted_t = sorted(trades, key=lambda x: x["exit_time"])
-    eq = float(CFG["INITIAL_CAPITAL"])
-    peak, max_dd = eq, 0.0
-    hist, pnls = [], []
-    for t in sorted_t:
-        mult = max(1.0, float(math.floor(eq / CFG["STEP_YEN"])))
-        pnl = t["pnl_yen"] * mult
-        eq += pnl
-        pnls.append(pnl)
-        peak = max(peak, eq)
-        dd = ((eq - peak) / peak) * 100.0
-        max_dd = min(max_dd, dd)
-        hist.append({"date": t["exit_time"], "eq_man": eq / 10000.0})
-    wins = [p for p in pnls if p > 0]
-    losses = [p for p in pnls if p <= 0]
-    pf = (sum(wins) / abs(sum(losses))) if losses else 99.9
-    sl_cnt = sum(1 for t in sorted_t if t["reason"] == "SL")
-    leg1_pct = (sum(1 for t in sorted_t if t["legs"] == 1) / len(sorted_t) * 100.0) if sorted_t else 0.0
-    return {
-        "cnt": len(sorted_t), "wr": (len(wins) / len(pnls) * 100.0) if pnls else 0.0,
-        "pf": pf, "sl": sl_cnt, "mdd": max_dd, "final": eq, "leg1": leg1_pct, "hist": hist,
+    states: dict[str, dict[str, dict[str, Any]]] = {
+        tk: {"BUY": {"pos": [], "last_exit": -999}, "SELL": {"pos": [], "last_exit": -999}}
+        for tk in aligned
     }
+    trades: list[dict[str, Any]] = []
+    history: list[dict[str, Any]] = []
 
+    for i, ts in enumerate(timeline):
+        if i < 30:
+            continue
+
+        # 1. 保有中ポジションの損切り・利確・追加ナンピン処理
+        for tk, df in aligned.items():
+            row = df.iloc[i]
+            if pd.isna(row["Close"]) or pd.isna(row["BB3_UP"]):
+                continue
+            _, spread_pips, pip_size, yen_per_pip_001 = FX_PAIRS[tk]
+            spread_px = spread_pips * pip_size
+            space_px = CFG["SPACE_PIPS"] * pip_size
+            o_px, h_px, l_px = row["Open"], row["High"], row["Low"]
+
+            for side in ("BUY", "SELL"):
+                st = states[tk][side]
+                pos: list[tuple[float, float]] = st["pos"]
+                if not pos:
+                    continue
+
+                tot_lots = sum(l for _, l in pos)
+                first_lot = pos[0][1]
+                cnt = len(pos)
+
+                if side == "BUY":
+                    pnl_w = sum(((l_px - spread_px) - ep) / pip_size * yen_per_pip_001 * l for ep, l in pos)
+                    pnl_b = sum(((h_px - spread_px) - ep) / pip_size * yen_per_pip_001 * l for ep, l in pos)
+                else:
+                    pnl_w = sum((ep - (h_px + spread_px)) / pip_size * yen_per_pip_001 * l for ep, l in pos)
+                    pnl_b = sum((ep - (l_px + spread_px)) / pip_size * yen_per_pip_001 * l for ep, l in pos)
+
+                # 個別SL判定（250pips）
+                max_loss = -(CFG["SL_PIPS"] * tot_lots * yen_per_pip_001)
+                if pnl_w <= max_loss:
+                    equity += max_loss
+                    trades.append({"exit_time": ts, "pair": FX_PAIRS[tk][0], "pnl": max_loss, "legs": cnt, "reason": "SL"})
+                    st["pos"], st["last_exit"] = [], i
+                    continue
+
+                # 利確判定
+                target = (CFG["TP1_PIPS"] * tot_lots * yen_per_pip_001) if cnt == 1 else ((nanpin_profit_base if cnt < 6 else mini_profit_base) * cnt * first_lot)
+                if pnl_b >= target:
+                    equity += target
+                    trades.append({"exit_time": ts, "pair": FX_PAIRS[tk][0], "pnl": target, "legs": cnt, "reason": "TP"})
+                    st["pos"], st["last_exit"] = [], i
+                    continue
+
+                # 追加ナンピン（既存通貨は最大通貨数制限に関わらず継続）
+                if cnt < 8:
+                    if side == "BUY" and l_px <= min(ep for ep, _ in pos) - space_px:
+                        pos.append((min(o_px, min(ep for ep, _ in pos) - space_px) + spread_px, round(pos[-1][1] * 2.0, 2)))
+                    elif side == "SELL" and h_px >= max(ep for ep, _ in pos) + space_px:
+                        pos.append((max(o_px, max(ep for ep, _ in pos) + space_px) - spread_px, round(pos[-1][1] * 2.0, 2)))
+
+        # 2. 口座全体の含み損益・DD計測 ＆ 35%DD緊急全決済ガード
+        floating_worst = 0.0
+        for tk, df in aligned.items():
+            row = df.iloc[i]
+            if pd.isna(row["Close"]):
+                continue
+            _, spread_pips, pip_size, yen_per_pip_001 = FX_PAIRS[tk]
+            spread_px = spread_pips * pip_size
+            for side in ("BUY", "SELL"):
+                pos = states[tk][side]["pos"]
+                if not pos:
+                    continue
+                if side == "BUY":
+                    floating_worst += sum(((row["Low"] - spread_px) - ep) / pip_size * yen_per_pip_001 * l for ep, l in pos)
+                else:
+                    floating_worst += sum((ep - (row["High"] + spread_px)) / pip_size * yen_per_pip_001 * l for ep, l in pos)
+
+        worst_eq = equity + floating_worst
+        peak_eq = max(peak_eq, equity)
+        dd_pct = ((worst_eq - peak_eq) / peak_eq) * 100.0
+        max_dd = min(max_dd, dd_pct)
+
+        if worst_eq < equity * (1.0 - CFG["MAX_DD_GUARD"]):
+            equity += floating_worst
+            trades.append({"exit_time": ts, "pair": "ALL(DD35%)", "pnl": floating_worst, "legs": 8, "reason": "DD35"})
+            for tk in states:
+                for side in ("BUY", "SELL"):
+                    if states[tk][side]["pos"]:
+                        states[tk][side]["pos"], states[tk][side]["last_exit"] = [], i
+
+        # 3. 新規エントリー判定（最大通貨ペア数制限を厳密適用）
+        for tk, df in aligned.items():
+            row = df.iloc[i]
+            if pd.isna(row["Close"]) or pd.isna(row["BB3_UP"]):
+                continue
+            active_cnt = sum(1 for t_k in states if states[t_k]["BUY"]["pos"] or states[t_k]["SELL"]["pos"])
+            if not states[tk]["BUY"]["pos"] and not states[tk]["SELL"]["pos"] and active_cnt >= max_active_pairs:
+                continue
+
+            _, spread_pips, pip_size, _ = FX_PAIRS[tk]
+            spread_px = spread_pips * pip_size
+            mult = min(CFG["MAX_FIRST_LOT"] / 0.01, max(1.0, float(math.floor(equity / CFG["STEP_YEN"]))))
+            macds = df["MACD"].values
+
+            for side in ("BUY", "SELL"):
+                st = states[tk][side]
+                if st["pos"] or (i - st["last_exit"] <= CFG["REENTRY_BARS"]):
+                    continue
+                if side == "BUY" and row["Low"] < row["BB3_LO"]:
+                    if sum(1 for a in range(1, 9) if i - a >= 0 and macds[i - a] < 0) < 8:
+                        st["pos"].append((min(row["Open"], row["BB3_LO"]) + spread_px, mult))
+                elif side == "SELL" and row["High"] > row["BB3_UP"]:
+                    if sum(1 for a in range(1, 9) if i - a >= 0 and macds[i - a] > 0) < 8:
+                        st["pos"].append((max(row["Open"], row["BB3_UP"]) - spread_px, mult))
+
+        if i % 24 == 0:
+            history.append({"date": ts, "eq_man": equity / 10000.0, "dd_pct": dd_pct})
+
+    wins = [t["pnl"] for t in trades if t["pnl"] > 0]
+    losses = [t["pnl"] for t in trades if t["pnl"] <= 0]
+    pf = (sum(wins) / abs(sum(losses))) if losses else 99.9
+    sl_cnt = sum(1 for t in trades if t["reason"] in ("SL", "DD35"))
+    return {
+        "cnt": len(trades), "wr": (len(wins) / len(trades) * 100.0) if trades else 0.0,
+        "pf": pf, "sl": sl_cnt, "mdd": max_dd, "final": equity, "hist": history,
+    }
+# ==============================================================================
+# backtest_fx_v15.py [Part 3 / 3]
+# 比較グラフ出力・Discord通知・メイン実行
+# ==============================================================================
 def main() -> None:
-    print("FX V14（エントリー指標比較検証）：データ取得中...")
-    h1_map = fetch_data()
-    if not h1_map:
+    print("FX V15（v2.3準拠：最大3通貨制限 vs 無制限5通貨）：データ取得中...")
+    timeline, aligned = fetch_aligned_data()
+    if len(timeline) == 0:
         return
 
-    res_map: dict[str, dict[str, Any]] = {}
-    lines = ["📊 **FX V14 エントリー指標比較検証（730日・50万円ステップ可変）**"]
-    for m in MODES:
-        all_t: list[dict[str, Any]] = []
-        for tk, df in h1_map.items():
-            all_t.extend(simulate_pair(tk, df, m))
-        s = summarize(all_t)
-        res_map[m] = s
-        lbl = MODE_INFO[m]["label"]
-        row = (
-            f"・**{lbl}**：{s['cnt']}回 (1段率{s['leg1']:.1f}%) | 勝率 **{s['wr']:.1f}%** (SL {s['sl']}回) | "
-            f"PF **{s['pf']:.2f}** | MDD {s['mdd']:.1f}% | 最終 **{s['final']/10000:,.1f}万**"
-        )
-        print(row)
-        lines.append(row)
+    res_5 = run_portfolio_sim(timeline, aligned, max_active_pairs=5)
+    res_3 = run_portfolio_sim(timeline, aligned, max_active_pairs=3)
 
-    fig, ax = plt.subplots(figsize=(12, 6))
-    for m in MODES:
-        df_h = pd.DataFrame(res_map[m]["hist"]).set_index("date")
-        ax.plot(df_h.index, df_h["eq_man"], label=MODE_INFO[m]["label"], color=MODE_INFO[m]["color"], linestyle=MODE_INFO[m]["ls"], linewidth=1.8)
-    ax.set_title("FX V14: Entry Filter Comparison [1H 730d / 500k Step]", fontsize=12, fontweight="bold")
-    ax.set_ylabel("Equity (10k JPY)")
-    ax.grid(True, linestyle="--", alpha=0.4)
-    ax.legend(loc="upper left", fontsize=9)
-    ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m"))
+    lines = [
+        "📊 **FX V15 検証結果（v2.3準拠：同時保有 最大3通貨制限 vs 5通貨無制限｜730日）**",
+        f"・**無制限 (最大5通貨同時)**：{res_5['cnt']}回 | 勝率 **{res_5['wr']:.1f}%** (SL {res_5['sl']}回) | "
+        f"PF **{res_5['pf']:.2f}** | 瞬間最大DD **{res_5['mdd']:.1f}%** | 最終 **{res_5['final']/10000:,.1f}万**",
+        f"・**v2.3本番 (最大3通貨制限)**：{res_3['cnt']}回 | 勝率 **{res_3['wr']:.1f}%** (SL {res_3['sl']}回) | "
+        f"PF **{res_3['pf']:.2f}** | 瞬間最大DD **{res_3['mdd']:.1f}%** | 最終 **{res_3['final']/10000:,.1f}万**",
+    ]
+    for l in lines:
+        print(l)
+
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(12, 7.5), sharex=True, gridspec_kw={"height_ratios": [2.8, 1.3]})
+    df5 = pd.DataFrame(res_5["hist"]).set_index("date")
+    df3 = pd.DataFrame(res_3["hist"]).set_index("date")
+
+    ax1.plot(df5.index, df5["eq_man"], label="Max 5 Pairs (Unrestricted)", color="#6B7280", linestyle="--", linewidth=1.6)
+    ax1.plot(df3.index, df3["eq_man"], label="Max 3 Pairs (v2.3 Production)", color="#16A34A", linewidth=2.0)
+    ax1.set_title("FX V15: Max 3 Active Pairs vs Max 5 Pairs [1H 730d / 500k Step]", fontsize=12, fontweight="bold")
+    ax1.set_ylabel("Equity (10k JPY)")
+    ax1.grid(True, linestyle="--", alpha=0.4)
+    ax1.legend(loc="upper left", fontsize=9.5)
+
+    ax2.plot(df5.index, df5["dd_pct"], label="Max 5 Pairs Floating DD (%)", color="#9CA3AF", linestyle="--", linewidth=1.2)
+    ax2.fill_between(df3.index, df3["dd_pct"], 0, color="#DC2626", alpha=0.25, label="Max 3 Pairs Floating DD (%)")
+    ax2.plot(df3.index, df3["dd_pct"], color="#DC2626", linewidth=1.3)
+    ax2.set_ylabel("Floating DD (%)")
+    ax2.grid(True, linestyle="--", alpha=0.4)
+    ax2.legend(loc="lower left", fontsize=9)
+    ax2.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m"))
     fig.autofmt_xdate()
     plt.tight_layout()
     plt.savefig(CFG["OUT_PNG"], dpi=150)
@@ -241,7 +269,7 @@ def main() -> None:
     if WEBHOOK_URL:
         with open(CFG["OUT_PNG"], "rb") as f:
             requests.post(WEBHOOK_URL, data={"content": "\n".join(lines)[:1950]}, files={"file": (CFG["OUT_PNG"], f, "image/png")}, timeout=25)
-        print("Discord FXチャンネルにV14比較結果を送信しました。")
+        print("Discord FXチャンネルにV15（最大3通貨比較）結果を送信しました。")
 
 if __name__ == "__main__":
     main()
