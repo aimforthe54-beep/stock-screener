@@ -9,7 +9,7 @@
       "buy_price": 2691.5,
       "buy_date": "2026-12-23",
       "strategy": "rsi",
-      "shares": null
+      "shares": 100
     },
     {
       "code": "9147",
@@ -19,7 +19,7 @@
       "buy_price": 5758.0,
       "buy_date": "2026-12-28",
       "strategy": "rsi",
-      "shares": null
+      "shares": 100
     }
   ]
 }
