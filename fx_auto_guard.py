@@ -46,14 +46,16 @@ def save_state(state: dict) -> None:
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
 
-def notify_discord(msg: str, reply_to_channel: bool = False) -> None:
+def notify_discord(msg: str) -> None:
+    """同一チャンネルへの二重投稿を防ぐため、Webhook優先（未設定時はBot API）で1回だけ送信"""
     text = msg[:1900]
     if WEBHOOK_URL:
         try:
             requests.post(WEBHOOK_URL, json={"content": text}, timeout=15)
+            return
         except Exception:
             pass
-    if reply_to_channel and BOT_TOKEN and FX_CHANNEL_ID:
+    if BOT_TOKEN and FX_CHANNEL_ID:
         try:
             host = "discord" + ".com"
             url = f"https://{host}/api/v10/channels/{FX_CHANNEL_ID}/messages"
@@ -176,12 +178,12 @@ def main() -> None:
     if manual == "MANUAL_STOP":
         state.update({"status": "STOP", "reason": "Discord手動緊急停止", "updated_at": now_jst.isoformat()})
         save_state(state)
-        notify_discord("🚨 **【FX緊急停止発動】** Discordコマンドにより全ポジション決済＆新規停止を指示しました。", reply_to_channel=True)
+        notify_discord("🚨 **【FX緊急停止発動】** Discordコマンドにより全ポジション決済＆新規停止を指示しました。")
         return
     if manual == "MANUAL_RESUME":
         state.update({"status": "NORMAL", "reason": "Discord手動再開", "updated_at": now_jst.isoformat()})
         save_state(state)
-        notify_discord("✅ **【FX自動売買再開】** 緊急停止を解除し、通常稼働（NORMAL）に戻しました。", reply_to_channel=True)
+        notify_discord("✅ **【FX自動売買再開】** 緊急停止を解除し、通常稼働（NORMAL）に戻しました。")
         return
 
     news_reason, news_ok = check_breaking_news()
@@ -206,18 +208,18 @@ def main() -> None:
         state.update({"status": "STOP", "reason": danger_reason, "updated_at": now_jst.isoformat()})
         save_state(state)
         if prev_status != "STOP":
-            notify_discord(f"🚨 **【FX自動緊急停止】** `{danger_reason}` を検知したため、MT4へ全決済＆新規ロックを発信しました。", reply_to_channel=True)
+            notify_discord(f"🚨 **【FX自動緊急停止】** `{danger_reason}` を検知したため、MT4へ全決済＆新規ロックを発信しました。")
     else:
         if prev_status == "STOP" and state.get("reason") != "Discord手動緊急停止":
             state.update({"status": "NORMAL", "reason": "警戒時間帯終了・自動復旧", "updated_at": now_jst.isoformat()})
             save_state(state)
-            notify_discord("✅ **【FX自動復旧】** 重要指標・警戒時間帯が終了したため、通常稼働（NORMAL）へ自動復帰しました。", reply_to_channel=True)
+            notify_discord("✅ **【FX自動復旧】** 重要指標・警戒時間帯が終了したため、通常稼働（NORMAL）へ自動復帰しました。")
         else:
             state["updated_at"] = now_jst.isoformat()
             save_state(state)
 
     if ask_status:
-        notify_discord(format_status_report(state), reply_to_channel=True)
+        notify_discord(format_status_report(state))
 
 if __name__ == "__main__":
     main()
