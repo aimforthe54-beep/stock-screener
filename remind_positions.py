@@ -1,6 +1,6 @@
 # ==============================================================================
 # manage_positions.py [Part 1 / 4]
-# 保有銘柄14:50リマインド（2・4位業種ボラ別TP/トリガー・3・5位維持・旧JSON互換）
+# 保有銘柄14:50リマインド（業種ボラ別TP/トリガー・権利落ち配当額＆実質損益表示対応）
 # ==============================================================================
 import argparse
 import datetime
@@ -23,6 +23,7 @@ logging.getLogger("yfinance").setLevel(logging.CRITICAL)
 BOT_TOKEN = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
 POSITION_INPUT_CHANNEL_ID = os.environ.get("DISCORD_POSITION_CHANNEL_ID", "").strip()
 WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
+BUDGET_CHANNEL_ID = os.environ.get("DISCORD_BUDGET_CHANNEL_ID", "").strip()
 SKIP_HOLIDAY = os.environ.get("SKIP_HOLIDAY", "true").strip().lower() == "true"
 
 POSITION_STATE_FILE = "positions.json"
@@ -109,7 +110,6 @@ def round_to_tick(price: float, mode: str = "nearest") -> float:
         tick = 10.0
     else:
         tick = 50.0
-
     ratio = price / tick
     if mode == "floor":
         rounded = math.floor(ratio + 1e-9) * tick
@@ -123,7 +123,7 @@ def fmt_price(price: float) -> str:
     return f"{price:,.1f}" if (price * 10) % 10 != 0 else f"{int(round(price)):,}"
 # ==============================================================================
 # manage_positions.py [Part 2 / 4]
-# 業種情報取得・業種ボラ別TP/トリガー判定（2・4位適用 / 3・5位維持）・権利落ち判定
+# 業種情報・業種ボラ別TP・次回配当額＆保有中の獲得済み配当額取得
 # ==============================================================================
 def load_sector_map() -> dict[str, tuple[str, str]]:
     if os.path.exists(CACHE_CSV_FILE):
@@ -138,11 +138,7 @@ def load_sector_map() -> dict[str, tuple[str, str]]:
         res.encoding = res.apparent_encoding
         soup = BeautifulSoup(res.text, "html.parser")
         xls_url = next(
-            (
-                a["href"] if a["href"].startswith("http") else JPX_BASE + a["href"]
-                for a in soup.find_all("a", href=True)
-                if "data_j" in a["href"] and a["href"].endswith((".xls", ".xlsx"))
-            ),
+            (a["href"] if a["href"].startswith("http") else JPX_BASE + a["href"] for a in soup.find_all("a", href=True) if "data_j" in a["href"] and a["href"].endswith((".xls", ".xlsx"))),
             f"{JPX_BASE}/markets/statistics-equities/misc/tvdivq0000001vg2-att/data_j.xls",
         )
         df = pd.read_excel(io.BytesIO(requests.get(xls_url, headers=HEADERS, timeout=25).content))
@@ -163,7 +159,6 @@ def load_sector_map() -> dict[str, tuple[str, str]]:
         return {}
 
 def estimate_sector_targets(sector: str, sector_map: dict[str, tuple[str, str]], strategy: str) -> tuple[float, float, str]:
-    """銘柄の戦略と業種ボラに応じた (固定TP%, M4利益追従トリガー%, ラベル) を返す"""
     if strategy == "dsc":
         return 7.0, 7.0, "DSC"
     if strategy == "squeeze":
@@ -198,7 +193,11 @@ def estimate_sector_targets(sector: str, sector_map: dict[str, tuple[str, str]],
         pass
     return 3.0, 2.5, "中ボラ"
 
-def check_is_ex_div_tomorrow(ticker_code: str, next_td: datetime.date) -> bool:
+def fetch_dividend_status(ticker_code: str, buy_date: datetime.date, today_date: datetime.date, next_td: datetime.date) -> tuple[bool, float, float]:
+    """戻り値: (明日が権利落ち日か, 1株予想配当額, 買付日〜今日までに獲得済みの1株配当額)"""
+    is_ex_tmrw = False
+    next_div_ps = 0.0
+    earned_div_ps = 0.0
     try:
         t = yf.Ticker(ticker_code)
         cal = t.calendar
@@ -212,13 +211,36 @@ def check_is_ex_div_tomorrow(ticker_code: str, next_td: datetime.date) -> bool:
                 ex_date = ex_d.date()
             elif isinstance(ex_d, datetime.date):
                 ex_date = ex_d
+            raw_d = cal.get("Dividend Rate") or cal.get("Dividend")
+            if isinstance(raw_d, (int, float)) and raw_d > 0:
+                next_div_ps = float(raw_d)
+
+        info = t.info or {}
         if ex_date is None:
-            ts = t.info.get("exDividendDate")
+            ts = info.get("exDividendDate")
             if isinstance(ts, (int, float)) and ts > 0:
                 ex_date = datetime.datetime.fromtimestamp(ts, tz=JST).date()
-        return ex_date == next_td
+        if next_div_ps <= 0:
+            ld = info.get("lastDividendValue")
+            if isinstance(ld, (int, float)) and ld > 0:
+                next_div_ps = float(ld)
+
+        divs = t.dividends
+        if divs is not None and not divs.empty:
+            if next_div_ps <= 0:
+                next_div_ps = float(divs.iloc[-1])
+            for idx_ts, val in divs.items():
+                d_ex = idx_ts.date() if hasattr(idx_ts, "date") else idx_ts
+                if buy_date < d_ex <= today_date and float(val) > 0:
+                    earned_div_ps += float(val)
+
+        if ex_date == next_td:
+            is_ex_tmrw = True
+        if earned_div_ps <= 0 and ex_date is not None and buy_date < ex_date <= today_date and next_div_ps > 0:
+            earned_div_ps = next_div_ps
     except Exception:
-        return False
+        pass
+    return is_ex_tmrw, next_div_ps, earned_div_ps
 
 def is_topix_m4_mode() -> bool:
     try:
@@ -226,26 +248,45 @@ def is_topix_m4_mode() -> bool:
         if isinstance(raw.columns, pd.MultiIndex):
             raw.columns = raw.columns.get_level_values(0)
         c = raw["Close"]
-        now = float(c.iloc[-1])
-        ma5 = float(c.rolling(5).mean().iloc[-1])
-        ma20 = float(c.rolling(20).mean().iloc[-1])
-        std20 = float(c.rolling(20).std().iloc[-1])
-        ma25 = float(c.rolling(25).mean().iloc[-1])
-        bb15 = ma20 + std20 * 1.5
-        return bool((now > ma5) and (ma5 > ma25) and (now < bb15))
+        now, ma5, ma20, std20, ma25 = float(c.iloc[-1]), float(c.rolling(5).mean().iloc[-1]), float(c.rolling(20).mean().iloc[-1]), float(c.rolling(20).std().iloc[-1]), float(c.rolling(25).mean().iloc[-1])
+        return bool((now > ma5) and (ma5 > ma25) and (now < (ma20 + std20 * 1.5)))
     except Exception:
         return False
 # ==============================================================================
 # manage_positions.py [Part 3 / 4]
-# Discord保有入力の自動解析・positions.json 同期（旧スキーマ正規化対応）
+# Discord保有入力・予算取得・positions.json 同期
 # ==============================================================================
+def fetch_current_budget(default_budget: int = 1_000_000) -> int:
+    if not BOT_TOKEN or not BUDGET_CHANNEL_ID:
+        return default_budget
+    try:
+        host = "discord" + ".com"
+        url = f"https://{host}/api/v10/channels/{BUDGET_CHANNEL_ID}/messages?limit=15"
+        res = requests.get(url, headers={"Authorization": f"Bot {BOT_TOKEN}"}, timeout=15)
+        res.raise_for_status()
+        for msg in res.json():
+            if msg.get("author", {}).get("bot"):
+                continue
+            cleaned = msg.get("content", "").replace(",", "").replace("，", "").strip()
+            m_oku = re.search(r"(\d+(?:\.\d+)?)\s*億", cleaned)
+            if m_oku:
+                return int(float(m_oku.group(1)) * 100_000_000)
+            m_man = re.search(r"(\d+(?:\.\d+)?)\s*万", cleaned)
+            if m_man:
+                return int(float(m_man.group(1)) * 10_000)
+            m_num = re.search(r"(?<!\d)(\d{6,9})(?!\d)", cleaned)
+            if m_num:
+                return int(m_num.group(1))
+    except Exception:
+        pass
+    return default_budget
+
 def normalize_position_record(raw_p: dict[str, Any], default_date: datetime.date) -> dict[str, Any] | None:
     if not isinstance(raw_p, dict):
         return None
     code = str(raw_p.get("code") or raw_p.get("ticker", "")).replace(".T", "").strip()
     if not code:
         return None
-
     buy_val = None
     for k in ("buy_price", "entry_price", "price", "avg_price", "cost"):
         if raw_p.get(k) is not None:
@@ -256,16 +297,11 @@ def normalize_position_record(raw_p: dict[str, Any], default_date: datetime.date
                 continue
     if buy_val is None or buy_val <= 0:
         return None
-
     b_date_str = str(raw_p.get("buy_date") or raw_p.get("entry_date") or raw_p.get("date") or default_date.isoformat())
     return {
-        "code": code,
-        "ticker": f"{code}.T",
-        "name": str(raw_p.get("name", "")),
-        "sector": str(raw_p.get("sector", "その他")),
-        "buy_price": buy_val,
-        "buy_date": b_date_str,
-        "strategy": str(raw_p.get("strategy", "rsi")),
+        "code": code, "ticker": f"{code}.T", "name": str(raw_p.get("name", "")),
+        "sector": str(raw_p.get("sector", "その他")), "buy_price": buy_val,
+        "buy_date": b_date_str, "strategy": str(raw_p.get("strategy", "rsi")),
     }
 
 def load_positions_state(default_date: datetime.date) -> dict[str, Any]:
@@ -306,9 +342,8 @@ def sync_positions_from_discord(
     if not BOT_TOKEN or not POSITION_INPUT_CHANNEL_ID:
         save_positions_state(state)
         return state
-
     try:
-        host = "discord.com"
+        host = "discord" + ".com"
         url = f"https://{host}/api/v10/channels/{POSITION_INPUT_CHANNEL_ID}/messages?limit=30"
         res = requests.get(url, headers={"Authorization": f"Bot {BOT_TOKEN}"}, timeout=15)
         res.raise_for_status()
@@ -331,29 +366,21 @@ def sync_positions_from_discord(
             state["last_message_id"] = mid
             continue
 
-        content = msg.get("content", "").strip()
-        for line in content.splitlines():
+        for line in msg.get("content", "").strip().splitlines():
             line_s = line.strip()
             if not line_s:
                 continue
-
             if any(w in line_s for w in ("全売却", "全部売却", "リセット", "ノーポジ")):
                 positions = []
                 continue
-
             m_sell = re.search(r"(\d{4})\D{0,10}(?:売|決済|利確|損切|手仕舞|撤退)", line_s)
             if m_sell:
-                c_del = m_sell.group(1)
-                positions = [p for p in positions if str(p.get("code")) != c_del]
+                positions = [p for p in positions if str(p.get("code")) != m_sell.group(1)]
                 continue
-
             m_buy = re.search(r"(\d{4})\D{1,12}?(\d+(?:\.\d+)?)", line_s)
-            if m_buy:
+            if m_buy and float(m_buy.group(2)) >= 10.0:
                 c_add = m_buy.group(1)
                 price_add = float(m_buy.group(2))
-                if price_add < 10.0:
-                    continue
-
                 m_dt = re.search(r"(\d{1,2})/(\d{1,2})", line_s)
                 if m_dt:
                     mm, dd = int(m_dt.group(1)), int(m_dt.group(2))
@@ -364,20 +391,12 @@ def sync_positions_from_discord(
                         b_date = today_date
                 else:
                     b_date = today_date
-
                 name, sector = sector_map.get(f"{c_add}.T", ("", "その他"))
-                st_hint = parse_strategy_hint(line_s)
                 positions = [p for p in positions if str(p.get("code")) != c_add]
                 positions.append({
-                    "code": c_add,
-                    "ticker": f"{c_add}.T",
-                    "name": name,
-                    "sector": sector,
-                    "buy_price": price_add,
-                    "buy_date": b_date.isoformat(),
-                    "strategy": st_hint,
+                    "code": c_add, "ticker": f"{c_add}.T", "name": name, "sector": sector,
+                    "buy_price": price_add, "buy_date": b_date.isoformat(), "strategy": parse_strategy_hint(line_s),
                 })
-
         state["last_message_id"] = mid
 
     state["positions"] = positions
@@ -391,21 +410,18 @@ def fetch_realtime_quote(ticker_code: str) -> tuple[float | None, float | None]:
             return None, None
         if isinstance(raw.columns, pd.MultiIndex):
             raw.columns = raw.columns.get_level_values(0)
-        now_p = float(raw["Close"].iloc[-1])
-        high_p = float(raw["High"].iloc[-1])
-        return now_p, high_p
+        return float(raw["Close"].iloc[-1]), float(raw["High"].iloc[-1])
     except Exception:
         return None, None
 # ==============================================================================
 # manage_positions.py [Part 4 / 4]
-# 14:50 大引け前リマインド判定・Discord通知送信
+# 14:50 大引け前リマインド判定・獲得配当額＆実質トータル損益表示・Discord送信
 # ==============================================================================
 def send_discord(lines: list[str]) -> None:
     if not WEBHOOK_URL:
         print("\n".join(lines))
         return
-    text = "\n".join(lines)
-    res = requests.post(WEBHOOK_URL, json={"content": text[:1900]}, timeout=20)
+    res = requests.post(WEBHOOK_URL, json={"content": "\n".join(lines)[:1900]}, timeout=20)
     res.raise_for_status()
 
 def main() -> None:
@@ -419,6 +435,7 @@ def main() -> None:
         print(f"[{today_date}] 東証休場日のためスキップします。")
         return
 
+    budget = fetch_current_budget(1_000_000)
     sector_map = load_sector_map()
     state = load_positions_state(today_date)
     state = sync_positions_from_discord(state, sector_map, today_date)
@@ -458,19 +475,34 @@ def main() -> None:
         trig_price = round_to_tick(buy_p * (1.0 + trig_pct / 100.0), mode="ceil")
         cut5_price = round_to_tick(buy_p * 1.005, mode="ceil")
 
-        is_ex_div_tmrw = check_is_ex_div_tomorrow(ticker, next_td)
+        est_shares = max(100, math.floor(budget / (buy_p * 100)) * 100) if buy_p * 100 <= budget else 100
+        is_ex_div_tmrw, next_div_ps, earned_div_ps = fetch_dividend_status(ticker, buy_d, today_date, next_td)
 
         if now_p is not None and buy_p > 0:
-            pnl_pct = ((now_p - buy_p) / buy_p) * 100.0
-            price_txt = f"現在値: **{fmt_price(now_p)}円** ({pnl_pct:+.2f}%)｜買値: {fmt_price(buy_p)}円"
+            cap_pct = ((now_p - buy_p) / buy_p) * 100.0
+            cap_yen = (now_p - buy_p) * est_shares
+            if earned_div_ps > 0:
+                div_yen = earned_div_ps * est_shares
+                tot_yen = cap_yen + div_yen
+                tot_pct = ((now_p + earned_div_ps - buy_p) / buy_p) * 100.0
+                judge = "実質プラス圏" if tot_yen >= 0 else "配当込みでもマイナス"
+                price_txt = (
+                    f"現在値: **{fmt_price(now_p)}円**（買値: {fmt_price(buy_p)}円 / 推定{est_shares}株）\n"
+                    f"　└ 損益内訳: 株価のみ {cap_pct:+.2f}%({cap_yen:+,.0f}円) ＋ 💰獲得配当 **+{earned_div_ps:.1f}円/株(+{div_yen:,.0f}円)** ＝ **実質 {tot_pct:+.2f}%({tot_yen:+,.0f}円｜{judge})**"
+                )
+            else:
+                price_txt = f"現在値: **{fmt_price(now_p)}円** ({cap_pct:+.2f}% / {cap_yen:+,.0f}円)｜買値: {fmt_price(buy_p)}円"
         else:
-            pnl_pct = 0.0
             price_txt = f"買値: **{fmt_price(buy_p)}円**（現在値取得不可）"
 
         alerts: list[str] = []
 
         if is_ex_div_tmrw:
-            alerts.append("💰 **【重要】明日が権利落ち日（配当落ち）です！** 配当落ちの窓開け・逆指値刈られリスクを避ける場合は **本日15:25までに引成で手仕舞い検討**")
+            if next_div_ps > 0:
+                tmrw_div_yen = next_div_ps * est_shares
+                alerts.append(f"💰 **【明日が権利落ち日】** 跨いで保有すると予想配当 **+{next_div_ps:.1f}円/株（{est_shares}株で約+{tmrw_div_yen:,.0f}円）** を獲得できます！")
+            else:
+                alerts.append("💰 **【明日が権利落ち日】** 跨いで保有すると配当獲得の権利が確定します。")
 
         if held_days >= 10:
             alerts.append("🚨 **【10営業日目・最終期限】ルール通り本日大引け（引成）で全株手仕舞いしてください！**")
