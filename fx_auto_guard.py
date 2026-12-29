@@ -1,6 +1,6 @@
 # ==============================================================================
 # fx_auto_guard.py [Part 1 / 2]
-# FX自動緊急停止ガード（重要経済指標・Discordコマンド・長文誤反応防止対応）
+# FX自動緊急停止ガード（重要経済指標・Discordコマンド・PC死活監視対応）
 # ==============================================================================
 import datetime
 import json
@@ -13,6 +13,9 @@ WEBHOOK_URL = os.environ.get("DISCORD_FX_GUARD_WEBHOOK_URL", "").strip()
 BOT_TOKEN = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
 FX_CHANNEL_ID = os.environ.get("DISCORD_FX_GUARD_CHANNEL_ID", "").strip()
 
+# MT4監視EAの定時レポート間隔に合わせて調整（例：1時間おきなら75、2時間おきなら135）
+HEARTBEAT_TIMEOUT_MIN = 135
+
 HIGH_IMPACT_EVENTS = (
     "Non-Farm", "Nonfarm", "NFP", "CPI", "Consumer Price Index",
     "FOMC", "Interest Rate Decision", "BOJ", "Bank of Japan",
@@ -24,6 +27,7 @@ def load_state() -> dict:
             with open(STATE_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
                 data.setdefault("fail_counts", {"calendar": 0})
+                data.setdefault("heartbeat_alerted", False)
                 return data
         except Exception:
             pass
@@ -33,6 +37,7 @@ def load_state() -> dict:
         "updated_at": "",
         "last_msg_id": None,
         "fail_counts": {"calendar": 0},
+        "heartbeat_alerted": False,
     }
 
 def save_state(state: dict) -> None:
@@ -50,8 +55,7 @@ def notify_discord(msg: str) -> None:
             print(f"[Warn] Webhook送信失敗: {e}")
     if BOT_TOKEN and FX_CHANNEL_ID:
         try:
-            host = "discord" + ".com"
-            url = f"https://{host}/api/v10/channels/{FX_CHANNEL_ID}/messages"
+            url = f"https://discord.com{FX_CHANNEL_ID}/messages"
             r = requests.post(
                 url,
                 headers={"Authorization": f"Bot {BOT_TOKEN}", "Content-Type": "application/json"},
@@ -62,25 +66,27 @@ def notify_discord(msg: str) -> None:
         except Exception as e:
             print(f"[Warn] Bot送信失敗: {e}")
 
-def check_discord_commands(state: dict) -> tuple[str | None, bool]:
+def check_discord_and_heartbeat(state: dict, now_utc: datetime.datetime) -> tuple[str | None, bool, float | None]:
     if not BOT_TOKEN or not FX_CHANNEL_ID:
-        return None, False
+        return None, False, None
     try:
-        host = "discord" + ".com"
-        url = f"https://{host}/api/v10/channels/{FX_CHANNEL_ID}/messages?limit=15"
+        url = f"https://discord.com{FX_CHANNEL_ID}/messages?limit=20"
         res = requests.get(url, headers={"Authorization": f"Bot {BOT_TOKEN}"}, timeout=15)
         res.raise_for_status()
         msgs = list(reversed(res.json()))
         last_id = state.get("last_msg_id")
-
         msg_ids = [str(m.get("id", "")) for m in msgs]
         started = (last_id is None) or (str(last_id) not in msg_ids)
 
-        decision = None
-        ask_status = False
-
+        decision, ask_status, latest_mt4_dt = None, False, None
         for m in msgs:
             mid = str(m.get("id", ""))
+            content = m.get("content", "").strip()
+            # MT4側（AccountManager）の定時レポートや応答を検知して時刻を記録
+            if m.get("author", {}).get("bot") and ("口座残高" in content or "MT4" in content):
+                ts = m.get("timestamp", "")
+                if ts:
+                    latest_mt4_dt = datetime.datetime.fromisoformat(ts).astimezone(datetime.timezone.utc)
             if not started:
                 if mid == str(last_id):
                     started = True
@@ -88,47 +94,50 @@ def check_discord_commands(state: dict) -> tuple[str | None, bool]:
             if m.get("author", {}).get("bot"):
                 state["last_msg_id"] = mid
                 continue
-            txt = m.get("content", "").strip()
-            # 20文字以上の長文（マニュアルやメモ等）はコマンド誤爆防止のため無視する
-            if len(txt) >= 20:
+            if len(content) >= 20:
                 state["last_msg_id"] = mid
                 continue
-            low = txt.lower()
-            if any(w in txt for w in ("緊急停止", "全決済", "ストップ", "STOP")):
+            low = content.lower()
+            if any(w in content for w in ("緊急停止", "全決済", "ストップ", "STOP")):
                 decision = "MANUAL_STOP"
-            elif any(w in txt for w in ("再開", "解除", "NORMAL")):
+            elif any(w in content for w in ("再開", "解除", "NORMAL")):
                 decision = "MANUAL_RESUME"
             elif any(w in low for w in ("確認", "稼働状況", "状況", "状態", "status", "?")):
                 ask_status = True
             state["last_msg_id"] = mid
-        return decision, ask_status
+
+        silent_min = (now_utc - latest_mt4_dt).total_seconds() / 60.0 if latest_mt4_dt else None
+        return decision, ask_status, silent_min
     except Exception as e:
         print(f"[Warn] Discord読み取りエラー: {e}")
-        return None, False
-
+        return None, False, None
 # ==============================================================================
 # fx_auto_guard.py [Part 2 / 2]
-# 重要経済指標チェック・ステータス表示・メイン処理
+# 重要経済指標チェック・PC停止警告・メイン処理
 # ==============================================================================
+def is_fx_market_open(now_utc: datetime.datetime) -> bool:
+    # 土曜00:00 UTC〜日曜21:00 UTC（日本時間土曜朝〜月曜早朝）の休場時間帯は監視除外
+    wd = now_utc.weekday()
+    if wd == 5:
+        return False
+    if wd == 6 and now_utc.hour < 21:
+        return False
+    return True
+
 def check_upcoming_economic_event(now_utc: datetime.datetime) -> tuple[str | None, bool]:
     try:
-        cal_host = "nfs.faireconomy" + ".media"
-        res = requests.get(f"https://{cal_host}/ff_calendar_thisweek.json", timeout=12)
+        res = requests.get("https://faireconomy.media", timeout=12)
         res.raise_for_status()
         events = res.json()
         if not isinstance(events, list):
             return None, False
-
         for ev in events:
-            if ev.get("impact") != "High":
-                continue
-            if ev.get("country") not in ("USD", "JPY", "EUR", "GBP", "AUD"):
+            if ev.get("impact") != "High" or ev.get("country") not in ("USD", "JPY", "EUR", "GBP", "AUD"):
                 continue
             title = str(ev.get("title", ""))
             if not any(k.lower() in title.lower() for k in HIGH_IMPACT_EVENTS):
                 continue
-            dt_str = str(ev.get("date", ""))
-            ev_dt = datetime.datetime.fromisoformat(dt_str).astimezone(datetime.timezone.utc)
+            ev_dt = datetime.datetime.fromisoformat(str(ev.get("date", ""))).astimezone(datetime.timezone.utc)
             diff_min = (ev_dt - now_utc).total_seconds() / 60.0
             if -30.0 <= diff_min <= 45.0:
                 return f"重要経済指標({ev.get('country')} {title})", True
@@ -152,7 +161,18 @@ def main() -> None:
     prev_status = state.get("status", "NORMAL")
     fails = state.setdefault("fail_counts", {"calendar": 0})
 
-    manual, ask_status = check_discord_commands(state)
+    manual, ask_status, silent_min = check_discord_and_heartbeat(state, now_utc)
+
+    # 自宅PC（MT4）の死活監視チェック
+    if is_fx_market_open(now_utc) and silent_min is not None:
+        if silent_min >= HEARTBEAT_TIMEOUT_MIN:
+            if not state.get("heartbeat_alerted", False):
+                notify_discord(f"⚠️ **【自宅PC・MT4通信断の疑い】** MT4からの定期報告が `{int(silent_min)}分` 途絶えています。PC電源・ネット回線・MT4アプリを確認してください。")
+                state["heartbeat_alerted"] = True
+        else:
+            if state.get("heartbeat_alerted", False):
+                notify_discord("✅ **【MT4通信復旧】** 自宅PCのMT4からの報告再開を確認しました。")
+            state["heartbeat_alerted"] = False
 
     if manual == "MANUAL_STOP":
         state.update({"status": "STOP", "reason": "Discord手動緊急停止", "updated_at": now_jst.isoformat()})
@@ -166,12 +186,9 @@ def main() -> None:
         return
 
     cal_reason, cal_ok = check_upcoming_economic_event(now_utc)
-    if not cal_ok:
-        fails["calendar"] = fails.get("calendar", 0) + 1
-        if fails["calendar"] == 2:
-            notify_discord("⚠️ **【監視エラー警告】** 経済指標カレンダーの取得に連続失敗しました。")
-    else:
-        fails["calendar"] = 0
+    fails["calendar"] = 0 if cal_ok else fails.get("calendar", 0) + 1
+    if fails["calendar"] == 2:
+        notify_discord("⚠️ **【監視エラー警告】** 経済指標カレンダーの取得に連続失敗しました。")
 
     if cal_reason:
         state.update({"status": "STOP", "reason": cal_reason, "updated_at": now_jst.isoformat()})
