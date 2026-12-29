@@ -15,8 +15,8 @@ BOT_TOKEN = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
 FX_CHANNEL_ID = os.environ.get("DISCORD_FX_GUARD_CHANNEL_ID", "").strip()
 
 DANGER_KEYWORDS = (
-    "為替介入", "レートチェック", "緊急利上げ", "緊急利下げ", "緊急会合",
-    "金融危機", "破綻",
+    "為替介入", "レートチェック", "緊急利上げ", "緊急利下げ",
+    "日銀 緊急", "FRB 緊急", "FOMC 緊急", "金融危機", "銀行破綻",
     "currency intervention", "emergency rate", "flash crash",
 )
 
@@ -47,30 +47,31 @@ def save_state(state: dict) -> None:
         json.dump(state, f, ensure_ascii=False, indent=2)
 
 def notify_discord(msg: str) -> None:
-    """同一チャンネルへの二重投稿を防ぐため、Webhook優先（未設定時はBot API）で1回だけ送信"""
     text = msg[:1900]
     if WEBHOOK_URL:
         try:
-            requests.post(WEBHOOK_URL, json={"content": text}, timeout=15)
+            r = requests.post(WEBHOOK_URL, json={"content": text}, timeout=15)
+            r.raise_for_status()
             return
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[Warn] Webhook送信失敗: {e}")
     if BOT_TOKEN and FX_CHANNEL_ID:
         try:
             host = "discord" + ".com"
             url = f"https://{host}/api/v10/channels/{FX_CHANNEL_ID}/messages"
-            requests.post(
+            r = requests.post(
                 url,
                 headers={"Authorization": f"Bot {BOT_TOKEN}", "Content-Type": "application/json"},
                 json={"content": text},
                 timeout=15,
             )
-        except Exception:
-            pass
+            r.raise_for_status()
+        except Exception as e:
+            print(f"[Warn] Bot送信失敗: {e}")
 
 def check_discord_commands(state: dict) -> tuple[str | None, bool]:
-    """戻り値: (手動指示 'MANUAL_STOP'/'MANUAL_RESUME'/None, 状況確認リクエスト有無)"""
     if not BOT_TOKEN or not FX_CHANNEL_ID:
+        print(f"[Warn] 環境変数未設定: BOT_TOKEN={bool(BOT_TOKEN)}, FX_CHANNEL_ID={bool(FX_CHANNEL_ID)}")
         return None, False
     try:
         host = "discord" + ".com"
@@ -79,9 +80,14 @@ def check_discord_commands(state: dict) -> tuple[str | None, bool]:
         res.raise_for_status()
         msgs = list(reversed(res.json()))
         last_id = state.get("last_msg_id")
-        started = last_id is None
+
+        # last_idが取得した15件の中に存在しない場合は先頭から処理する（永久スキップ防止）
+        msg_ids = [str(m.get("id", "")) for m in msgs]
+        started = (last_id is None) or (str(last_id) not in msg_ids)
+
         decision = None
         ask_status = False
+        print(f"[Info] 取得件数={len(msgs)}, last_msg_id={last_id}, started={started}")
 
         for m in msgs:
             mid = str(m.get("id", ""))
@@ -93,6 +99,7 @@ def check_discord_commands(state: dict) -> tuple[str | None, bool]:
                 state["last_msg_id"] = mid
                 continue
             txt = m.get("content", "").strip()
+            print(f"[Info] ユーザー発言(id={mid}): '{txt}'")
             low = txt.lower()
             if any(w in txt for w in ("緊急停止", "全決済", "ストップ", "STOP")):
                 decision = "MANUAL_STOP"
@@ -112,7 +119,7 @@ def check_discord_commands(state: dict) -> tuple[str | None, bool]:
 def check_breaking_news() -> tuple[str | None, bool]:
     g_host = "news.google" + ".com"
     rss_urls = [
-        f"https://{g_host}/rss/search?q=%E7%82%BA%E6%9B%BF%E4%BB%8B%E5%85%A5+OR+%E3%83%AC%E3%83%BC%E3%83%88%E3%83%81%E3%82%A7%E3%83%83%E3%82%AF+OR+%E7%B7%8A%E6%80%A5%E4%BC%9A%E5%90%88&hl=ja&gl=JP&ceid=JP:ja",
+        f"https://{g_host}/rss/search?q=%E7%82%BA%E6%9B%BF%E4%BB%8B%E5%85%A5+OR+%E3%83%AC%E3%83%BC%E3%83%88%E3%83%81%E3%82%A7%E3%83%83%E3%82%AF+OR+%E7%B7%8A%E6%80%A5%E5%88%A9%E4%B8%8A%E3%81%92&hl=ja&gl=JP&ceid=JP:ja",
         f"https://{g_host}/rss/search?q=currency+intervention+OR+emergency+rate+OR+flash+crash&hl=en-US&gl=US&ceid=US:en",
     ]
     any_success = False
@@ -175,6 +182,8 @@ def main() -> None:
     fails = state.setdefault("fail_counts", {"news": 0, "calendar": 0})
 
     manual, ask_status = check_discord_commands(state)
+    print(f"[Info] コマンド判定: manual={manual}, ask_status={ask_status}, prev_status={prev_status}")
+
     if manual == "MANUAL_STOP":
         state.update({"status": "STOP", "reason": "Discord手動緊急停止", "updated_at": now_jst.isoformat()})
         save_state(state)
