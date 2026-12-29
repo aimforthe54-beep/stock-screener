@@ -1,6 +1,6 @@
 # ==============================================================================
-# fx_auto_guard.py
-# FX自動緊急停止ガード（突発ニュース・重要経済指標・Discordコマンド・URL死活監視）
+# fx_auto_guard.py [Part 1 / 2]
+# FX自動緊急停止ガード（金融突発ニュース・重要経済指標・Discordコマンド・死活監視）
 # ==============================================================================
 import datetime
 import json
@@ -16,8 +16,8 @@ FX_CHANNEL_ID = os.environ.get("DISCORD_FX_GUARD_CHANNEL_ID", "").strip()
 
 DANGER_KEYWORDS = (
     "為替介入", "レートチェック", "緊急利上げ", "緊急利下げ", "緊急会合",
-    "宣戦布告", "ミサイル発射", "軍事攻撃", "大規模侵攻", "金融危機", "破綻",
-    "currency intervention", "emergency rate", "flash crash", "martial law",
+    "金融危機", "破綻",
+    "currency intervention", "emergency rate", "flash crash",
 )
 
 HIGH_IMPACT_EVENTS = (
@@ -73,7 +73,7 @@ def check_discord_manual_override(state: dict) -> str | None:
                     started = True
                 continue
             if m.get("author", {}).get("bot"):
-                state["last_msg_id"] = mid
+                state["last_message_id"] = mid
                 continue
             txt = m.get("content", "").strip()
             if any(w in txt for w in ("緊急停止", "全決済", "ストップ", "STOP")):
@@ -90,7 +90,7 @@ def check_breaking_news() -> tuple[str | None, bool]:
     """戻り値: (危険検知理由, 通信成功フラグ)"""
     g_host = "news.google" + ".com"
     rss_urls = [
-        f"https://{g_host}/rss/search?q=%E7%82%BA%E6%9B%BF%E4%BB%8B%E5%85%A5+OR+%E7%B7%8A%E6%80%A5%E4%BC%9A%E5%90%88+OR+%E8%BB%8D%E4%BA%8B%E6%94%BB%E6%92%83&hl=ja&gl=JP&ceid=JP:ja",
+        f"https://{g_host}/rss/search?q=%E7%82%BA%E6%9B%BF%E4%BB%8B%E5%85%A5+OR+%E3%83%AC%E3%83%BC%E3%83%88%E3%83%81%E3%82%A7%E3%83%83%E3%82%AF+OR+%E7%B7%8A%E6%80%A5%E4%BC%9A%E5%90%88&hl=ja&gl=JP&ceid=JP:ja",
         f"https://{g_host}/rss/search?q=currency+intervention+OR+emergency+rate+OR+flash+crash&hl=en-US&gl=US&ceid=US:en",
     ]
     any_success = False
@@ -109,7 +109,10 @@ def check_breaking_news() -> tuple[str | None, bool]:
             print(f"[Warn] ニュースRSS取得失敗: {e}")
             continue
     return None, any_success
-
+# ==============================================================================
+# fx_auto_guard.py [Part 2 / 2]
+# 重要経済指標チェック・メイン判定・起動
+# ==============================================================================
 def check_upcoming_economic_event(now_utc: datetime.datetime) -> tuple[str | None, bool]:
     """戻り値: (危険検知理由, 通信成功フラグ)"""
     try:
