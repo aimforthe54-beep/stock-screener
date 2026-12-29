@@ -1,5 +1,5 @@
 # ==============================================================================
-# fx_auto_guard.py [Part 1 / 2]
+# fx_auto_guard.py [Part 1 / 3]
 # FX自動緊急停止ガード（金融突発ニュース・重要経済指標・Discordコマンド・状況確認対応）
 # ==============================================================================
 import datetime
@@ -15,8 +15,9 @@ BOT_TOKEN = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
 FX_CHANNEL_ID = os.environ.get("DISCORD_FX_GUARD_CHANNEL_ID", "").strip()
 
 DANGER_KEYWORDS = (
-    "為替介入", "レートチェック", "緊急利上げ", "緊急利下げ",
-    "日銀 緊急", "FRB 緊急", "FOMC 緊急", "金融危機", "銀行破綻",
+    "為替介入を実施", "円買い介入", "円売り介入", "覆面介入", "レートチェック",
+    "緊急利上げ", "緊急利下げ", "日銀 緊急", "FRB 緊急", "FOMC 緊急",
+    "金融危機", "銀行破綻",
     "currency intervention", "emergency rate", "flash crash",
 )
 
@@ -68,7 +69,10 @@ def notify_discord(msg: str) -> None:
             r.raise_for_status()
         except Exception as e:
             print(f"[Warn] Bot送信失敗: {e}")
-
+# ==============================================================================
+# fx_auto_guard.py [Part 2 / 3]
+# Discordコマンド監視・突発ニュースチェック
+# ==============================================================================
 def check_discord_commands(state: dict) -> tuple[str | None, bool]:
     if not BOT_TOKEN or not FX_CHANNEL_ID:
         print(f"[Warn] 環境変数未設定: BOT_TOKEN={bool(BOT_TOKEN)}, FX_CHANNEL_ID={bool(FX_CHANNEL_ID)}")
@@ -81,7 +85,6 @@ def check_discord_commands(state: dict) -> tuple[str | None, bool]:
         msgs = list(reversed(res.json()))
         last_id = state.get("last_msg_id")
 
-        # last_idが取得した15件の中に存在しない場合は先頭から処理する（永久スキップ防止）
         msg_ids = [str(m.get("id", "")) for m in msgs]
         started = (last_id is None) or (str(last_id) not in msg_ids)
 
@@ -112,14 +115,11 @@ def check_discord_commands(state: dict) -> tuple[str | None, bool]:
     except Exception as e:
         print(f"[Warn] Discord読み取りエラー: {e}")
         return None, False
-# ==============================================================================
-# fx_auto_guard.py [Part 2 / 2]
-# ニュース・経済指標チェック・状況返信・メイン判定
-# ==============================================================================
+
 def check_breaking_news() -> tuple[str | None, bool]:
     g_host = "news.google" + ".com"
     rss_urls = [
-        f"https://{g_host}/rss/search?q=%E7%82%BA%E6%9B%BF%E4%BB%8B%E5%85%A5+OR+%E3%83%AC%E3%83%BC%E3%83%88%E3%83%81%E3%82%A7%E3%83%83%E3%82%AF+OR+%E7%B7%8A%E6%80%A5%E5%88%A9%E4%B8%8A%E3%81%92&hl=ja&gl=JP&ceid=JP:ja",
+        f"https://{g_host}/rss/search?q=%E7%82%BA%E6%9B%BF%E4%BB%8B%E5%85%A5%E3%82%92%E5%AE%9F%E6%96%BD+OR+%E5%86%86%E8%B2%B7%E3%81%84%E4%BB%8B%E5%85%A5+OR+%E3%83%AC%E3%83%BC%E3%83%88%E3%83%81%E3%82%A7%E3%83%83%E3%82%AF+OR+%E7%B7%8A%E6%80%A5%E5%88%A9%E4%B8%8A%E3%81%92&hl=ja&gl=JP&ceid=JP:ja",
         f"https://{g_host}/rss/search?q=currency+intervention+OR+emergency+rate+OR+flash+crash&hl=en-US&gl=US&ceid=US:en",
     ]
     any_success = False
@@ -138,7 +138,10 @@ def check_breaking_news() -> tuple[str | None, bool]:
             print(f"[Warn] ニュースRSS取得失敗: {e}")
             continue
     return None, any_success
-
+# ==============================================================================
+# fx_auto_guard.py [Part 3 / 3]
+# 重要経済指標チェック・ステータス表示・メイン処理
+# ==============================================================================
 def check_upcoming_economic_event(now_utc: datetime.datetime) -> tuple[str | None, bool]:
     try:
         cal_host = "nfs.faireconomy" + ".media"
