@@ -948,9 +948,35 @@ def build_trade_guide(it: dict[str, Any], day5_td: datetime.date, day10_td: date
         exit_txt = f"{vol_tag}利確指値 **{fmt_price(it['tp_price'])}円** (+{tp_pct:.1f}%)｜最終 **{day10_str}** 引成 (RR 1:{it['rr']:.2f})"
     return f"　┗ 買い: {buy_txt} / {exit_txt} / {sl_txt}"
 # ==============================================================================
-# screen.py [Part 10 / 10]
-# 保有銘柄確定終値診断（獲得配当＆実質損益表示）・メイン処理・起動
+# screen.py [Part 10A / 10]
+# 保有銘柄確定終値診断（保有株数指定・獲得配当＆実質損益表示対応）
 # ==============================================================================
+def _parse_shares_from_line(line_s: str, code: str, buy_price: float) -> int | None:
+    m_kabu = re.search(r"(\d+)\s*株", line_s)
+    if m_kabu:
+        val = int(m_kabu.group(1))
+        if val > 0:
+            return val
+    cleaned = re.sub(r"\d{1,2}/\d{1,2}", " ", line_s)
+    skipped_code = False
+    skipped_price = False
+    for tok in cleaned.split():
+        if not skipped_code and tok == code:
+            skipped_code = True
+            continue
+        if not skipped_price:
+            try:
+                if abs(float(tok) - buy_price) < 1e-6:
+                    skipped_price = True
+                    continue
+            except ValueError:
+                pass
+        if tok.isdigit():
+            val = int(tok)
+            if 100 <= val <= 10000 and val % 100 == 0:
+                return val
+    return None
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="日本株スイングスクリーニング（2・4位業種ボラ別TP最適化・完成版）")
     parser.add_argument("--force", action="store_true", help="休場日でも強制実行する")
@@ -1000,6 +1026,10 @@ def main() -> None:
             print(f"[Warn] チャンク取得エラー: {e}")
         time.sleep(0.6)
 
+# ==============================================================================
+# screen.py [Part 10B / 10]
+# 保有同期・確定株数での確定終値診断関数
+# ==============================================================================
     def sync_and_diagnose_positions_at_close(
         tickers_map: dict[str, tuple[str, str]],
         b_td: datetime.date,
@@ -1048,14 +1078,17 @@ def main() -> None:
                         m_buy = re.search(r"(\d{4})\D{1,12}?(\d+(?:\.\d+)?)", ls)
                         if m_buy and float(m_buy.group(2)) >= 10.0:
                             c_add = m_buy.group(1)
+                            price_add = float(m_buy.group(2))
+                            shares_add = _parse_shares_from_line(ls, c_add, price_add)
                             name, sec = tickers_map.get(f"{c_add}.T", ("", "その他"))
                             low_s = ls.lower()
                             st_h = "dsc" if any(k in low_s for k in ("dsc", "セリクラ", "1位")) else ("squeeze" if any(k in low_s for k in ("保ち合い", "squeeze", "5位")) else ("ma5" if any(k in low_s for k in ("ma5", "5ma", "3位")) else "rsi"))
                             positions = [p for p in positions if str(p.get("code")) != c_add]
                             positions.append({
                                 "code": c_add, "ticker": f"{c_add}.T", "name": name,
-                                "sector": sec, "buy_price": float(m_buy.group(2)),
+                                "sector": sec, "buy_price": price_add,
                                 "buy_date": b_td.isoformat(), "strategy": st_h,
+                                "shares": shares_add,
                             })
                     state["last_message_id"] = mid
                 state["positions"] = positions
@@ -1092,7 +1125,13 @@ def main() -> None:
                 close_p = None
 
             earned_div_ps = fetch_earned_dividend_between(tk, b_dt, b_td)
-            est_shares = max(100, math.floor(CONFIG["MAX_BUDGET"] / (buy_p * 100)) * 100) if buy_p * 100 <= CONFIG["MAX_BUDGET"] else 100
+            saved_shares = p.get("shares")
+            if isinstance(saved_shares, int) and saved_shares > 0:
+                est_shares = saved_shares
+                sh_tag = f"{est_shares}株"
+            else:
+                est_shares = max(100, math.floor(CONFIG["MAX_BUDGET"] / (buy_p * 100)) * 100) if buy_p * 100 <= CONFIG["MAX_BUDGET"] else 100
+                sh_tag = f"推定{est_shares}株"
 
             if close_p:
                 cap_pct = ((close_p - buy_p) / buy_p) * 100.0
@@ -1107,9 +1146,9 @@ def main() -> None:
                         f"＝ **実質 {tot_pct:+.2f}%({tot_yen:+,.0f}円｜{judge_tag})**"
                     )
                 else:
-                    pnl_s = f"{cap_pct:+.2f}% ({cap_yen:+,.0f}円)"
+                    pnl_s = f"{cap_pct:+.2f}% ({cap_yen:+,.0f}円 / {sh_tag})"
             else:
-                pnl_s = "取得不可"
+                pnl_s = f"取得不可 ({sh_tag})"
 
             c_s = f"{fmt_price(close_p)}円" if close_p else "-"
             note = ""
@@ -1120,7 +1159,10 @@ def main() -> None:
             diag_lines.append(f"・**[{code}] {name}**（{days}営業日目）買値 {fmt_price(buy_p)}円 → 確定終値 **{c_s}** ({pnl_s}){note}")
 
         return held, diag_lines
-
+# ==============================================================================
+# screen.py [Part 10C-1 / 10]
+# スクリーニング抽出・フィルタリング
+# ==============================================================================
     market_universe_count = len(analyzed)
     median_vol_ratio = float(np.median([x["vol_today_ratio"] for x in analyzed])) if analyzed else None
     regime = get_auto_market_regime(next_td, median_vol_ratio)
@@ -1187,7 +1229,10 @@ def main() -> None:
                 "entry_price": ep, "tp_price": tp_p, "sl_price": sl_p, "rr": rr, "note": note,
                 "trail_trig_pct": t_trig_pct, "sec_vol_label": sec_vol_label,
             })
-
+# ==============================================================================
+# screen.py [Part 10C-2 / 10]
+# メッセージ構築・Discord送信・起動
+# ==============================================================================
     market_dsc_pct = (market_dsc_count / market_universe_count * 100.0) if market_universe_count > 0 else 0.0
     is_panic_alert = market_dsc_pct >= CONFIG["PANIC_ALERT_PCT"]
     is_pre_panic_crash = pre_panic_crash_pct >= CONFIG["PRE_PANIC_CRASH_PCT"]
