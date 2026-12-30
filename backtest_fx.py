@@ -1,6 +1,6 @@
 # ==============================================================================
-# backtest_fx_v15.py [Part 1 / 3] (計算バグ修正版・フルコード)
-# FX V15：v2.3準拠「同時保有 最大3通貨制限」vs「無制限(5通貨)」730日比較検証
+# backtest_fx_v15_monthly.py [Part 1 / 3]
+# FX V15：最大5通貨同時 730日バックテスト（月別の取引回数・勝利数・利益額出力）
 # ==============================================================================
 import logging
 import math
@@ -37,7 +37,7 @@ CFG = {
     "SPACE_PIPS": 85.0,
     "SL_PIPS": 250.0,
     "TP1_PIPS": 60.0,
-    "OUT_PNG": "backtest_fx_v15_max3.png",
+    "OUT_PNG": "backtest_fx_v15_monthly_5pairs.png",
 }
 
 WEBHOOK_URL = os.environ.get("DISCORD_FX_WEBHOOK_URL", "").strip()
@@ -75,15 +75,14 @@ def fetch_aligned_data() -> tuple[pd.DatetimeIndex, dict[str, pd.DataFrame]]:
         all_times.update(df.index)
 
     timeline = pd.DatetimeIndex(sorted(all_times))
-    aligned: dict[str, pd.DataFrame] = {}
-    for tk, df in raw_map.items():
-        aligned[tk] = df.reindex(timeline)
+    aligned: dict[str, pd.DataFrame] = {tk: df.reindex(timeline) for tk, df in raw_map.items()}
     return timeline, aligned
+
 # ==============================================================================
-# backtest_fx_v15.py [Part 2 / 3] (計算バグ修正版)
-# 時系列同期シミュレーション（V13完全準拠 ＋ 最大3通貨制限）
+# backtest_fx_v15_monthly.py [Part 2 / 3]
+# 時系列同期シミュレーション（最大5通貨同時・全決済トレード記録付き）
 # ==============================================================================
-def run_portfolio_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], max_active_pairs: int) -> dict[str, Any]:
+def run_portfolio_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], max_active_pairs: int = 5) -> dict[str, Any]:
     equity = float(CFG["INITIAL_CAPITAL"])
     peak_eq = equity
     max_dd_closed = 0.0
@@ -103,7 +102,6 @@ def run_portfolio_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFram
         if i < 30:
             continue
 
-        # 1. 保有中ポジションの損切り・利確・追加ナンピン処理（V13と完全同一ロジック）
         for tk, df in aligned.items():
             row = df.iloc[i]
             if pd.isna(row["Close"]) or pd.isna(row["BB3_UP"]):
@@ -130,7 +128,6 @@ def run_portfolio_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFram
                     pnl_w = sum((ep - (h_px + spread_px)) / pip_size * yen_per_pip_001 * l for ep, l in pos)
                     pnl_b = sum((ep - (l_px + spread_px)) / pip_size * yen_per_pip_001 * l for ep, l in pos)
 
-                # 個別SL判定（250pips）
                 max_loss_base = -(CFG["SL_PIPS"] * tot_lots * yen_per_pip_001)
                 if pnl_w <= max_loss_base:
                     real_pnl = max_loss_base * mult
@@ -141,7 +138,6 @@ def run_portfolio_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFram
                     st["pos"], st["last_exit"] = [], i
                     continue
 
-                # 利確判定（V13完全同一）
                 target_base = (CFG["TP1_PIPS"] * tot_lots * yen_per_pip_001) if cnt == 1 else ((nanpin_profit_yen if cnt < 6 else mini_profit_yen) * cnt)
                 if pnl_b >= target_base:
                     real_pnl = target_base * mult
@@ -152,14 +148,12 @@ def run_portfolio_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFram
                     st["pos"], st["last_exit"] = [], i
                     continue
 
-                # 追加ナンピン（既存通貨は制限に関わらず継続）
                 if cnt < 8:
                     if side == "BUY" and l_px <= min(ep for ep, _ in pos) - space_px:
                         pos.append((min(o_px, min(ep for ep, _ in pos) - space_px) + spread_px, round(pos[-1][1] * 2.0, 2)))
                     elif side == "SELL" and h_px >= max(ep for ep, _ in pos) + space_px:
                         pos.append((max(o_px, max(ep for ep, _ in pos) + space_px) - spread_px, round(pos[-1][1] * 2.0, 2)))
 
-        # 2. リアルタイム含み損益のDD計測
         floating_worst = 0.0
         for tk, df in aligned.items():
             row = df.iloc[i]
@@ -180,7 +174,6 @@ def run_portfolio_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFram
         float_dd = (((equity + floating_worst) - peak_eq) / peak_eq) * 100.0
         max_dd_float = min(max_dd_float, float_dd)
 
-        # 3. 新規エントリー判定（最大通貨ペア数制限）
         for tk, df in aligned.items():
             row = df.iloc[i]
             if pd.isna(row["Close"]) or pd.isna(row["BB3_UP"]):
@@ -216,45 +209,69 @@ def run_portfolio_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFram
     sl_cnt = sum(1 for t in trades if t["reason"] == "SL")
     return {
         "cnt": len(trades), "wr": (len(wins) / len(trades) * 100.0) if trades else 0.0,
-        "pf": pf, "sl": sl_cnt, "mdd": max_dd_float, "mdd_closed": max_dd_closed, "final": equity, "hist": history,
+        "pf": pf, "sl": sl_cnt, "mdd": max_dd_float, "mdd_closed": max_dd_closed,
+        "final": equity, "hist": history, "trades": trades,
     }
+
 # ==============================================================================
-# backtest_fx_v15.py [Part 3 / 3] (計算バグ修正版)
-# 比較グラフ出力・Discord通知・メイン実行
+# backtest_fx_v15_monthly.py [Part 3 / 3]
+# 月別集計（取引回数・勝利数・利益額）・グラフ出力・Discord通知
 # ==============================================================================
+def build_monthly_report(trades: list[dict[str, Any]], initial_cap: float) -> list[str]:
+    if not trades:
+        return ["取引データがありません。"]
+
+    df_t = pd.DataFrame(trades)
+    df_t["ym"] = df_t["exit_time"].dt.strftime("%Y-%m")
+    df_t["is_win"] = df_t["pnl"] > 0
+
+    lines = [
+        "=" * 68,
+        f"{'年月':<9} | {'取引回数':>6} | {'勝利数':>6} | {'勝率':>6} | {'月間利益額':>12} | {'月末残高':>12}",
+        "-" * 68,
+    ]
+    cum_eq = initial_cap
+    for ym, grp in df_t.groupby("ym", sort=True):
+        cnt = int(len(grp))
+        wins = int(grp["is_win"].sum())
+        wr = (wins / cnt) * 100.0 if cnt > 0 else 0.0
+        m_pnl = float(grp["pnl"].sum())
+        cum_eq += m_pnl
+        lines.append(
+            f"{ym:<9} | {cnt:>5}回 | {wins:>5}勝 | {wr:>5.1f}% | {m_pnl:>+11,.0f}円 | {cum_eq:>11,.0f}円"
+        )
+    lines.append("=" * 68)
+    return lines
+
 def main() -> None:
-    print("FX V15（v2.3準拠：最大3通貨制限 vs 無制限5通貨）：データ取得中...")
+    print("FX V15（最大5通貨同時・月別成績集計）：データ取得中...")
     timeline, aligned = fetch_aligned_data()
     if len(timeline) == 0:
         return
 
     res_5 = run_portfolio_sim(timeline, aligned, max_active_pairs=5)
-    res_3 = run_portfolio_sim(timeline, aligned, max_active_pairs=3)
 
-    lines = [
-        "📊 **FX V15 検証結果（v2.3準拠：同時保有 最大3通貨制限 vs 5通貨無制限｜730日）**",
-        f"・**無制限 (最大5通貨同時)**：{res_5['cnt']}回 | 勝率 **{res_5['wr']:.1f}%** (SL {res_5['sl']}回) | "
+    summary_lines = [
+        "📊 **FX V15 バックテスト結果（最大5通貨同時・無制限｜730日）**",
+        f"・**全体成績**：{res_5['cnt']}回 | 勝率 **{res_5['wr']:.1f}%** (SL {res_5['sl']}回) | "
         f"PF **{res_5['pf']:.2f}** | 確定DD {res_5['mdd_closed']:.1f}% (瞬間最大 {res_5['mdd']:.1f}%) | 最終 **{res_5['final']/10000:,.1f}万**",
-        f"・**v2.3本番 (最大3通貨制限)**：{res_3['cnt']}回 | 勝率 **{res_3['wr']:.1f}%** (SL {res_3['sl']}回) | "
-        f"PF **{res_3['pf']:.2f}** | 確定DD {res_3['mdd_closed']:.1f}% (瞬間最大 {res_3['mdd']:.1f}%) | 最終 **{res_3['final']/10000:,.1f}万**",
     ]
-    for l in lines:
+    monthly_lines = build_monthly_report(res_5["trades"], float(CFG["INITIAL_CAPITAL"]))
+
+    for l in summary_lines + [""] + monthly_lines:
         print(l)
 
     fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(12, 7.5), sharex=True, gridspec_kw={"height_ratios": [2.8, 1.3]})
     df5 = pd.DataFrame(res_5["hist"]).set_index("date")
-    df3 = pd.DataFrame(res_3["hist"]).set_index("date")
 
-    ax1.plot(df5.index, df5["eq_man"], label="Max 5 Pairs (Unrestricted)", color="#6B7280", linestyle="--", linewidth=1.6)
-    ax1.plot(df3.index, df3["eq_man"], label="Max 3 Pairs (v2.3 Production)", color="#16A34A", linewidth=2.0)
-    ax1.set_title("FX V15: Max 3 Active Pairs vs Max 5 Pairs [1H 730d / 500k Step]", fontsize=12, fontweight="bold")
+    ax1.plot(df5.index, df5["eq_man"], label="Max 5 Pairs (Unrestricted)", color="#2563EB", linewidth=2.0)
+    ax1.set_title("FX V15: Max 5 Active Pairs [1H 730d / 500k Step]", fontsize=12, fontweight="bold")
     ax1.set_ylabel("Equity (10k JPY)")
     ax1.grid(True, linestyle="--", alpha=0.4)
     ax1.legend(loc="upper left", fontsize=9.5)
 
-    ax2.plot(df5.index, df5["dd_pct"], label="Max 5 Pairs Floating DD (%)", color="#9CA3AF", linestyle="--", linewidth=1.2)
-    ax2.fill_between(df3.index, df3["dd_pct"], 0, color="#DC2626", alpha=0.25, label="Max 3 Pairs Floating DD (%)")
-    ax2.plot(df3.index, df3["dd_pct"], color="#DC2626", linewidth=1.3)
+    ax2.fill_between(df5.index, df5["dd_pct"], 0, color="#DC2626", alpha=0.25, label="Floating DD (%)")
+    ax2.plot(df5.index, df5["dd_pct"], color="#DC2626", linewidth=1.3)
     ax2.set_ylabel("Floating DD (%)")
     ax2.grid(True, linestyle="--", alpha=0.4)
     ax2.legend(loc="lower left", fontsize=9)
@@ -265,9 +282,16 @@ def main() -> None:
     plt.close(fig)
 
     if WEBHOOK_URL:
+        discord_msg = "\n".join(summary_lines) + "\n```text\n" + "\n".join(monthly_lines) + "\n```"
         with open(CFG["OUT_PNG"], "rb") as f:
-            requests.post(WEBHOOK_URL, data={"content": "\n".join(lines)[:1950]}, files={"file": (CFG["OUT_PNG"], f, "image/png")}, timeout=25)
-        print("Discord FXチャンネルにV15（最大3通貨比較）結果を送信しました。")
+            requests.post(
+                WEBHOOK_URL,
+                data={"content": discord_msg[:1950]},
+                files={"file": (CFG["OUT_PNG"], f, "image/png")},
+                timeout=25,
+            )
+        print("Discord FXチャンネルに月別バックテスト結果を送信しました。")
 
 if __name__ == "__main__":
     main()
+
