@@ -1,6 +1,6 @@
 # ==============================================================================
-# backtest_fx_v17_fullpower_omen.py [Part 1 / 3]
-# FX V17：5通貨フルパワー維持 ＋ 予兆フィルター（ADX・ATR）のみでのDD改善検証
+# backtest_fx_v16_best_monthly.py [Part 1 / 3]
+# FX V16（最適仕様：ドル1+円2 & ADX4H>=28見送り）月別成績・確定DD・瞬間DD一覧
 # ==============================================================================
 import logging
 import math
@@ -36,23 +36,25 @@ CFG = {
     "SPACE_PIPS": 85.0,
     "SL_PIPS": 250.0,
     "TP1_PIPS": 60.0,
+    "MAX_USD": 1,
+    "MAX_JPY": 2,
+    "MAX_ADX": 28.0,
 }
 
 WEBHOOK_URL = os.environ.get("DISCORD_FX_WEBHOOK_URL", "").strip()
 
-FX_PAIRS: dict[str, tuple[str, float, float, float]] = {
-    "USDJPY=X": ("USD/JPY", 0.5, 0.01,   10.0),
-    "EURUSD=X": ("EUR/USD", 0.5, 0.0001, 15.0),
-    "GBPUSD=X": ("GBP/USD", 0.8, 0.0001, 15.0),
-    "EURJPY=X": ("EUR/JPY", 0.8, 0.01,   10.0),
-    "AUDJPY=X": ("AUD/JPY", 1.0, 0.01,   10.0),
+FX_PAIRS: dict[str, tuple[str, float, float, float, str]] = {
+    "USDJPY=X": ("USD/JPY", 0.5, 0.01,   10.0, "JPY_CROSS"),
+    "EURUSD=X": ("EUR/USD", 0.5, 0.0001, 15.0, "USD_STRAIGHT"),
+    "GBPUSD=X": ("GBP/USD", 0.8, 0.0001, 15.0, "USD_STRAIGHT"),
+    "EURJPY=X": ("EUR/JPY", 0.8, 0.01,   10.0, "JPY_CROSS"),
+    "AUDJPY=X": ("AUD/JPY", 1.0, 0.01,   10.0, "JPY_CROSS"),
 }
 
 def calc_adx(df: pd.DataFrame, period: int = 14) -> pd.Series:
     h, l, c = df["High"], df["Low"], df["Close"]
     tr = pd.concat([(h - l), (h - c.shift(1)).abs(), (l - c.shift(1)).abs()], axis=1).max(axis=1)
-    up_move = h.diff()
-    dn_move = -l.diff()
+    up_move, dn_move = h.diff(), -l.diff()
     plus_dm = np.where((up_move > dn_move) & (up_move > 0), up_move, 0.0)
     minus_dm = np.where((dn_move > up_move) & (dn_move > 0), dn_move, 0.0)
     atr_s = tr.ewm(alpha=1.0 / period, adjust=False).mean()
@@ -82,28 +84,19 @@ def fetch_aligned_data() -> tuple[pd.DatetimeIndex, dict[str, pd.DataFrame]]:
         df["BB3_LO"] = ma21 - std21 * CFG["BB_STD"]
         df["MACD"] = c.ewm(span=12, adjust=False).mean() - c.ewm(span=26, adjust=False).mean()
         df["ADX_4H"] = calc_adx(df, period=56)
-        tr = pd.concat([(h - l), (h - c.shift(1)).abs(), (l - c.shift(1)).abs()], axis=1).max(axis=1)
-        atr14 = tr.rolling(14).mean()
-        df["ATR_RATIO"] = atr14 / atr14.rolling(100).mean()
         raw_map[tk] = df
         all_times.update(df.index)
     timeline = pd.DatetimeIndex(sorted(all_times))
     return timeline, {tk: df.reindex(timeline) for tk, df in raw_map.items()}
 # ==============================================================================
-# backtest_fx_v17_fullpower_omen.py [Part 2 / 3]
-# 時系列シミュレーション（5通貨無制限・予兆フィルターのみ適用）
+# backtest_fx_v16_best_monthly.py [Part 2 / 3]
+# 時系列シミュレーション（ドル1+円2 & ADX4H>=28見送り・月次DDトラッキング）
 # ==============================================================================
-def run_fullpower_sim(
-    timeline: pd.DatetimeIndex,
-    aligned: dict[str, pd.DataFrame],
-    max_adx: float = 999.0,
-    max_atr_ratio: float = 999.0,
-) -> dict[str, Any]:
+def run_best_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame]) -> dict[str, Any]:
     equity = float(CFG["INITIAL_CAPITAL"])
     peak_eq = equity
     max_dd_closed = 0.0
     max_dd_float = 0.0
-    worst_ts = None
     scale_ratio = CFG["SPACE_PIPS"] / 50.0
     nanpin_profit_yen = 1000.0 * scale_ratio
     mini_profit_yen = 100.0 * scale_ratio
@@ -113,16 +106,19 @@ def run_fullpower_sim(
         for tk in aligned
     }
     trades: list[dict[str, Any]] = []
+    monthly_dd: dict[str, dict[str, float]] = {}
 
     for i, ts in enumerate(timeline):
         if i < 120:
             continue
+        ym = ts.strftime("%Y-%m")
+        m_rec = monthly_dd.setdefault(ym, {"closed_dd": 0.0, "float_dd": 0.0})
 
         for tk, df in aligned.items():
             row = df.iloc[i]
             if pd.isna(row["Close"]) or pd.isna(row["BB3_UP"]):
                 continue
-            _, spread_pips, pip_size, yen_per_pip_001 = FX_PAIRS[tk]
+            _, spread_pips, pip_size, yen_per_pip_001, _ = FX_PAIRS[tk]
             spread_px = spread_pips * pip_size
             space_px = CFG["SPACE_PIPS"] * pip_size
             o_px, h_px, l_px = row["Open"], row["High"], row["Low"]
@@ -148,8 +144,10 @@ def run_fullpower_sim(
                     real_pnl = max_loss_base * mult
                     equity += real_pnl
                     peak_eq = max(peak_eq, equity)
-                    max_dd_closed = min(max_dd_closed, ((equity - peak_eq) / peak_eq) * 100.0)
-                    trades.append({"pnl": real_pnl, "reason": "SL"})
+                    c_dd = ((equity - peak_eq) / peak_eq) * 100.0
+                    max_dd_closed = min(max_dd_closed, c_dd)
+                    m_rec["closed_dd"] = min(m_rec["closed_dd"], c_dd)
+                    trades.append({"exit_time": ts, "pnl": real_pnl, "reason": "SL"})
                     st["pos"], st["last_exit"] = [], i
                     continue
 
@@ -158,8 +156,10 @@ def run_fullpower_sim(
                     real_pnl = target_base * mult
                     equity += real_pnl
                     peak_eq = max(peak_eq, equity)
-                    max_dd_closed = min(max_dd_closed, ((equity - peak_eq) / peak_eq) * 100.0)
-                    trades.append({"pnl": real_pnl, "reason": "TP"})
+                    c_dd = ((equity - peak_eq) / peak_eq) * 100.0
+                    max_dd_closed = min(max_dd_closed, c_dd)
+                    m_rec["closed_dd"] = min(m_rec["closed_dd"], c_dd)
+                    trades.append({"exit_time": ts, "pnl": real_pnl, "reason": "TP"})
                     st["pos"], st["last_exit"] = [], i
                     continue
 
@@ -174,7 +174,7 @@ def run_fullpower_sim(
             row = df.iloc[i]
             if pd.isna(row["Close"]):
                 continue
-            _, spread_pips, pip_size, yen_per_pip_001 = FX_PAIRS[tk]
+            _, spread_pips, pip_size, yen_per_pip_001, _ = FX_PAIRS[tk]
             spread_px = spread_pips * pip_size
             for side in ("BUY", "SELL"):
                 st = states[tk][side]
@@ -187,17 +187,20 @@ def run_fullpower_sim(
                     floating_worst += sum((ep - (row["High"] + spread_px)) / pip_size * yen_per_pip_001 * l for ep, l in st["pos"]) * mult
 
         float_dd = (((equity + floating_worst) - peak_eq) / peak_eq) * 100.0
-        if float_dd < max_dd_float:
-            max_dd_float = float_dd
-            worst_ts = ts
+        max_dd_float = min(max_dd_float, float_dd)
+        m_rec["float_dd"] = min(m_rec["float_dd"], float_dd)
 
         for tk, df in aligned.items():
             row = df.iloc[i]
             if pd.isna(row["Close"]) or pd.isna(row["BB3_UP"]):
                 continue
-            if (not pd.isna(row["ADX_4H"]) and row["ADX_4H"] >= max_adx) or (not pd.isna(row["ATR_RATIO"]) and row["ATR_RATIO"] >= max_atr_ratio):
+            if not pd.isna(row["ADX_4H"]) and row["ADX_4H"] >= CFG["MAX_ADX"]:
                 continue
-            _, spread_pips, pip_size, _ = FX_PAIRS[tk]
+            _, spread_pips, pip_size, _, grp = FX_PAIRS[tk]
+            if not (states[tk]["BUY"]["pos"] or states[tk]["SELL"]["pos"]):
+                grp_cnt = sum(1 for k in states if FX_PAIRS[k][4] == grp and (states[k]["BUY"]["pos"] or states[k]["SELL"]["pos"]))
+                if (grp == "USD_STRAIGHT" and grp_cnt >= CFG["MAX_USD"]) or (grp == "JPY_CROSS" and grp_cnt >= CFG["MAX_JPY"]):
+                    continue
             spread_px = spread_pips * pip_size
             cur_mult = min(CFG["MAX_FIRST_LOT"] / 0.01, max(1.0, float(math.floor(equity / CFG["STEP_YEN"]))))
             macds = df["MACD"].values
@@ -220,43 +223,65 @@ def run_fullpower_sim(
     sl_cnt = sum(1 for t in trades if t["reason"] == "SL")
     return {
         "cnt": len(trades), "wr": (len(wins) / len(trades) * 100.0) if trades else 0.0,
-        "pf": pf, "sl": sl_cnt, "mdd": max_dd_float, "mdd_closed": max_dd_closed, "final": equity, "worst_ts": worst_ts,
+        "pf": pf, "sl": sl_cnt, "mdd": max_dd_float, "mdd_closed": max_dd_closed,
+        "final": equity, "trades": trades, "monthly_dd": monthly_dd,
     }
 # ==============================================================================
-# backtest_fx_v17_fullpower_omen.py [Part 3 / 3]
-# 5通貨フルパワー × 予兆フィルター閾値別 比較出力
+# backtest_fx_v16_best_monthly.py [Part 3 / 3]
+# 月別成績表（取引回数・勝利数・利益・確定DD・瞬間最大DD）出力
 # ==============================================================================
+def build_monthly_table(res: dict[str, Any], initial_cap: float) -> list[str]:
+    df_t = pd.DataFrame(res["trades"])
+    df_t["ym"] = df_t["exit_time"].dt.strftime("%Y-%m")
+    df_t["is_win"] = df_t["pnl"] > 0
+    m_dd = res["monthly_dd"]
+
+    all_yms = sorted(set(df_t["ym"].unique()) | set(m_dd.keys()))
+    lines = [
+        "=" * 86,
+        f"{'年月':<8} | {'取引':>4} | {'勝利':>4} | {'勝率':>6} | {'月間利益額':>11} | {'月末残高':>11} | {'確定DD':>7} | {'瞬間DD':>7}",
+        "-" * 86,
+    ]
+    cum_eq = initial_cap
+    for ym in all_yms:
+        grp = df_t[df_t["ym"] == ym]
+        cnt = int(len(grp))
+        wins = int(grp["is_win"].sum()) if cnt > 0 else 0
+        wr = (wins / cnt) * 100.0 if cnt > 0 else 0.0
+        m_pnl = float(grp["pnl"].sum()) if cnt > 0 else 0.0
+        cum_eq += m_pnl
+        c_dd = m_dd.get(ym, {}).get("closed_dd", 0.0)
+        f_dd = m_dd.get(ym, {}).get("float_dd", 0.0)
+        lines.append(
+            f"{ym:<8} | {cnt:>3}回 | {wins:>3}勝 | {wr:>5.1f}% | {m_pnl:>+10,.0f}円 | {cum_eq:>10,.0f}円 | {c_dd:>6.1f}% | {f_dd:>6.1f}%"
+        )
+    lines.append("=" * 86)
+    return lines
+
 def main() -> None:
-    print("FX V17（5通貨フルパワー × 予兆フィルター検証）：データ取得中...")
+    print("FX V16（最適仕様：ドル1+円2 & ADX4H>=28見送り）月別詳細を集計中...")
     timeline, aligned = fetch_aligned_data()
     if len(timeline) == 0:
         return
 
-    tests = [
-        ("① 5通貨無制限 (フィルターなし)", 999.0, 999.0),
-        ("② + ADX4H >= 30 見送り",        30.0,  999.0),
-        ("③ + ADX4H >= 28 見送り",        28.0,  999.0),
-        ("④ + ADX4H >= 25 見送り",        25.0,  999.0),
-        ("⑤ + ATR倍率 >= 1.6倍 見送り",   999.0, 1.60),
-        ("⑥ + ADX28 & ATR1.6倍 両方",     28.0,  1.60),
-        ("⑦ + ADX25 & ATR1.5倍 両方",     25.0,  1.50),
+    res = run_best_sim(timeline, aligned)
+    header = [
+        "📊 **FX V16 最適仕様 月別成績＆DD詳細（ドル1+円2 & ADX4H>=28見送り｜730日）**",
+        f"・**全体成績**：{res['cnt']}回 | 勝率 **{res['wr']:.1f}%** (SL {res['sl']}回) | "
+        f"PF **{res['pf']:.2f}** | 確定最大DD **`{res['mdd_closed']:.1f}%`** (瞬間最大DD **`{res['mdd']:.1f}%`**) | 最終 **{res['final']/10000:,.1f}万**",
     ]
+    table_lines = build_monthly_table(res, float(CFG["INITIAL_CAPITAL"]))
 
-    lines = ["📊 **FX V17 5通貨フルパワー維持 × 予兆フィルター比較結果（730日）**"]
-    for label, adx_lim, atr_lim in tests:
-        r = run_fullpower_sim(timeline, aligned, max_adx=adx_lim, max_atr_ratio=atr_lim)
-        w_str = r["worst_ts"].strftime("%Y-%m-%d") if r["worst_ts"] else "-"
-        lines.append(
-            f"・**{label}**：{r['cnt']}回 | 勝率 **{r['wr']:.1f}%** (SL {r['sl']}回) | "
-            f"PF **{r['pf']:.2f}** | 確定DD {r['mdd_closed']:.1f}% (瞬間 **`{r['mdd']:.1f}%`** / {w_str}) | 最終 **{r['final']/10000:,.1f}万**"
-        )
-
-    report = "\n".join(lines)
-    print(report)
+    for l in header + [""] + table_lines:
+        print(l)
 
     if WEBHOOK_URL:
-        requests.post(WEBHOOK_URL, json={"content": report[:1950]}, timeout=20)
-        print("\nDiscord FXチャンネルにV17検証結果を送信しました。")
+        msg = "\n".join(header) + "\n```text\n" + "\n".join(table_lines[:22]) + "\n```"
+        requests.post(WEBHOOK_URL, json={"content": msg[:1950]}, timeout=20)
+        if len(table_lines) > 22:
+            msg2 = "```text\n" + "\n".join(table_lines[22:]) + "\n```"
+            requests.post(WEBHOOK_URL, json={"content": msg2[:1950]}, timeout=20)
+        print("Discord FXチャンネルに月別成績＆DD詳細を送信しました。")
 
 if __name__ == "__main__":
     main()
