@@ -1,6 +1,6 @@
 # ==============================================================================
-# backtest_fx_v23_4taper.py [Part 1 / 3]
-# FX V23：4つの逓減カーブ比較（V18 vs 目標連動逓減 vs 滑らか反比例2種）
+# backtest_fx_v24_10steps.py [Part 1 / 3]
+# FX V24（原資50万・V18段階逓減）：8段(85pips) vs 10段(66pips細かく刻み)比較
 # ==============================================================================
 import logging
 import math
@@ -22,7 +22,6 @@ CFG = {
     "BB_PERIOD": 21,
     "BB_STD": 3.0,
     "REENTRY_BARS": 4,
-    "SPACE_PIPS": 85.0,
     "SL_PIPS": 250.0,
     "TP1_PIPS": 60.0,
     "MAX_USD": 1,
@@ -78,48 +77,34 @@ def fetch_aligned_data() -> tuple[pd.DatetimeIndex, dict[str, pd.DataFrame]]:
     timeline = pd.DatetimeIndex(sorted(all_times))
     return timeline, {tk: df.reindex(timeline) for tk, df in raw_map.items()}
 # ==============================================================================
-# backtest_fx_v23_4taper.py [Part 2 / 3]
-# 4つの逓減カーブ（V18 / 目標連動 / 反比例15万 / 反比例20万）シミュレーション
+# backtest_fx_v24_10steps.py [Part 2 / 3]
+# 8段(85pips) vs 10段(66pips) シミュレーションエンジン
 # ==============================================================================
-def get_lot_mult(equity: float, mode: str) -> float:
+def get_taper_mult(equity: float) -> float:
     max_m = CFG["MAX_FIRST_LOT"] / 0.01
-    if mode == "V18_TAPER":
-        if equity < 900_000:
-            m = math.floor(equity / 300_000.0)
-        elif equity < 2_400_000:
-            m = 3 + math.floor((equity - 900_000.0) / 500_000.0)
-        elif equity < 5_400_000:
-            m = 6 + math.floor((equity - 2_400_000.0) / 1_000_000.0)
-        else:
-            m = 9 + math.floor((equity - 5_400_000.0) / 2_000_000.0)
-    elif mode == "USER_GOAL":
-        # あなたの目標連動（100万月10万 / 500万月20万 / 1000万月50万）
-        if equity < 700_000:
-            m = 1
-        elif equity < 1_050_000:
-            m = 2
-        elif equity < 2_500_000:
-            m = 3
-        elif equity < 4_500_000:
-            m = 4
-        elif equity < 6_500_000:
-            m = 5
-        else:
-            m = 6 + math.floor((equity - 6_500_000.0) / 700_000.0)
-    elif mode == "SQRT_15":
-        # 滑らか反比例（積極係数：÷15万）
-        m = math.floor(math.sqrt(max(0.0, equity) / 150_000.0))
-    else:  # SQRT_20
-        # 滑らか反比例（標準係数：÷20万）
-        m = math.floor(math.sqrt(max(0.0, equity) / 200_000.0))
+    if equity < 900_000:
+        m = math.floor(equity / 300_000.0)
+    elif equity < 2_400_000:
+        m = 3 + math.floor((equity - 900_000.0) / 500_000.0)
+    elif equity < 5_400_000:
+        m = 6 + math.floor((equity - 2_400_000.0) / 1_000_000.0)
+    else:
+        m = 9 + math.floor((equity - 5_400_000.0) / 2_000_000.0)
     return min(max_m, max(1.0, float(m)))
 
-def run_4taper_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], mode: str) -> dict[str, Any]:
+def run_step_sim(
+    timeline: pd.DatetimeIndex,
+    aligned: dict[str, pd.DataFrame],
+    max_pos: int,
+    space_pips: float,
+    lot_mult: float,
+    mini_start: int,
+) -> dict[str, Any]:
     init_cap = float(CFG["INITIAL_CAPITAL"])
     equity, peak_eq = init_cap, init_cap
     max_dd_closed, max_dd_float = 0.0, 0.0
     recover_ts = None
-    scale_ratio = CFG["SPACE_PIPS"] / 50.0
+    scale_ratio = space_pips / 50.0
     nanpin_profit_yen, mini_profit_yen = 1000.0 * scale_ratio, 100.0 * scale_ratio
 
     states: dict[str, dict[str, dict[str, Any]]] = {
@@ -136,7 +121,7 @@ def run_4taper_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame],
             if pd.isna(row["Close"]) or pd.isna(row["BB3_UP"]):
                 continue
             _, spread_pips, pip_size, yen_per_pip_001, _ = FX_PAIRS[tk]
-            spread_px, space_px = spread_pips * pip_size, CFG["SPACE_PIPS"] * pip_size
+            spread_px, space_px = spread_pips * pip_size, space_pips * pip_size
             o_px, h_px, l_px = row["Open"], row["High"], row["Low"]
 
             for side in ("BUY", "SELL"):
@@ -161,7 +146,7 @@ def run_4taper_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame],
                     st["pos"], st["last_exit"] = [], i
                     continue
 
-                target_base = (CFG["TP1_PIPS"] * tot_lots * yen_per_pip_001) if cnt == 1 else ((nanpin_profit_yen if cnt < 6 else mini_profit_yen) * cnt)
+                target_base = (CFG["TP1_PIPS"] * tot_lots * yen_per_pip_001) if cnt == 1 else ((nanpin_profit_yen if cnt < mini_start else mini_profit_yen) * cnt)
                 if pnl_b >= target_base:
                     equity += target_base * mult
                     peak_eq = max(peak_eq, equity)
@@ -172,11 +157,12 @@ def run_4taper_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame],
                         recover_ts = ts
                     continue
 
-                if cnt < 8:
+                if cnt < max_pos:
+                    next_unit = round(1.0 * (lot_mult ** cnt), 2)
                     if side == "BUY" and l_px <= min(ep for ep, _ in pos) - space_px:
-                        pos.append((min(o_px, min(ep for ep, _ in pos) - space_px) + spread_px, round(pos[-1][1] * 2.0, 2)))
+                        pos.append((min(o_px, min(ep for ep, _ in pos) - space_px) + spread_px, next_unit))
                     elif side == "SELL" and h_px >= max(ep for ep, _ in pos) + space_px:
-                        pos.append((max(o_px, max(ep for ep, _ in pos) + space_px) - spread_px, round(pos[-1][1] * 2.0, 2)))
+                        pos.append((max(o_px, max(ep for ep, _ in pos) + space_px) - spread_px, next_unit))
 
         floating_worst = 0.0
         for tk, df in aligned.items():
@@ -207,7 +193,7 @@ def run_4taper_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame],
                 grp_cnt = sum(1 for k in states if FX_PAIRS[k][4] == grp and (states[k]["BUY"]["pos"] or states[k]["SELL"]["pos"]))
                 if (grp == "USD_STRAIGHT" and grp_cnt >= CFG["MAX_USD"]) or (grp == "JPY_CROSS" and grp_cnt >= CFG["MAX_JPY"]):
                     continue
-            spread_px, cur_mult, macds = spread_pips * pip_size, get_lot_mult(equity, mode), df["MACD"].values
+            spread_px, cur_mult, macds = spread_pips * pip_size, get_taper_mult(equity), df["MACD"].values
             for side in ("BUY", "SELL"):
                 st = states[tk][side]
                 if st["pos"] or (i - st["last_exit"] <= CFG["REENTRY_BARS"]):
@@ -223,39 +209,38 @@ def run_4taper_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame],
     losses = [t["pnl"] for t in trades if t["pnl"] <= 0]
     pf = (sum(wins) / abs(sum(losses))) if losses else 99.9
     return {
+        "cnt": len(trades), "wr": (len(wins) / len(trades) * 100.0) if trades else 0.0,
         "pf": pf, "sl": sum(1 for t in trades if t["reason"] == "SL"),
-        "mdd": max_dd_float, "mdd_closed": max_dd_closed, "final": equity,
-        "recover_ts": recover_ts, "end_lot": get_lot_mult(equity, mode) * 0.01,
+        "mdd": max_dd_float, "mdd_closed": max_dd_closed, "final": equity, "recover_ts": recover_ts,
     }
 # ==============================================================================
-# backtest_fx_v23_4taper.py [Part 3 / 3]
-# 4つの逓減カーブ比較サマリー出力
+# backtest_fx_v24_10steps.py [Part 3 / 3]
+# 8段(85pips) vs 10段(66pips細かく刻み) 比較出力
 # ==============================================================================
 def main() -> None:
-    print("FX V23（4つの逓減カーブ比較：原資50万スタート）：検証中...")
+    print("FX V24（8段85pips vs 10段66pips細かく刻み比較）：データ取得中...")
     timeline, aligned = fetch_aligned_data()
     if len(timeline) == 0:
         return
 
     start_ts = timeline[120]
-    models = [
-        ("① 現行V18 段階逓減 (30→50→100万)", "V18_TAPER"),
-        ("② あなたの目標連動逓減 (500万月20万)", "USER_GOAL"),
-        ("③ 滑らか反比例 (積極係数 ÷15万)", "SQRT_15"),
-        ("④ 滑らか反比例 (標準係数 ÷20万)", "SQRT_20"),
+    configs = [
+        ("① 現行V18: 8段 / 85pips / 2.0倍",        8,  85.0, 2.00, 6),
+        ("② 10段刻み: 10段 / 66pips / 1.65倍(等総lot)", 10, 66.0, 1.65, 7),
+        ("③ 10段刻み: 10段 / 66pips / 2.0倍(ハイリスク)", 10, 66.0, 2.00, 7),
     ]
 
-    lines = ["📊 **FX V23 逓減カーブ4パターン比較結果（原資50万スタート｜730日）**"]
-    for label, mode in models:
-        r = run_4taper_sim(timeline, aligned, mode=mode)
+    lines = ["📊 **FX V24 段数＆間隔最適化（最大幅約600pips固定：8段 vs 10段比較｜730日）**"]
+    for label, m_pos, sp, mult, mini_s in configs:
+        r = run_step_sim(timeline, aligned, max_pos=m_pos, space_pips=sp, lot_mult=mult, mini_start=mini_s)
         if r["recover_ts"]:
             days = (r["recover_ts"] - start_ts).days
             rec_str = f"{r['recover_ts'].strftime('%Y-%m-%d')} (**{days/30.4:.1f}ヶ月**)"
         else:
             rec_str = "未達成"
         lines.append(
-            f"・**{label}**：PF **{r['pf']:.2f}** | 確定DD {r['mdd_closed']:.1f}% (瞬間 **`{r['mdd']:.1f}%`**) | "
-            f"原資回収: {rec_str} | 最終 **{r['final']/10000:,.1f}万** (到達lot:{r['end_lot']:.2f})"
+            f"・**{label}**：{r['cnt']}回 | 勝率 {r['wr']:.1f}% (SL {r['sl']}回) | PF **{r['pf']:.2f}** | "
+            f"確定DD {r['mdd_closed']:.1f}% (瞬間 **`{r['mdd']:.1f}%`**) | 回収:{rec_str} | 最終 **{r['final']/10000:,.1f}万**"
         )
 
     report = "\n".join(lines)
@@ -263,7 +248,7 @@ def main() -> None:
 
     if WEBHOOK_URL:
         requests.post(WEBHOOK_URL, json={"content": report[:1950]}, timeout=20)
-        print("\nDiscord FXチャンネルにV23比較結果を送信しました。")
+        print("\nDiscord FXチャンネルにV24比較結果を送信しました。")
 
 if __name__ == "__main__":
     main()
