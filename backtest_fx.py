@@ -1,6 +1,6 @@
 # ==============================================================================
-# backtest_fx_v18_taper_lot.py [Part 1 / 3]
-# FX V18（原資50万スタート）：逓減ステップ（序盤攻め・後半守り）＆ルート複利比較
+# backtest_fx_v18_taper_monthly.py [Part 1 / 3]
+# FX V18（段階逓減ステップ・原資50万スタート）月別成績・資産・DD詳細一覧
 # ==============================================================================
 import logging
 import math
@@ -88,36 +88,26 @@ def fetch_aligned_data() -> tuple[pd.DatetimeIndex, dict[str, pd.DataFrame]]:
     timeline = pd.DatetimeIndex(sorted(all_times))
     return timeline, {tk: df.reindex(timeline) for tk, df in raw_map.items()}
 # ==============================================================================
-# backtest_fx_v18_taper_lot.py [Part 2 / 3]
-# ロット倍率計算（一律 / 段階逓減 / 平方根複利）＆シミュレーション実行
+# backtest_fx_v18_taper_monthly.py [Part 2 / 3]
+# 段階逓減ステップ（30→50→100→200万）シミュレーション＆月次トラッキング
 # ==============================================================================
-def get_lot_mult(equity: float, mode: str) -> float:
+def get_taper_mult(equity: float) -> float:
     max_m = CFG["MAX_FIRST_LOT"] / 0.01
-    if mode == "FLAT_50":
-        m = math.floor(equity / 500_000.0)
-    elif mode == "FLAT_30":
+    if equity < 900_000:
         m = math.floor(equity / 300_000.0)
-    elif mode == "TAPER":
-        # 〜90万:30万毎(1〜3) / 〜240万:50万毎(4〜6) / 〜540万:100万毎(7〜9) / 540万〜:200万毎
-        if equity < 900_000:
-            m = math.floor(equity / 300_000.0)
-        elif equity < 2_400_000:
-            m = 3 + math.floor((equity - 900_000.0) / 500_000.0)
-        elif equity < 5_400_000:
-            m = 6 + math.floor((equity - 2_400_000.0) / 1_000_000.0)
-        else:
-            m = 9 + math.floor((equity - 5_400_000.0) / 2_000_000.0)
-    else:  # SQRT（平方根複利：30万基準）
-        m = math.floor(math.sqrt(max(0.0, equity) / 300_000.0))
+    elif equity < 2_400_000:
+        m = 3 + math.floor((equity - 900_000.0) / 500_000.0)
+    elif equity < 5_400_000:
+        m = 6 + math.floor((equity - 2_400_000.0) / 1_000_000.0)
+    else:
+        m = 9 + math.floor((equity - 5_400_000.0) / 2_000_000.0)
     return min(max_m, max(1.0, float(m)))
 
-def run_taper_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], mode: str) -> dict[str, Any]:
-    init_cap = float(CFG["INITIAL_CAPITAL"])
-    equity = init_cap
+def run_taper_monthly(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame]) -> dict[str, Any]:
+    equity = float(CFG["INITIAL_CAPITAL"])
     peak_eq = equity
     max_dd_closed = 0.0
     max_dd_float = 0.0
-    recover_ts = None
     scale_ratio = CFG["SPACE_PIPS"] / 50.0
     nanpin_profit_yen = 1000.0 * scale_ratio
     mini_profit_yen = 100.0 * scale_ratio
@@ -127,10 +117,13 @@ def run_taper_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], 
         for tk in aligned
     }
     trades: list[dict[str, Any]] = []
+    monthly_rec: dict[str, dict[str, float]] = {}
 
     for i, ts in enumerate(timeline):
         if i < 120:
             continue
+        ym = ts.strftime("%Y-%m")
+        m_rec = monthly_rec.setdefault(ym, {"closed_dd": 0.0, "float_dd": 0.0, "lot": 0.01, "dd_eq": equity})
 
         for tk, df in aligned.items():
             row = df.iloc[i]
@@ -162,8 +155,10 @@ def run_taper_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], 
                     real_pnl = max_loss_base * mult
                     equity += real_pnl
                     peak_eq = max(peak_eq, equity)
-                    max_dd_closed = min(max_dd_closed, ((equity - peak_eq) / peak_eq) * 100.0)
-                    trades.append({"pnl": real_pnl, "reason": "SL"})
+                    c_dd = ((equity - peak_eq) / peak_eq) * 100.0
+                    max_dd_closed = min(max_dd_closed, c_dd)
+                    m_rec["closed_dd"] = min(m_rec["closed_dd"], c_dd)
+                    trades.append({"exit_time": ts, "pnl": real_pnl, "reason": "SL"})
                     st["pos"], st["last_exit"] = [], i
                     continue
 
@@ -172,11 +167,11 @@ def run_taper_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], 
                     real_pnl = target_base * mult
                     equity += real_pnl
                     peak_eq = max(peak_eq, equity)
-                    max_dd_closed = min(max_dd_closed, ((equity - peak_eq) / peak_eq) * 100.0)
-                    trades.append({"pnl": real_pnl, "reason": "TP"})
+                    c_dd = ((equity - peak_eq) / peak_eq) * 100.0
+                    max_dd_closed = min(max_dd_closed, c_dd)
+                    m_rec["closed_dd"] = min(m_rec["closed_dd"], c_dd)
+                    trades.append({"exit_time": ts, "pnl": real_pnl, "reason": "TP"})
                     st["pos"], st["last_exit"] = [], i
-                    if recover_ts is None and equity >= init_cap * 2.0:
-                        recover_ts = ts
                     continue
 
                 if cnt < 8:
@@ -204,6 +199,9 @@ def run_taper_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], 
 
         float_dd = (((equity + floating_worst) - peak_eq) / peak_eq) * 100.0
         max_dd_float = min(max_dd_float, float_dd)
+        if float_dd < m_rec["float_dd"]:
+            m_rec["float_dd"] = float_dd
+            m_rec["dd_eq"] = equity
 
         for tk, df in aligned.items():
             row = df.iloc[i]
@@ -217,7 +215,8 @@ def run_taper_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], 
                 if (grp == "USD_STRAIGHT" and grp_cnt >= CFG["MAX_USD"]) or (grp == "JPY_CROSS" and grp_cnt >= CFG["MAX_JPY"]):
                     continue
             spread_px = spread_pips * pip_size
-            cur_mult = get_lot_mult(equity, mode)
+            cur_mult = get_taper_mult(equity)
+            m_rec["lot"] = cur_mult * 0.01
             macds = df["MACD"].values
             for side in ("BUY", "SELL"):
                 st = states[tk][side]
@@ -236,49 +235,68 @@ def run_taper_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], 
     losses = [t["pnl"] for t in trades if t["pnl"] <= 0]
     pf = (sum(wins) / abs(sum(losses))) if losses else 99.9
     sl_cnt = sum(1 for t in trades if t["reason"] == "SL")
-    end_lot = get_lot_mult(equity, mode) * 0.01
     return {
-        "wr": (len(wins) / len(trades) * 100.0) if trades else 0.0, "pf": pf, "sl": sl_cnt,
-        "mdd": max_dd_float, "mdd_closed": max_dd_closed, "final": equity,
-        "recover_ts": recover_ts, "end_lot": end_lot,
+        "cnt": len(trades), "wr": (len(wins) / len(trades) * 100.0) if trades else 0.0,
+        "pf": pf, "sl": sl_cnt, "mdd": max_dd_float, "mdd_closed": max_dd_closed,
+        "final": equity, "trades": trades, "monthly_rec": monthly_rec,
     }
 # ==============================================================================
-# backtest_fx_v18_taper_lot.py [Part 3 / 3]
-# 4つのロット増加モデル比較出力
+# backtest_fx_v18_taper_monthly.py [Part 3 / 3]
+# 月別成績表（取引・勝利・稼働lot・利益・残高・確定DD・瞬間DD）出力
 # ==============================================================================
+def build_monthly_table(res: dict[str, Any], initial_cap: float) -> list[str]:
+    df_t = pd.DataFrame(res["trades"])
+    df_t["ym"] = df_t["exit_time"].dt.strftime("%Y-%m")
+    df_t["is_win"] = df_t["pnl"] > 0
+    m_rec = res["monthly_rec"]
+
+    all_yms = sorted(set(df_t["ym"].unique()) | set(m_rec.keys()))
+    lines = [
+        "=" * 94,
+        f"{'年月':<8} | {'取引':>4} | {'勝利':>4} | {'lot':>4} | {'月間利益額':>11} | {'月末残高':>11} | {'確定DD':>7} | {'瞬間DD':>7}",
+        "-" * 94,
+    ]
+    cum_eq = initial_cap
+    for ym in all_yms:
+        grp = df_t[df_t["ym"] == ym]
+        cnt = int(len(grp))
+        wins = int(grp["is_win"].sum()) if cnt > 0 else 0
+        m_pnl = float(grp["pnl"].sum()) if cnt > 0 else 0.0
+        cum_eq += m_pnl
+        rec = m_rec.get(ym, {})
+        lot_v = rec.get("lot", 0.01)
+        c_dd = rec.get("closed_dd", 0.0)
+        f_dd = rec.get("float_dd", 0.0)
+        lines.append(
+            f"{ym:<8} | {cnt:>3}回 | {wins:>3}勝 | {lot_v:>4.2f} | {m_pnl:>+10,.0f}円 | {cum_eq:>10,.0f}円 | {c_dd:>6.1f}% | {f_dd:>6.1f}%"
+        )
+    lines.append("=" * 94)
+    return lines
+
 def main() -> None:
-    print("FX V18（原資50万スタート：逓減ステップ＆ルート複利比較）：検証中...")
+    print("FX V18（段階逓減ステップ・原資50万スタート）月別詳細を集計中...")
     timeline, aligned = fetch_aligned_data()
     if len(timeline) == 0:
         return
 
-    start_ts = timeline[120]
-    models = [
-        ("① 一律 50万ステップ", "FLAT_50"),
-        ("② 一律 30万ステップ", "FLAT_30"),
-        ("③ 段階逓減 (30→50→100→200万)", "TAPER"),
-        ("④ 平方根(ルート)複利 (反比例)", "SQRT"),
+    res = run_taper_monthly(timeline, aligned)
+    header = [
+        "📊 **FX V18 段階逓減ステップ 月別成績＆DD詳細（原資50万スタート｜730日）**",
+        f"・**全体成績**：{res['cnt']}回 | 勝率 **{res['wr']:.1f}%** (SL {res['sl']}回) | "
+        f"PF **{res['pf']:.2f}** | 確定最大DD **`{res['mdd_closed']:.1f}%`** (瞬間最大DD **`{res['mdd']:.1f}%`**) | 最終 **{res['final']/10000:,.1f}万**",
     ]
+    table_lines = build_monthly_table(res, float(CFG["INITIAL_CAPITAL"]))
 
-    lines = ["📊 **FX V18 ロット減速（守りの複利）比較結果（原資50万スタート｜730日）**"]
-    for label, mode in models:
-        r = run_taper_sim(timeline, aligned, mode=mode)
-        if r["recover_ts"]:
-            days = (r["recover_ts"] - start_ts).days
-            rec_str = f"{r['recover_ts'].strftime('%Y-%m-%d')} (**{days/30.4:.1f}ヶ月**)"
-        else:
-            rec_str = "未達成"
-        lines.append(
-            f"・**{label}**：PF **{r['pf']:.2f}** | 確定DD {r['mdd_closed']:.1f}% (瞬間 **`{r['mdd']:.1f}%`**) | "
-            f"原資回収: {rec_str} | 最終 **{r['final']/10000:,.1f}万** (到達lot:{r['end_lot']:.2f})"
-        )
-
-    report = "\n".join(lines)
-    print(report)
+    for l in header + [""] + table_lines:
+        print(l)
 
     if WEBHOOK_URL:
-        requests.post(WEBHOOK_URL, json={"content": report[:1950]}, timeout=20)
-        print("\nDiscord FXチャンネルにV18検証結果を送信しました。")
+        msg = "\n".join(header) + "\n```text\n" + "\n".join(table_lines[:22]) + "\n```"
+        requests.post(WEBHOOK_URL, json={"content": msg[:1950]}, timeout=20)
+        if len(table_lines) > 22:
+            msg2 = "```text\n" + "\n".join(table_lines[22:]) + "\n```"
+            requests.post(WEBHOOK_URL, json={"content": msg2[:1950]}, timeout=20)
+        print("Discord FXチャンネルにV18月別詳細を送信しました。")
 
 if __name__ == "__main__":
     main()
