@@ -13,7 +13,6 @@ WEBHOOK_URL = os.environ.get("DISCORD_FX_GUARD_WEBHOOK_URL", "").strip()
 BOT_TOKEN = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
 FX_CHANNEL_ID = os.environ.get("DISCORD_FX_GUARD_CHANNEL_ID", "").strip()
 
-# MT4監視EAの定時レポート（30分おき）＋余裕15分
 HEARTBEAT_TIMEOUT_MIN = 45
 
 HIGH_IMPACT_EVENTS = (
@@ -67,12 +66,21 @@ def notify_discord(msg: str) -> None:
         except Exception as e:
             print(f"[Warn] Bot送信失敗: {e}")
 
+def extract_full_text(m: dict) -> str:
+    parts = [m.get("content", "")]
+    for emb in m.get("embeds", []):
+        parts.append(str(emb.get("title", "")))
+        parts.append(str(emb.get("description", "")))
+        for fld in emb.get("fields", []):
+            parts.append(f"{fld.get('name', '')} {fld.get('value', '')}")
+    return "\n".join(parts).strip()
+
 def check_discord_and_heartbeat(state: dict, now_utc: datetime.datetime) -> tuple[str | None, bool, float | None]:
     if not BOT_TOKEN or not FX_CHANNEL_ID:
         return None, False, None
     try:
         host = "discord" + ".com"
-        url = f"https://{host}/api/v10/channels/{FX_CHANNEL_ID}/messages?limit=25"
+        url = f"https://{host}/api/v10/channels/{FX_CHANNEL_ID}/messages?limit=30"
         res = requests.get(url, headers={"Authorization": f"Bot {BOT_TOKEN}"}, timeout=15)
         res.raise_for_status()
         msgs = list(reversed(res.json()))
@@ -83,9 +91,9 @@ def check_discord_and_heartbeat(state: dict, now_utc: datetime.datetime) -> tupl
         decision, ask_status, latest_mt4_dt = None, False, None
         for m in msgs:
             mid = str(m.get("id", ""))
-            content = m.get("content", "").strip()
-            # Captain Hook（MT4側）の定時レポート・照会応答・約定通知のすべてに含まれる文言で生存時刻を記録
-            if m.get("author", {}).get("bot") and ("有効証拠金" in content):
+            full_txt = extract_full_text(m)
+            is_bot = bool(m.get("author", {}).get("bot") or m.get("webhook_id"))
+            if is_bot and ("有効証拠金" in full_txt or "残高" in full_txt or "MT4" in full_txt):
                 ts = m.get("timestamp", "")
                 if ts:
                     latest_mt4_dt = datetime.datetime.fromisoformat(ts).astimezone(datetime.timezone.utc)
@@ -93,16 +101,17 @@ def check_discord_and_heartbeat(state: dict, now_utc: datetime.datetime) -> tupl
                 if mid == str(last_id):
                     started = True
                 continue
-            if m.get("author", {}).get("bot"):
+            if is_bot:
                 state["last_msg_id"] = mid
                 continue
+            content = m.get("content", "").strip()
             if len(content) >= 20:
                 state["last_msg_id"] = mid
                 continue
             low = content.lower()
             if any(w in content for w in ("緊急停止", "全決済", "ストップ", "STOP")):
                 decision = "MANUAL_STOP"
-            elif any(w in txt for w in ("再開", "解除", "NORMAL")) if (txt := content) else False:
+            elif any(w in content for w in ("再開", "解除", "NORMAL")):
                 decision = "MANUAL_RESUME"
             elif any(w in low for w in ("確認", "稼働状況", "状況", "状態", "status", "?")):
                 ask_status = True
@@ -113,13 +122,11 @@ def check_discord_and_heartbeat(state: dict, now_utc: datetime.datetime) -> tupl
     except Exception as e:
         print(f"[Warn] Discord読み取りエラー: {e}")
         return None, False, None
-
 # ==============================================================================
 # fx_auto_guard.py [Part 2 / 2]
 # 重要経済指標チェック・PC停止警告・メイン処理
 # ==============================================================================
 def is_fx_market_open(now_utc: datetime.datetime) -> bool:
-    # 土曜00:00 UTC〜日曜21:00 UTC（日本時間土曜朝〜月曜早朝）の休場時間帯は監視除外
     wd = now_utc.weekday()
     if wd == 5:
         return False
@@ -167,27 +174,35 @@ def main() -> None:
 
     manual, ask_status, silent_min = check_discord_and_heartbeat(state, now_utc)
 
-    # 自宅PC（MT4）の死活監視チェック
-    if is_fx_market_open(now_utc) and silent_min is not None:
-        if silent_min >= HEARTBEAT_TIMEOUT_MIN:
-            if not state.get("heartbeat_alerted", False):
-                notify_discord(f"⚠️ **【自宅PC・MT4通信断の疑い】** MT4からの報告が `{int(silent_min)}分` 途絶えています。PC電源・ネット回線・MT4アプリを確認してください。")
-                state["heartbeat_alerted"] = True
-        else:
-            if state.get("heartbeat_alerted", False):
-                notify_discord("✅ **【MT4通信復旧】** 自宅PCのMT4からの報告再開を確認しました。")
-            state["heartbeat_alerted"] = False
-
     if manual == "MANUAL_STOP":
-        state.update({"status": "STOP", "reason": "Discord手動緊急停止", "updated_at": now_jst.isoformat()})
+        state.update({
+            "status": "STOP",
+            "reason": "Discord手動緊急停止",
+            "updated_at": now_jst.isoformat(),
+            "heartbeat_alerted": False,
+        })
         save_state(state)
         notify_discord("🚨 **【FX緊急停止発動】** Discordコマンドにより全ポジション決済＆新規停止を指示しました。")
         return
     if manual == "MANUAL_RESUME":
-        state.update({"status": "NORMAL", "reason": "Discord手動再開", "updated_at": now_jst.isoformat()})
+        state.update({
+            "status": "NORMAL",
+            "reason": "Discord手動再開",
+            "updated_at": now_jst.isoformat(),
+            "heartbeat_alerted": False,
+        })
         save_state(state)
         notify_discord("✅ **【FX自動売買再開】** 緊急停止を解除し、通常稼働（NORMAL）に戻しました。")
         return
+
+    # 稼働中（NORMAL）かつ市場オープン中のみ死活監視（異常時のみ1回通知・復旧通知なし）
+    if state.get("status") == "NORMAL" and is_fx_market_open(now_utc) and silent_min is not None:
+        if silent_min >= HEARTBEAT_TIMEOUT_MIN:
+            if not state.get("heartbeat_alerted", False):
+                notify_discord(f"⚠️ **【自宅PC・MT4通信断の疑い】** MT4からの報告が `{int(silent_min)}分` 途絶えています。")
+                state["heartbeat_alerted"] = True
+        else:
+            state["heartbeat_alerted"] = False
 
     cal_reason, cal_ok = check_upcoming_economic_event(now_utc)
     fails["calendar"] = 0 if cal_ok else fails.get("calendar", 0) + 1
@@ -213,4 +228,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
