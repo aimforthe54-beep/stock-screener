@@ -1,6 +1,6 @@
 # ==============================================================================
-# backtest_fx_v21_live_guard.py [Part 1 / 3]
-# FX V21：実運用乖離防止ガード（早朝スプレッドSL保留＋金曜深夜新規停止）比較
+# backtest_fx_v23_4taper.py [Part 1 / 3]
+# FX V23：4つの逓減カーブ比較（V18 vs 目標連動逓減 vs 滑らか反比例2種）
 # ==============================================================================
 import logging
 import math
@@ -28,7 +28,6 @@ CFG = {
     "MAX_USD": 1,
     "MAX_JPY": 2,
     "MAX_ADX": 28.0,
-    "MAX_SPREAD_PIPS": 3.0,
 }
 
 WEBHOOK_URL = os.environ.get("DISCORD_FX_WEBHOOK_URL", "").strip()
@@ -79,25 +78,47 @@ def fetch_aligned_data() -> tuple[pd.DatetimeIndex, dict[str, pd.DataFrame]]:
     timeline = pd.DatetimeIndex(sorted(all_times))
     return timeline, {tk: df.reindex(timeline) for tk, df in raw_map.items()}
 # ==============================================================================
-# backtest_fx_v21_live_guard.py [Part 2 / 3]
-# 早朝スプレッド拡大モデル下での「乖離防止ガード有無」比較シミュレーション
+# backtest_fx_v23_4taper.py [Part 2 / 3]
+# 4つの逓減カーブ（V18 / 目標連動 / 反比例15万 / 反比例20万）シミュレーション
 # ==============================================================================
-def get_taper_mult(equity: float) -> float:
+def get_lot_mult(equity: float, mode: str) -> float:
     max_m = CFG["MAX_FIRST_LOT"] / 0.01
-    if equity < 900_000:
-        m = math.floor(equity / 300_000.0)
-    elif equity < 2_400_000:
-        m = 3 + math.floor((equity - 900_000.0) / 500_000.0)
-    elif equity < 5_400_000:
-        m = 6 + math.floor((equity - 2_400_000.0) / 1_000_000.0)
-    else:
-        m = 9 + math.floor((equity - 5_400_000.0) / 2_000_000.0)
+    if mode == "V18_TAPER":
+        if equity < 900_000:
+            m = math.floor(equity / 300_000.0)
+        elif equity < 2_400_000:
+            m = 3 + math.floor((equity - 900_000.0) / 500_000.0)
+        elif equity < 5_400_000:
+            m = 6 + math.floor((equity - 2_400_000.0) / 1_000_000.0)
+        else:
+            m = 9 + math.floor((equity - 5_400_000.0) / 2_000_000.0)
+    elif mode == "USER_GOAL":
+        # あなたの目標連動（100万月10万 / 500万月20万 / 1000万月50万）
+        if equity < 700_000:
+            m = 1
+        elif equity < 1_050_000:
+            m = 2
+        elif equity < 2_500_000:
+            m = 3
+        elif equity < 4_500_000:
+            m = 4
+        elif equity < 6_500_000:
+            m = 5
+        else:
+            m = 6 + math.floor((equity - 6_500_000.0) / 700_000.0)
+    elif mode == "SQRT_15":
+        # 滑らか反比例（積極係数：÷15万）
+        m = math.floor(math.sqrt(max(0.0, equity) / 150_000.0))
+    else:  # SQRT_20
+        # 滑らか反比例（標準係数：÷20万）
+        m = math.floor(math.sqrt(max(0.0, equity) / 200_000.0))
     return min(max_m, max(1.0, float(m)))
 
-def run_live_guard_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], use_live_guard: bool) -> dict[str, Any]:
-    equity = float(CFG["INITIAL_CAPITAL"])
-    peak_eq = equity
+def run_4taper_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], mode: str) -> dict[str, Any]:
+    init_cap = float(CFG["INITIAL_CAPITAL"])
+    equity, peak_eq = init_cap, init_cap
     max_dd_closed, max_dd_float = 0.0, 0.0
+    recover_ts = None
     scale_ratio = CFG["SPACE_PIPS"] / 50.0
     nanpin_profit_yen, mini_profit_yen = 1000.0 * scale_ratio, 100.0 * scale_ratio
 
@@ -110,19 +131,12 @@ def run_live_guard_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFra
     for i, ts in enumerate(timeline):
         if i < 120:
             continue
-        # リアル環境再現：日本時間6時台（ロールオーバー）はスプレッドが通常の8倍に拡大
-        is_rollover = (ts.hour == 6)
-        # 日本時間土曜03:00以降（サーバー時間金曜20:00以降）は週末引け間際
-        is_fri_late = (ts.weekday() == 5 and ts.hour >= 3)
-
         for tk, df in aligned.items():
             row = df.iloc[i]
             if pd.isna(row["Close"]) or pd.isna(row["BB3_UP"]):
                 continue
-            _, base_spread, pip_size, yen_per_pip_001, _ = FX_PAIRS[tk]
-            cur_spread_pips = base_spread * (8.0 if is_rollover else 1.0)
-            spread_wide = (cur_spread_pips > CFG["MAX_SPREAD_PIPS"])
-            spread_px, space_px = cur_spread_pips * pip_size, CFG["SPACE_PIPS"] * pip_size
+            _, spread_pips, pip_size, yen_per_pip_001, _ = FX_PAIRS[tk]
+            spread_px, space_px = spread_pips * pip_size, CFG["SPACE_PIPS"] * pip_size
             o_px, h_px, l_px = row["Open"], row["High"], row["Low"]
 
             for side in ("BUY", "SELL"):
@@ -138,10 +152,8 @@ def run_live_guard_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFra
                     pnl_w = sum((ep - (h_px + spread_px)) / pip_size * yen_per_pip_001 * l for ep, l in pos)
                     pnl_b = sum((ep - (l_px + spread_px)) / pip_size * yen_per_pip_001 * l for ep, l in pos)
 
-                # ガードあり時はスプレッド拡大中の誤SLを保留
-                can_sl = (not spread_wide) if use_live_guard else True
                 max_loss_base = -(CFG["SL_PIPS"] * tot_lots * yen_per_pip_001)
-                if can_sl and pnl_w <= max_loss_base:
+                if pnl_w <= max_loss_base:
                     equity += max_loss_base * mult
                     peak_eq = max(peak_eq, equity)
                     max_dd_closed = min(max_dd_closed, ((equity - peak_eq) / peak_eq) * 100.0)
@@ -156,9 +168,11 @@ def run_live_guard_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFra
                     max_dd_closed = min(max_dd_closed, ((equity - peak_eq) / peak_eq) * 100.0)
                     trades.append({"pnl": target_base * mult, "reason": "TP"})
                     st["pos"], st["last_exit"] = [], i
+                    if recover_ts is None and equity >= init_cap * 2.0:
+                        recover_ts = ts
                     continue
 
-                if not spread_wide and cnt < 8:
+                if cnt < 8:
                     if side == "BUY" and l_px <= min(ep for ep, _ in pos) - space_px:
                         pos.append((min(o_px, min(ep for ep, _ in pos) - space_px) + spread_px, round(pos[-1][1] * 2.0, 2)))
                     elif side == "SELL" and h_px >= max(ep for ep, _ in pos) + space_px:
@@ -169,8 +183,8 @@ def run_live_guard_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFra
             row = df.iloc[i]
             if pd.isna(row["Close"]):
                 continue
-            _, base_spread, pip_size, yen_per_pip_001, _ = FX_PAIRS[tk]
-            spread_px = base_spread * (8.0 if is_rollover else 1.0) * pip_size
+            _, spread_pips, pip_size, yen_per_pip_001, _ = FX_PAIRS[tk]
+            spread_px = spread_pips * pip_size
             for side in ("BUY", "SELL"):
                 st = states[tk][side]
                 if not st["pos"]:
@@ -186,18 +200,14 @@ def run_live_guard_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFra
             row = df.iloc[i]
             if pd.isna(row["Close"]) or pd.isna(row["BB3_UP"]):
                 continue
-            _, base_spread, pip_size, _, grp = FX_PAIRS[tk]
-            if base_spread * (8.0 if is_rollover else 1.0) > CFG["MAX_SPREAD_PIPS"]:
-                continue
-            if use_live_guard and is_fri_late:
-                continue
             if not pd.isna(row["ADX_4H"]) and row["ADX_4H"] >= CFG["MAX_ADX"]:
                 continue
+            _, spread_pips, pip_size, _, grp = FX_PAIRS[tk]
             if not (states[tk]["BUY"]["pos"] or states[tk]["SELL"]["pos"]):
                 grp_cnt = sum(1 for k in states if FX_PAIRS[k][4] == grp and (states[k]["BUY"]["pos"] or states[k]["SELL"]["pos"]))
                 if (grp == "USD_STRAIGHT" and grp_cnt >= CFG["MAX_USD"]) or (grp == "JPY_CROSS" and grp_cnt >= CFG["MAX_JPY"]):
                     continue
-            spread_px, cur_mult, macds = base_spread * pip_size, get_taper_mult(equity), df["MACD"].values
+            spread_px, cur_mult, macds = spread_pips * pip_size, get_lot_mult(equity, mode), df["MACD"].values
             for side in ("BUY", "SELL"):
                 st = states[tk][side]
                 if st["pos"] or (i - st["last_exit"] <= CFG["REENTRY_BARS"]):
@@ -213,36 +223,47 @@ def run_live_guard_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFra
     losses = [t["pnl"] for t in trades if t["pnl"] <= 0]
     pf = (sum(wins) / abs(sum(losses))) if losses else 99.9
     return {
-        "cnt": len(trades), "wr": (len(wins) / len(trades) * 100.0) if trades else 0.0,
         "pf": pf, "sl": sum(1 for t in trades if t["reason"] == "SL"),
         "mdd": max_dd_float, "mdd_closed": max_dd_closed, "final": equity,
+        "recover_ts": recover_ts, "end_lot": get_lot_mult(equity, mode) * 0.01,
     }
 # ==============================================================================
-# backtest_fx_v21_live_guard.py [Part 3 / 3]
-# 実運用乖離防止ガード（有無）比較結果出力
+# backtest_fx_v23_4taper.py [Part 3 / 3]
+# 4つの逓減カーブ比較サマリー出力
 # ==============================================================================
 def main() -> None:
-    print("FX V21（実運用乖離防止ガードの有無比較）：データ取得中...")
+    print("FX V23（4つの逓減カーブ比較：原資50万スタート）：検証中...")
     timeline, aligned = fetch_aligned_data()
     if len(timeline) == 0:
         return
 
-    r_no = run_live_guard_sim(timeline, aligned, use_live_guard=False)
-    r_yes = run_live_guard_sim(timeline, aligned, use_live_guard=True)
-
-    lines = [
-        "📊 **FX V21 実運用乖離防止ガード（早朝スプレッド誤SL防止＋金曜深夜停止）比較（730日）**",
-        f"・**① ガードなし (現行v2.4相当)**：{r_no['cnt']}回 | 勝率 **{r_no['wr']:.1f}%** (SL {r_no['sl']}回) | "
-        f"PF **{r_no['pf']:.2f}** | 確定DD {r_no['mdd_closed']:.1f}% (瞬間 `{r_no['mdd']:.1f}%`) | 最終 **{r_no['final']/10000:,.1f}万**",
-        f"・**② ガードあり (実運用最適化)**：{r_yes['cnt']}回 | 勝率 **{r_yes['wr']:.1f}%** (SL {r_yes['sl']}回) | "
-        f"PF **{r_yes['pf']:.2f}** | 確定DD {r_yes['mdd_closed']:.1f}% (瞬間 `{r_yes['mdd']:.1f}%`) | 最終 **{r_yes['final']/10000:,.1f}万**",
+    start_ts = timeline[120]
+    models = [
+        ("① 現行V18 段階逓減 (30→50→100万)", "V18_TAPER"),
+        ("② あなたの目標連動逓減 (500万月20万)", "USER_GOAL"),
+        ("③ 滑らか反比例 (積極係数 ÷15万)", "SQRT_15"),
+        ("④ 滑らか反比例 (標準係数 ÷20万)", "SQRT_20"),
     ]
+
+    lines = ["📊 **FX V23 逓減カーブ4パターン比較結果（原資50万スタート｜730日）**"]
+    for label, mode in models:
+        r = run_4taper_sim(timeline, aligned, mode=mode)
+        if r["recover_ts"]:
+            days = (r["recover_ts"] - start_ts).days
+            rec_str = f"{r['recover_ts'].strftime('%Y-%m-%d')} (**{days/30.4:.1f}ヶ月**)"
+        else:
+            rec_str = "未達成"
+        lines.append(
+            f"・**{label}**：PF **{r['pf']:.2f}** | 確定DD {r['mdd_closed']:.1f}% (瞬間 **`{r['mdd']:.1f}%`**) | "
+            f"原資回収: {rec_str} | 最終 **{r['final']/10000:,.1f}万** (到達lot:{r['end_lot']:.2f})"
+        )
+
     report = "\n".join(lines)
     print(report)
 
     if WEBHOOK_URL:
         requests.post(WEBHOOK_URL, json={"content": report[:1950]}, timeout=20)
-        print("\nDiscord FXチャンネルにV21比較結果を送信しました。")
+        print("\nDiscord FXチャンネルにV23比較結果を送信しました。")
 
 if __name__ == "__main__":
     main()
