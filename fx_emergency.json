@@ -1,11 +1,11 @@
 {
-  "status": "NORMAL",
-  "reason": "Discord手動再開",
-  "updated_at": "2026-12-31T02:34:12.043230+09:00",
-  "last_msg_id": "1587843285857206354",
+  "status": "STOP",
+  "reason": "重要経済指標(USD FOMC Meeting Minutes)",
+  "updated_at": "2026-12-31T03:35:56.145354+09:00",
+  "last_msg_id": "1587895534591414275",
   "fail_counts": {
     "news": 0,
     "calendar": 0
   },
-  "heartbeat_alerted": true
+  "heartbeat_alerted": false
 }
