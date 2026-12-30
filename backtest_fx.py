@@ -1,6 +1,6 @@
 # ==============================================================================
-# backtest_fx_v16_best_monthly.py [Part 1 / 3]
-# FX V16（最適仕様：ドル1+円2 & ADX4H>=28見送り）月別成績・確定DD・瞬間DD一覧
+# backtest_fx_v16_500k_step.py [Part 1 / 3]
+# FX V16（原資50万スタート）：StepCapital 50万 vs 30万 の回収期間＆DD比較
 # ==============================================================================
 import logging
 import math
@@ -25,8 +25,7 @@ import yfinance as yf
 logging.getLogger("yfinance").setLevel(logging.CRITICAL)
 
 CFG = {
-    "INITIAL_CAPITAL": 1_000_000,
-    "STEP_YEN": 500_000,
+    "INITIAL_CAPITAL": 500_000,
     "MAX_FIRST_LOT": 0.50,
     "PERIOD_1H": "730d",
     "INTERVAL_1H": "1h",
@@ -89,14 +88,17 @@ def fetch_aligned_data() -> tuple[pd.DatetimeIndex, dict[str, pd.DataFrame]]:
     timeline = pd.DatetimeIndex(sorted(all_times))
     return timeline, {tk: df.reindex(timeline) for tk, df in raw_map.items()}
 # ==============================================================================
-# backtest_fx_v16_best_monthly.py [Part 2 / 3]
-# 時系列シミュレーション（ドル1+円2 & ADX4H>=28見送り・月次DDトラッキング）
+# backtest_fx_v16_500k_step.py [Part 2 / 3]
+# 時系列シミュレーション（原資50万スタート・StepCapital別）
 # ==============================================================================
-def run_best_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame]) -> dict[str, Any]:
-    equity = float(CFG["INITIAL_CAPITAL"])
+def run_500k_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], step_yen: float) -> dict[str, Any]:
+    init_cap = float(CFG["INITIAL_CAPITAL"])
+    equity = init_cap
     peak_eq = equity
     max_dd_closed = 0.0
     max_dd_float = 0.0
+    worst_ts = None
+    recover_ts = None
     scale_ratio = CFG["SPACE_PIPS"] / 50.0
     nanpin_profit_yen = 1000.0 * scale_ratio
     mini_profit_yen = 100.0 * scale_ratio
@@ -106,13 +108,12 @@ def run_best_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame]) -
         for tk in aligned
     }
     trades: list[dict[str, Any]] = []
-    monthly_dd: dict[str, dict[str, float]] = {}
+    monthly_eq: dict[str, float] = {}
 
     for i, ts in enumerate(timeline):
         if i < 120:
             continue
         ym = ts.strftime("%Y-%m")
-        m_rec = monthly_dd.setdefault(ym, {"closed_dd": 0.0, "float_dd": 0.0})
 
         for tk, df in aligned.items():
             row = df.iloc[i]
@@ -144,9 +145,7 @@ def run_best_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame]) -
                     real_pnl = max_loss_base * mult
                     equity += real_pnl
                     peak_eq = max(peak_eq, equity)
-                    c_dd = ((equity - peak_eq) / peak_eq) * 100.0
-                    max_dd_closed = min(max_dd_closed, c_dd)
-                    m_rec["closed_dd"] = min(m_rec["closed_dd"], c_dd)
+                    max_dd_closed = min(max_dd_closed, ((equity - peak_eq) / peak_eq) * 100.0)
                     trades.append({"exit_time": ts, "pnl": real_pnl, "reason": "SL"})
                     st["pos"], st["last_exit"] = [], i
                     continue
@@ -156,11 +155,11 @@ def run_best_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame]) -
                     real_pnl = target_base * mult
                     equity += real_pnl
                     peak_eq = max(peak_eq, equity)
-                    c_dd = ((equity - peak_eq) / peak_eq) * 100.0
-                    max_dd_closed = min(max_dd_closed, c_dd)
-                    m_rec["closed_dd"] = min(m_rec["closed_dd"], c_dd)
+                    max_dd_closed = min(max_dd_closed, ((equity - peak_eq) / peak_eq) * 100.0)
                     trades.append({"exit_time": ts, "pnl": real_pnl, "reason": "TP"})
                     st["pos"], st["last_exit"] = [], i
+                    if recover_ts is None and equity >= init_cap * 2.0:
+                        recover_ts = ts
                     continue
 
                 if cnt < 8:
@@ -187,8 +186,9 @@ def run_best_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame]) -
                     floating_worst += sum((ep - (row["High"] + spread_px)) / pip_size * yen_per_pip_001 * l for ep, l in st["pos"]) * mult
 
         float_dd = (((equity + floating_worst) - peak_eq) / peak_eq) * 100.0
-        max_dd_float = min(max_dd_float, float_dd)
-        m_rec["float_dd"] = min(m_rec["float_dd"], float_dd)
+        if float_dd < max_dd_float:
+            max_dd_float = float_dd
+            worst_ts = ts
 
         for tk, df in aligned.items():
             row = df.iloc[i]
@@ -202,7 +202,7 @@ def run_best_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame]) -
                 if (grp == "USD_STRAIGHT" and grp_cnt >= CFG["MAX_USD"]) or (grp == "JPY_CROSS" and grp_cnt >= CFG["MAX_JPY"]):
                     continue
             spread_px = spread_pips * pip_size
-            cur_mult = min(CFG["MAX_FIRST_LOT"] / 0.01, max(1.0, float(math.floor(equity / CFG["STEP_YEN"]))))
+            cur_mult = min(CFG["MAX_FIRST_LOT"] / 0.01, max(1.0, float(math.floor(equity / step_yen))))
             macds = df["MACD"].values
             for side in ("BUY", "SELL"):
                 st = states[tk][side]
@@ -217,6 +217,8 @@ def run_best_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame]) -
                         st["mult"] = cur_mult
                         st["pos"].append((max(row["Open"], row["BB3_UP"]) - spread_px, 1.0))
 
+        monthly_eq[ym] = equity
+
     wins = [t["pnl"] for t in trades if t["pnl"] > 0]
     losses = [t["pnl"] for t in trades if t["pnl"] <= 0]
     pf = (sum(wins) / abs(sum(losses))) if losses else 99.9
@@ -224,64 +226,52 @@ def run_best_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame]) -
     return {
         "cnt": len(trades), "wr": (len(wins) / len(trades) * 100.0) if trades else 0.0,
         "pf": pf, "sl": sl_cnt, "mdd": max_dd_float, "mdd_closed": max_dd_closed,
-        "final": equity, "trades": trades, "monthly_dd": monthly_dd,
+        "final": equity, "worst_ts": worst_ts, "recover_ts": recover_ts, "monthly_eq": monthly_eq,
     }
 # ==============================================================================
-# backtest_fx_v16_best_monthly.py [Part 3 / 3]
-# 月別成績表（取引回数・勝利数・利益・確定DD・瞬間最大DD）出力
+# backtest_fx_v16_500k_step.py [Part 3 / 3]
+# 原資50万円スタート（50万ステップ vs 30万ステップ）比較出力
 # ==============================================================================
-def build_monthly_table(res: dict[str, Any], initial_cap: float) -> list[str]:
-    df_t = pd.DataFrame(res["trades"])
-    df_t["ym"] = df_t["exit_time"].dt.strftime("%Y-%m")
-    df_t["is_win"] = df_t["pnl"] > 0
-    m_dd = res["monthly_dd"]
-
-    all_yms = sorted(set(df_t["ym"].unique()) | set(m_dd.keys()))
-    lines = [
-        "=" * 86,
-        f"{'年月':<8} | {'取引':>4} | {'勝利':>4} | {'勝率':>6} | {'月間利益額':>11} | {'月末残高':>11} | {'確定DD':>7} | {'瞬間DD':>7}",
-        "-" * 86,
-    ]
-    cum_eq = initial_cap
-    for ym in all_yms:
-        grp = df_t[df_t["ym"] == ym]
-        cnt = int(len(grp))
-        wins = int(grp["is_win"].sum()) if cnt > 0 else 0
-        wr = (wins / cnt) * 100.0 if cnt > 0 else 0.0
-        m_pnl = float(grp["pnl"].sum()) if cnt > 0 else 0.0
-        cum_eq += m_pnl
-        c_dd = m_dd.get(ym, {}).get("closed_dd", 0.0)
-        f_dd = m_dd.get(ym, {}).get("float_dd", 0.0)
-        lines.append(
-            f"{ym:<8} | {cnt:>3}回 | {wins:>3}勝 | {wr:>5.1f}% | {m_pnl:>+10,.0f}円 | {cum_eq:>10,.0f}円 | {c_dd:>6.1f}% | {f_dd:>6.1f}%"
-        )
-    lines.append("=" * 86)
-    return lines
-
 def main() -> None:
-    print("FX V16（最適仕様：ドル1+円2 & ADX4H>=28見送り）月別詳細を集計中...")
+    print("FX V16（原資50万スタート：50万ステップ vs 30万ステップ）：検証中...")
     timeline, aligned = fetch_aligned_data()
     if len(timeline) == 0:
         return
 
-    res = run_best_sim(timeline, aligned)
-    header = [
-        "📊 **FX V16 最適仕様 月別成績＆DD詳細（ドル1+円2 & ADX4H>=28見送り｜730日）**",
-        f"・**全体成績**：{res['cnt']}回 | 勝率 **{res['wr']:.1f}%** (SL {res['sl']}回) | "
-        f"PF **{res['pf']:.2f}** | 確定最大DD **`{res['mdd_closed']:.1f}%`** (瞬間最大DD **`{res['mdd']:.1f}%`**) | 最終 **{res['final']/10000:,.1f}万**",
-    ]
-    table_lines = build_monthly_table(res, float(CFG["INITIAL_CAPITAL"]))
+    r50 = run_500k_sim(timeline, aligned, step_yen=500_000.0)
+    r30 = run_500k_sim(timeline, aligned, step_yen=300_000.0)
+    start_ts = timeline[120]
 
-    for l in header + [""] + table_lines:
-        print(l)
+    def fmt_rec(r: dict[str, Any]) -> str:
+        if not r["recover_ts"]:
+            return "未達成"
+        days = (r["recover_ts"] - start_ts).days
+        return f"{r['recover_ts'].strftime('%Y-%m-%d')}（約{days/30.4:.1f}ヶ月 / {days}日）"
+
+    lines = [
+        "📊 **FX V16 原資50万円スタート ステップ比較（ドル1+円2 & ADX4H>=28見送り｜730日）**",
+        f"・**① 50万円ステップ**：勝率 **{r50['wr']:.1f}%** (SL {r50['sl']}回) | PF **{r50['pf']:.2f}** | "
+        f"確定DD {r50['mdd_closed']:.1f}% (瞬間 **`{r50['mdd']:.1f}%`**) | 原資回収: **{fmt_rec(r50)}** | 最終 **{r50['final']/10000:,.1f}万**",
+        f"・**② 30万円ステップ**：勝率 **{r30['wr']:.1f}%** (SL {r30['sl']}回) | PF **{r30['pf']:.2f}** | "
+        f"確定DD {r30['mdd_closed']:.1f}% (瞬間 **`{r30['mdd']:.1f}%`**) | 原資回収: **{fmt_rec(r30)}** | 最終 **{r30['final']/10000:,.1f}万**",
+        "",
+        "```text",
+        f"{'年月':<8} | {'50万ステップ残高':>14} | {'30万ステップ残高':>14}",
+        "-" * 44,
+    ]
+    all_yms = sorted(set(r50["monthly_eq"].keys()) | set(r30["monthly_eq"].keys()))
+    for ym in all_yms:
+        e50 = r50["monthly_eq"].get(ym, 0.0)
+        e30 = r30["monthly_eq"].get(ym, 0.0)
+        lines.append(f"{ym:<8} | {e50:>13,.0f}円 | {e30:>13,.0f}円")
+    lines.append("```")
+
+    report = "\n".join(lines)
+    print(report)
 
     if WEBHOOK_URL:
-        msg = "\n".join(header) + "\n```text\n" + "\n".join(table_lines[:22]) + "\n```"
-        requests.post(WEBHOOK_URL, json={"content": msg[:1950]}, timeout=20)
-        if len(table_lines) > 22:
-            msg2 = "```text\n" + "\n".join(table_lines[22:]) + "\n```"
-            requests.post(WEBHOOK_URL, json={"content": msg2[:1950]}, timeout=20)
-        print("Discord FXチャンネルに月別成績＆DD詳細を送信しました。")
+        requests.post(WEBHOOK_URL, json={"content": report[:1950]}, timeout=20)
+        print("\nDiscord FXチャンネルに原資50万円比較結果を送信しました。")
 
 if __name__ == "__main__":
     main()
