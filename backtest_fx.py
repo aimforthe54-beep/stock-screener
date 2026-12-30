@@ -1,6 +1,6 @@
 # ==============================================================================
-# backtest_fx_v16_500k_step.py [Part 1 / 3]
-# FX V16（原資50万スタート）：StepCapital 50万 vs 30万 の回収期間＆DD比較
+# backtest_fx_v18_taper_lot.py [Part 1 / 3]
+# FX V18（原資50万スタート）：逓減ステップ（序盤攻め・後半守り）＆ルート複利比較
 # ==============================================================================
 import logging
 import math
@@ -88,16 +88,35 @@ def fetch_aligned_data() -> tuple[pd.DatetimeIndex, dict[str, pd.DataFrame]]:
     timeline = pd.DatetimeIndex(sorted(all_times))
     return timeline, {tk: df.reindex(timeline) for tk, df in raw_map.items()}
 # ==============================================================================
-# backtest_fx_v16_500k_step.py [Part 2 / 3]
-# 時系列シミュレーション（原資50万スタート・StepCapital別）
+# backtest_fx_v18_taper_lot.py [Part 2 / 3]
+# ロット倍率計算（一律 / 段階逓減 / 平方根複利）＆シミュレーション実行
 # ==============================================================================
-def run_500k_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], step_yen: float) -> dict[str, Any]:
+def get_lot_mult(equity: float, mode: str) -> float:
+    max_m = CFG["MAX_FIRST_LOT"] / 0.01
+    if mode == "FLAT_50":
+        m = math.floor(equity / 500_000.0)
+    elif mode == "FLAT_30":
+        m = math.floor(equity / 300_000.0)
+    elif mode == "TAPER":
+        # 〜90万:30万毎(1〜3) / 〜240万:50万毎(4〜6) / 〜540万:100万毎(7〜9) / 540万〜:200万毎
+        if equity < 900_000:
+            m = math.floor(equity / 300_000.0)
+        elif equity < 2_400_000:
+            m = 3 + math.floor((equity - 900_000.0) / 500_000.0)
+        elif equity < 5_400_000:
+            m = 6 + math.floor((equity - 2_400_000.0) / 1_000_000.0)
+        else:
+            m = 9 + math.floor((equity - 5_400_000.0) / 2_000_000.0)
+    else:  # SQRT（平方根複利：30万基準）
+        m = math.floor(math.sqrt(max(0.0, equity) / 300_000.0))
+    return min(max_m, max(1.0, float(m)))
+
+def run_taper_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], mode: str) -> dict[str, Any]:
     init_cap = float(CFG["INITIAL_CAPITAL"])
     equity = init_cap
     peak_eq = equity
     max_dd_closed = 0.0
     max_dd_float = 0.0
-    worst_ts = None
     recover_ts = None
     scale_ratio = CFG["SPACE_PIPS"] / 50.0
     nanpin_profit_yen = 1000.0 * scale_ratio
@@ -108,12 +127,10 @@ def run_500k_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], s
         for tk in aligned
     }
     trades: list[dict[str, Any]] = []
-    monthly_eq: dict[str, float] = {}
 
     for i, ts in enumerate(timeline):
         if i < 120:
             continue
-        ym = ts.strftime("%Y-%m")
 
         for tk, df in aligned.items():
             row = df.iloc[i]
@@ -146,7 +163,7 @@ def run_500k_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], s
                     equity += real_pnl
                     peak_eq = max(peak_eq, equity)
                     max_dd_closed = min(max_dd_closed, ((equity - peak_eq) / peak_eq) * 100.0)
-                    trades.append({"exit_time": ts, "pnl": real_pnl, "reason": "SL"})
+                    trades.append({"pnl": real_pnl, "reason": "SL"})
                     st["pos"], st["last_exit"] = [], i
                     continue
 
@@ -156,7 +173,7 @@ def run_500k_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], s
                     equity += real_pnl
                     peak_eq = max(peak_eq, equity)
                     max_dd_closed = min(max_dd_closed, ((equity - peak_eq) / peak_eq) * 100.0)
-                    trades.append({"exit_time": ts, "pnl": real_pnl, "reason": "TP"})
+                    trades.append({"pnl": real_pnl, "reason": "TP"})
                     st["pos"], st["last_exit"] = [], i
                     if recover_ts is None and equity >= init_cap * 2.0:
                         recover_ts = ts
@@ -186,9 +203,7 @@ def run_500k_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], s
                     floating_worst += sum((ep - (row["High"] + spread_px)) / pip_size * yen_per_pip_001 * l for ep, l in st["pos"]) * mult
 
         float_dd = (((equity + floating_worst) - peak_eq) / peak_eq) * 100.0
-        if float_dd < max_dd_float:
-            max_dd_float = float_dd
-            worst_ts = ts
+        max_dd_float = min(max_dd_float, float_dd)
 
         for tk, df in aligned.items():
             row = df.iloc[i]
@@ -202,7 +217,7 @@ def run_500k_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], s
                 if (grp == "USD_STRAIGHT" and grp_cnt >= CFG["MAX_USD"]) or (grp == "JPY_CROSS" and grp_cnt >= CFG["MAX_JPY"]):
                     continue
             spread_px = spread_pips * pip_size
-            cur_mult = min(CFG["MAX_FIRST_LOT"] / 0.01, max(1.0, float(math.floor(equity / step_yen))))
+            cur_mult = get_lot_mult(equity, mode)
             macds = df["MACD"].values
             for side in ("BUY", "SELL"):
                 st = states[tk][side]
@@ -217,61 +232,53 @@ def run_500k_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], s
                         st["mult"] = cur_mult
                         st["pos"].append((max(row["Open"], row["BB3_UP"]) - spread_px, 1.0))
 
-        monthly_eq[ym] = equity
-
     wins = [t["pnl"] for t in trades if t["pnl"] > 0]
     losses = [t["pnl"] for t in trades if t["pnl"] <= 0]
     pf = (sum(wins) / abs(sum(losses))) if losses else 99.9
     sl_cnt = sum(1 for t in trades if t["reason"] == "SL")
+    end_lot = get_lot_mult(equity, mode) * 0.01
     return {
-        "cnt": len(trades), "wr": (len(wins) / len(trades) * 100.0) if trades else 0.0,
-        "pf": pf, "sl": sl_cnt, "mdd": max_dd_float, "mdd_closed": max_dd_closed,
-        "final": equity, "worst_ts": worst_ts, "recover_ts": recover_ts, "monthly_eq": monthly_eq,
+        "wr": (len(wins) / len(trades) * 100.0) if trades else 0.0, "pf": pf, "sl": sl_cnt,
+        "mdd": max_dd_float, "mdd_closed": max_dd_closed, "final": equity,
+        "recover_ts": recover_ts, "end_lot": end_lot,
     }
 # ==============================================================================
-# backtest_fx_v16_500k_step.py [Part 3 / 3]
-# 原資50万円スタート（50万ステップ vs 30万ステップ）比較出力
+# backtest_fx_v18_taper_lot.py [Part 3 / 3]
+# 4つのロット増加モデル比較出力
 # ==============================================================================
 def main() -> None:
-    print("FX V16（原資50万スタート：50万ステップ vs 30万ステップ）：検証中...")
+    print("FX V18（原資50万スタート：逓減ステップ＆ルート複利比較）：検証中...")
     timeline, aligned = fetch_aligned_data()
     if len(timeline) == 0:
         return
 
-    r50 = run_500k_sim(timeline, aligned, step_yen=500_000.0)
-    r30 = run_500k_sim(timeline, aligned, step_yen=300_000.0)
     start_ts = timeline[120]
-
-    def fmt_rec(r: dict[str, Any]) -> str:
-        if not r["recover_ts"]:
-            return "未達成"
-        days = (r["recover_ts"] - start_ts).days
-        return f"{r['recover_ts'].strftime('%Y-%m-%d')}（約{days/30.4:.1f}ヶ月 / {days}日）"
-
-    lines = [
-        "📊 **FX V16 原資50万円スタート ステップ比較（ドル1+円2 & ADX4H>=28見送り｜730日）**",
-        f"・**① 50万円ステップ**：勝率 **{r50['wr']:.1f}%** (SL {r50['sl']}回) | PF **{r50['pf']:.2f}** | "
-        f"確定DD {r50['mdd_closed']:.1f}% (瞬間 **`{r50['mdd']:.1f}%`**) | 原資回収: **{fmt_rec(r50)}** | 最終 **{r50['final']/10000:,.1f}万**",
-        f"・**② 30万円ステップ**：勝率 **{r30['wr']:.1f}%** (SL {r30['sl']}回) | PF **{r30['pf']:.2f}** | "
-        f"確定DD {r30['mdd_closed']:.1f}% (瞬間 **`{r30['mdd']:.1f}%`**) | 原資回収: **{fmt_rec(r30)}** | 最終 **{r30['final']/10000:,.1f}万**",
-        "",
-        "```text",
-        f"{'年月':<8} | {'50万ステップ残高':>14} | {'30万ステップ残高':>14}",
-        "-" * 44,
+    models = [
+        ("① 一律 50万ステップ", "FLAT_50"),
+        ("② 一律 30万ステップ", "FLAT_30"),
+        ("③ 段階逓減 (30→50→100→200万)", "TAPER"),
+        ("④ 平方根(ルート)複利 (反比例)", "SQRT"),
     ]
-    all_yms = sorted(set(r50["monthly_eq"].keys()) | set(r30["monthly_eq"].keys()))
-    for ym in all_yms:
-        e50 = r50["monthly_eq"].get(ym, 0.0)
-        e30 = r30["monthly_eq"].get(ym, 0.0)
-        lines.append(f"{ym:<8} | {e50:>13,.0f}円 | {e30:>13,.0f}円")
-    lines.append("```")
+
+    lines = ["📊 **FX V18 ロット減速（守りの複利）比較結果（原資50万スタート｜730日）**"]
+    for label, mode in models:
+        r = run_taper_sim(timeline, aligned, mode=mode)
+        if r["recover_ts"]:
+            days = (r["recover_ts"] - start_ts).days
+            rec_str = f"{r['recover_ts'].strftime('%Y-%m-%d')} (**{days/30.4:.1f}ヶ月**)"
+        else:
+            rec_str = "未達成"
+        lines.append(
+            f"・**{label}**：PF **{r['pf']:.2f}** | 確定DD {r['mdd_closed']:.1f}% (瞬間 **`{r['mdd']:.1f}%`**) | "
+            f"原資回収: {rec_str} | 最終 **{r['final']/10000:,.1f}万** (到達lot:{r['end_lot']:.2f})"
+        )
 
     report = "\n".join(lines)
     print(report)
 
     if WEBHOOK_URL:
         requests.post(WEBHOOK_URL, json={"content": report[:1950]}, timeout=20)
-        print("\nDiscord FXチャンネルに原資50万円比較結果を送信しました。")
+        print("\nDiscord FXチャンネルにV18検証結果を送信しました。")
 
 if __name__ == "__main__":
     main()
