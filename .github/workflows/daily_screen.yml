@@ -1,10 +1,6 @@
 name: Daily Stock Screener
 
 on:
-  schedule:
-    # 月〜金の18:00（日本時間）に自動実行（UTC 09:00 月〜金）
-    # ※16:00時点ではYahoo Financeの一部銘柄の終値反映が遅れるため18:00に設定
-    - cron: "0 9 * * 1-5"
   workflow_dispatch:
 
 permissions:
