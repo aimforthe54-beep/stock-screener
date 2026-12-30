@@ -1,16 +1,6 @@
 {
-  "last_message_id": "1586300164929224787",
+  "last_message_id": "1587717841388441601",
   "positions": [
-    {
-      "code": "4204",
-      "ticker": "4204.T",
-      "name": "積水化学工業",
-      "sector": "化学",
-      "buy_price": 2691.5,
-      "buy_date": "2026-12-23",
-      "strategy": "rsi",
-      "shares": 100
-    },
     {
       "code": "9147",
       "ticker": "9147.T",
@@ -19,7 +9,8 @@
       "buy_price": 5758.0,
       "buy_date": "2026-12-28",
       "strategy": "rsi",
-      "shares": 100
+      "shares": 100,
+      "exit_mode": "fixed"
     }
   ]
 }
