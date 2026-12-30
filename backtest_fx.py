@@ -1,6 +1,6 @@
 # ==============================================================================
-# backtest_fx_v16_omen.py [Part 1 / 3]
-# FX V16：暴落の予兆診断（ADX・ATR急拡大）＆エントリー見送りフィルター比較検証
+# backtest_fx_v17_fullpower_omen.py [Part 1 / 3]
+# FX V17：5通貨フルパワー維持 ＋ 予兆フィルター（ADX・ATR）のみでのDD改善検証
 # ==============================================================================
 import logging
 import math
@@ -40,12 +40,12 @@ CFG = {
 
 WEBHOOK_URL = os.environ.get("DISCORD_FX_WEBHOOK_URL", "").strip()
 
-FX_PAIRS: dict[str, tuple[str, float, float, float, str]] = {
-    "USDJPY=X": ("USD/JPY", 0.5, 0.01,   10.0, "JPY_CROSS"),
-    "EURUSD=X": ("EUR/USD", 0.5, 0.0001, 15.0, "USD_STRAIGHT"),
-    "GBPUSD=X": ("GBP/USD", 0.8, 0.0001, 15.0, "USD_STRAIGHT"),
-    "EURJPY=X": ("EUR/JPY", 0.8, 0.01,   10.0, "JPY_CROSS"),
-    "AUDJPY=X": ("AUD/JPY", 1.0, 0.01,   10.0, "JPY_CROSS"),
+FX_PAIRS: dict[str, tuple[str, float, float, float]] = {
+    "USDJPY=X": ("USD/JPY", 0.5, 0.01,   10.0),
+    "EURUSD=X": ("EUR/USD", 0.5, 0.0001, 15.0),
+    "GBPUSD=X": ("GBP/USD", 0.8, 0.0001, 15.0),
+    "EURJPY=X": ("EUR/JPY", 0.8, 0.01,   10.0),
+    "AUDJPY=X": ("AUD/JPY", 1.0, 0.01,   10.0),
 }
 
 def calc_adx(df: pd.DataFrame, period: int = 14) -> pd.Series:
@@ -81,7 +81,6 @@ def fetch_aligned_data() -> tuple[pd.DatetimeIndex, dict[str, pd.DataFrame]]:
         df["BB3_UP"] = ma21 + std21 * CFG["BB_STD"]
         df["BB3_LO"] = ma21 - std21 * CFG["BB_STD"]
         df["MACD"] = c.ewm(span=12, adjust=False).mean() - c.ewm(span=26, adjust=False).mean()
-        # 4時間足相当ADX（period=56）＆ATR急拡大倍率（ATR14 / 過去100本平均）
         df["ADX_4H"] = calc_adx(df, period=56)
         tr = pd.concat([(h - l), (h - c.shift(1)).abs(), (l - c.shift(1)).abs()], axis=1).max(axis=1)
         atr14 = tr.rolling(14).mean()
@@ -91,14 +90,12 @@ def fetch_aligned_data() -> tuple[pd.DatetimeIndex, dict[str, pd.DataFrame]]:
     timeline = pd.DatetimeIndex(sorted(all_times))
     return timeline, {tk: df.reindex(timeline) for tk, df in raw_map.items()}
 # ==============================================================================
-# backtest_fx_v16_omen.py [Part 2 / 3]
-# 時系列シミュレーション（ADX上限・ATR倍率上限フィルター対応）
+# backtest_fx_v17_fullpower_omen.py [Part 2 / 3]
+# 時系列シミュレーション（5通貨無制限・予兆フィルターのみ適用）
 # ==============================================================================
-def run_omen_sim(
+def run_fullpower_sim(
     timeline: pd.DatetimeIndex,
     aligned: dict[str, pd.DataFrame],
-    max_usd: int,
-    max_jpy: int,
     max_adx: float = 999.0,
     max_atr_ratio: float = 999.0,
 ) -> dict[str, Any]:
@@ -106,7 +103,7 @@ def run_omen_sim(
     peak_eq = equity
     max_dd_closed = 0.0
     max_dd_float = 0.0
-    worst_info: dict[str, Any] = {"dd": 0.0, "ts": None, "details": ""}
+    worst_ts = None
     scale_ratio = CFG["SPACE_PIPS"] / 50.0
     nanpin_profit_yen = 1000.0 * scale_ratio
     mini_profit_yen = 100.0 * scale_ratio
@@ -125,7 +122,7 @@ def run_omen_sim(
             row = df.iloc[i]
             if pd.isna(row["Close"]) or pd.isna(row["BB3_UP"]):
                 continue
-            _, spread_pips, pip_size, yen_per_pip_001, _ = FX_PAIRS[tk]
+            _, spread_pips, pip_size, yen_per_pip_001 = FX_PAIRS[tk]
             spread_px = spread_pips * pip_size
             space_px = CFG["SPACE_PIPS"] * pip_size
             o_px, h_px, l_px = row["Open"], row["High"], row["Low"]
@@ -177,7 +174,7 @@ def run_omen_sim(
             row = df.iloc[i]
             if pd.isna(row["Close"]):
                 continue
-            _, spread_pips, pip_size, yen_per_pip_001, _ = FX_PAIRS[tk]
+            _, spread_pips, pip_size, yen_per_pip_001 = FX_PAIRS[tk]
             spread_px = spread_pips * pip_size
             for side in ("BUY", "SELL"):
                 st = states[tk][side]
@@ -192,20 +189,15 @@ def run_omen_sim(
         float_dd = (((equity + floating_worst) - peak_eq) / peak_eq) * 100.0
         if float_dd < max_dd_float:
             max_dd_float = float_dd
-            worst_info = {"dd": float_dd, "ts": ts}
+            worst_ts = ts
 
         for tk, df in aligned.items():
             row = df.iloc[i]
             if pd.isna(row["Close"]) or pd.isna(row["BB3_UP"]):
                 continue
-            # 予兆フィルター：ADX高騰（強トレンド）またはATR急拡大（異常ボラ）時は新規エントリー見送り
             if (not pd.isna(row["ADX_4H"]) and row["ADX_4H"] >= max_adx) or (not pd.isna(row["ATR_RATIO"]) and row["ATR_RATIO"] >= max_atr_ratio):
                 continue
-            _, spread_pips, pip_size, _, grp = FX_PAIRS[tk]
-            if not (states[tk]["BUY"]["pos"] or states[tk]["SELL"]["pos"]):
-                grp_cnt = sum(1 for k in states if FX_PAIRS[k][4] == grp and (states[k]["BUY"]["pos"] or states[k]["SELL"]["pos"]))
-                if (grp == "USD_STRAIGHT" and grp_cnt >= max_usd) or (grp == "JPY_CROSS" and grp_cnt >= max_jpy):
-                    continue
+            _, spread_pips, pip_size, _ = FX_PAIRS[tk]
             spread_px = spread_pips * pip_size
             cur_mult = min(CFG["MAX_FIRST_LOT"] / 0.01, max(1.0, float(math.floor(equity / CFG["STEP_YEN"]))))
             macds = df["MACD"].values
@@ -228,59 +220,43 @@ def run_omen_sim(
     sl_cnt = sum(1 for t in trades if t["reason"] == "SL")
     return {
         "cnt": len(trades), "wr": (len(wins) / len(trades) * 100.0) if trades else 0.0,
-        "pf": pf, "sl": sl_cnt, "mdd": max_dd_float, "mdd_closed": max_dd_closed, "final": equity, "worst_ts": worst_info["ts"],
+        "pf": pf, "sl": sl_cnt, "mdd": max_dd_float, "mdd_closed": max_dd_closed, "final": equity, "worst_ts": worst_ts,
     }
 # ==============================================================================
-# backtest_fx_v16_omen.py [Part 3 / 3]
-# 2025年3月暴落の指標値診断＆予兆フィルター比較結果出力
+# backtest_fx_v17_fullpower_omen.py [Part 3 / 3]
+# 5通貨フルパワー × 予兆フィルター閾値別 比較出力
 # ==============================================================================
-def diagnose_march_crash(aligned: dict[str, pd.DataFrame]) -> list[str]:
-    lines = ["🔍 **【2025年3月暴落（EUR/USD & GBP/USD）発生時の予兆指標値】**"]
-    target_dates = ["2025-03-04 21:00", "2025-03-06 00:00", "2025-03-07 22:00", "2025-03-12 21:00"]
-    for dt_str in target_dates:
-        ts = pd.Timestamp(dt_str, tz="Asia/Tokyo")
-        sub = []
-        for tk in ("EURUSD=X", "GBPUSD=X"):
-            df = aligned.get(tk)
-            if df is not None and ts in df.index:
-                r = df.loc[ts]
-                sub.append(f"{FX_PAIRS[tk][0]}(ADX4H:{r['ADX_4H']:.1f} / ATR倍率:{r['ATR_RATIO']:.2f}倍)")
-        if sub:
-            lines.append(f"・`{dt_str}`: " + " | ".join(sub))
-    return lines
-
 def main() -> None:
-    print("FX V16（暴落の予兆診断＆フィルター検証）：データ取得中...")
+    print("FX V17（5通貨フルパワー × 予兆フィルター検証）：データ取得中...")
     timeline, aligned = fetch_aligned_data()
     if len(timeline) == 0:
         return
 
-    diag_lines = diagnose_march_crash(aligned)
-
     tests = [
-        ("① 相関制限のみ (ドル1+円2)", 1, 2, 999.0, 999.0),
-        ("② + ADX4H >= 28 見送り",      1, 2, 28.0,  999.0),
-        ("③ + ATR倍率 >= 1.6倍 見送り", 1, 2, 999.0, 1.60),
-        ("④ + ADX28 & ATR1.6倍 両方",   1, 2, 28.0,  1.60),
-        ("⑤ 厳格(ドル1+円1) + ADX28",   1, 1, 28.0,  999.0),
-        ("⑥ 厳格(ドル1+円1) + ATR1.6倍",1, 1, 999.0, 1.60),
+        ("① 5通貨無制限 (フィルターなし)", 999.0, 999.0),
+        ("② + ADX4H >= 30 見送り",        30.0,  999.0),
+        ("③ + ADX4H >= 28 見送り",        28.0,  999.0),
+        ("④ + ADX4H >= 25 見送り",        25.0,  999.0),
+        ("⑤ + ATR倍率 >= 1.6倍 見送り",   999.0, 1.60),
+        ("⑥ + ADX28 & ATR1.6倍 両方",     28.0,  1.60),
+        ("⑦ + ADX25 & ATR1.5倍 両方",     25.0,  1.50),
     ]
 
-    res_lines = ["\n📊 **FX V16 予兆フィルター追加 比較結果（730日）**"]
-    for label, u_cap, j_cap, adx_lim, atr_lim in tests:
-        r = run_omen_sim(timeline, aligned, max_usd=u_cap, max_jpy=j_cap, max_adx=adx_lim, max_atr_ratio=atr_lim)
+    lines = ["📊 **FX V17 5通貨フルパワー維持 × 予兆フィルター比較結果（730日）**"]
+    for label, adx_lim, atr_lim in tests:
+        r = run_fullpower_sim(timeline, aligned, max_adx=adx_lim, max_atr_ratio=atr_lim)
         w_str = r["worst_ts"].strftime("%Y-%m-%d") if r["worst_ts"] else "-"
-        res_lines.append(
+        lines.append(
             f"・**{label}**：{r['cnt']}回 | 勝率 **{r['wr']:.1f}%** (SL {r['sl']}回) | "
-            f"PF **{r['pf']:.2f}** | 瞬間DD **`{r['mdd']:.1f}%`** ({w_str}) | 最終 **{r['final']/10000:,.1f}万**"
+            f"PF **{r['pf']:.2f}** | 確定DD {r['mdd_closed']:.1f}% (瞬間 **`{r['mdd']:.1f}%`** / {w_str}) | 最終 **{r['final']/10000:,.1f}万**"
         )
 
-    full_report = "\n".join(diag_lines + res_lines)
-    print(full_report)
+    report = "\n".join(lines)
+    print(report)
 
     if WEBHOOK_URL:
-        requests.post(WEBHOOK_URL, json={"content": full_report[:1950]}, timeout=20)
-        print("\nDiscord FXチャンネルにV16検証結果を送信しました。")
+        requests.post(WEBHOOK_URL, json={"content": report[:1950]}, timeout=20)
+        print("\nDiscord FXチャンネルにV17検証結果を送信しました。")
 
 if __name__ == "__main__":
     main()
