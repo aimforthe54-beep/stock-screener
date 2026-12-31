@@ -1,13 +1,13 @@
 {
-  "status": "NORMAL",
-  "reason": "警戒時間帯終了・自動復旧",
-  "updated_at": "2027-01-01T07:00:10.075413+09:00",
-  "last_msg_id": "1588293046125076661",
+  "status": "STOP",
+  "reason": "突発ニュース検知(米、カナダ車への追加関税率を３５％に上げ - 沖縄タイム...)",
+  "updated_at": "2027-01-01T07:37:26.866760+09:00",
+  "last_msg_id": "1588324849644871762",
   "fail_counts": {
     "news": 0,
     "calendar": 0
   },
-  "heartbeat_alerted": true,
-  "news_stop_until": "",
-  "news_reason": ""
+  "heartbeat_alerted": false,
+  "news_stop_until": "2027-01-01T00:07:26.866760+00:00",
+  "news_reason": "突発ニュース検知(米、カナダ車への追加関税率を３５％に上げ - 沖縄タイム...)"
 }
