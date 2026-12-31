@@ -1,8 +1,9 @@
 # ==============================================================================
-# backtest_fx_v40_dd_forensics.py [Part 1 / 2]
-# FX V40: 瞬間DDワースト局面の日時・保有ポジション内訳・ガード作動状況の特定
+# backtest_fx_v41_verify.py [Part 1 / 2]
+# FX V41検証: 「両建て4段制限」×「年末年始ガード(12/26-1/3)」組み合わせ比較
 # ==============================================================================
 import logging
+import math
 import os
 from typing import Any
 
@@ -14,10 +15,10 @@ import yfinance as yf
 logging.getLogger("yfinance").setLevel(logging.CRITICAL)
 
 CFG = {
-    "PERIOD_1H": "730d", "INTERVAL_1H": "1h", "BB_PERIOD": 21, "BB_STD": 2.8,
-    "REENTRY_BARS": 4, "SL_PIPS": 250.0, "TP1_PIPS": 60.0, "MAX_USD": 1, "MAX_JPY": 2,
-    "MAX_ADX": 28.0, "MAX_STEPS": 8, "SPACE_PIPS": 85.0, "MINI_START_STEP": 6,
-    "LATE_START_IDX": 5, "LATE_MULT": 1.6, "PREV_BODY_LIMIT_PIPS": 45.0,
+    "INITIAL_CAPITAL": 500_000, "MAX_FIRST_LOT": 0.50, "PERIOD_1H": "730d", "INTERVAL_1H": "1h",
+    "BB_PERIOD": 21, "BB_STD": 2.8, "REENTRY_BARS": 4, "SL_PIPS": 250.0, "TP1_PIPS": 60.0,
+    "MAX_USD": 1, "MAX_JPY": 2, "MAX_ADX": 28.0, "MAX_STEPS": 8, "SPACE_PIPS": 85.0,
+    "MINI_START_STEP": 6, "LATE_START_IDX": 5, "LATE_MULT": 1.6, "PREV_BODY_LIMIT_PIPS": 45.0,
 }
 WEBHOOK_URL = os.environ.get("DISCORD_FX_WEBHOOK_URL", "").strip()
 
@@ -64,26 +65,36 @@ def fetch_data() -> tuple[pd.DatetimeIndex, dict[str, pd.DataFrame]]:
     timeline = pd.DatetimeIndex(sorted(all_times))
     return timeline, {tk: df.reindex(timeline) for tk, df in raw_map.items()}
 
-def is_guard_locked(ts: pd.Timestamp) -> bool:
-    wd, hr, day = ts.weekday(), ts.hour, ts.day
+def get_taper_mult(equity: float) -> float:
+    max_m = CFG["MAX_FIRST_LOT"] / 0.01
+    if equity < 900_000: m = math.floor(equity / 300_000.0)
+    elif equity < 2_400_000: m = 3 + math.floor((equity - 900_000.0) / 500_000.0)
+    elif equity < 5_400_000: m = 6 + math.floor((equity - 2_400_000.0) / 1_000_000.0)
+    else: m = 9 + math.floor((equity - 5_400_000.0) / 2_000_000.0)
+    return min(max_m, max(1.0, float(m)))
+
+def is_guard_locked(ts: pd.Timestamp, holiday_guard: bool) -> bool:
+    mo, day, wd, hr = ts.month, ts.day, ts.weekday(), ts.hour
+    if holiday_guard and ((mo == 12 and day >= 26) or (mo == 1 and day <= 3)): return True
     if (wd == 4 and 1 <= day <= 7 and hr >= 21) or (wd == 5 and 2 <= day <= 8 and hr == 0): return True
     if day in (12, 13, 14) and wd in (1, 2, 3, 4) and (hr >= 21 or hr <= 2): return True
     if 15 <= day <= 21 and ((wd == 3 and hr <= 4) or (wd == 3 and 13 <= hr <= 16)): return True
     return False
 # ==============================================================================
-# backtest_fx_v40_dd_forensics.py [Part 2 / 2]
-# 瞬間DDワースト抽出・保有内訳レポート出力
+# backtest_fx_v41_verify.py [Part 2 / 2]
+# V41検証（複利本番モード & 単利0.01lotベース比較レポート出力）
 # ==============================================================================
-def analyze_worst_dd(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], max_hedge_step: int = 4) -> list[dict[str, Any]]:
-    pnl_cum, peak_pnl = 0.0, 0.0
+def run_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], max_hedge_step: int, holiday_guard: bool, compound: bool) -> dict[str, Any]:
+    init_cap = float(CFG["INITIAL_CAPITAL"])
+    equity, peak_eq, max_dd_closed, max_dd_float, recover_ts = init_cap, init_cap, 0.0, 0.0, None
     max_pos, space_pips, mini_start, late_idx, late_mult = CFG["MAX_STEPS"], CFG["SPACE_PIPS"], CFG["MINI_START_STEP"], CFG["LATE_START_IDX"], CFG["LATE_MULT"]
     nanpin_profit_yen, mini_profit_yen = 1000.0 * (space_pips / 50.0), 100.0 * (space_pips / 50.0)
-    states = {tk: {"BUY": {"pos": [], "last_exit": -999}, "SELL": {"pos": [], "last_exit": -999}} for tk in aligned}
-    snapshots: list[dict[str, Any]] = []
+    states = {tk: {"BUY": {"pos": [], "last_exit": -999, "mult": 1.0}, "SELL": {"pos": [], "last_exit": -999, "mult": 1.0}} for tk in aligned}
+    trades, deep_cnt = [], 0
 
     for i in range(120, len(timeline)):
         ts = timeline[i]
-        cal_locked = is_guard_locked(ts)
+        cal_locked = is_guard_locked(ts, holiday_guard)
         for tk, df in aligned.items():
             row = df.iloc[i]
             if pd.isna(row["Close"]) or pd.isna(row["BB_UP"]): continue
@@ -94,18 +105,26 @@ def analyze_worst_dd(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame
                 st = states[tk][side]
                 pos: list[tuple[float, float]] = st["pos"]
                 if not pos: continue
-                tot_lots, cnt = sum(l for _, l in pos), len(pos)
+                mult, tot_lots, cnt = st["mult"], sum(l for _, l in pos), len(pos)
                 pnl_w = sum(((l_px - spread_px) - ep) / pip_size * yen_per_pip_001 * l for ep, l in pos) if side == "BUY" else sum((ep - (h_px + spread_px)) / pip_size * yen_per_pip_001 * l for ep, l in pos)
                 pnl_b = sum(((h_px - spread_px) - ep) / pip_size * yen_per_pip_001 * l for ep, l in pos) if side == "BUY" else sum((ep - (l_px + spread_px)) / pip_size * yen_per_pip_001 * l for ep, l in pos)
 
                 if pnl_w <= -(CFG["SL_PIPS"] * tot_lots * yen_per_pip_001):
-                    pnl_cum += pnl_w; peak_pnl = max(peak_pnl, pnl_cum)
+                    loss = pnl_w * mult
+                    equity += loss; peak_eq = max(peak_eq, equity)
+                    max_dd_closed = min(max_dd_closed, equity - peak_eq if not compound else ((equity - peak_eq) / peak_eq) * 100.0)
+                    trades.append({"pnl": loss, "reason": "SL"})
                     st["pos"], st["last_exit"] = [], i
                     continue
                 target_base = (CFG["TP1_PIPS"] * tot_lots * yen_per_pip_001) if cnt == 1 else ((nanpin_profit_yen if cnt < mini_start else mini_profit_yen) * cnt)
                 if pnl_b >= target_base:
-                    pnl_cum += target_base; peak_pnl = max(peak_pnl, pnl_cum)
+                    win = target_base * mult
+                    equity += win; peak_eq = max(peak_eq, equity)
+                    max_dd_closed = min(max_dd_closed, equity - peak_eq if not compound else ((equity - peak_eq) / peak_eq) * 100.0)
+                    trades.append({"pnl": win, "reason": "TP"})
+                    if cnt >= 6: deep_cnt += 1
                     st["pos"], st["last_exit"] = [], i
+                    if recover_ts is None and equity >= init_cap * 2.0: recover_ts = ts
                     continue
                 if cnt < max_pos:
                     next_unit = round(pos[-1][1] * (2.0 if cnt < late_idx else late_mult), 2)
@@ -114,22 +133,18 @@ def analyze_worst_dd(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame
                     elif side == "SELL" and h_px >= max(ep for ep, _ in pos) + space_px:
                         pos.append((max(o_px, max(ep for ep, _ in pos) + space_px) - spread_px, next_unit))
 
-        floating_worst, details = 0.0, []
+        floating_worst = 0.0
         for tk, df in aligned.items():
             row = df.iloc[i]
             if pd.isna(row["Close"]): continue
-            pair_name, spread_pips, pip_size, yen_per_pip_001, _ = BEST6_PAIRS[tk]
+            _, spread_pips, pip_size, yen_per_pip_001, _ = BEST6_PAIRS[tk]
             spread_px = spread_pips * pip_size
             for side in ("BUY", "SELL"):
                 st = states[tk][side]
                 if not st["pos"]: continue
-                fpnl = sum(((row["Low"] - spread_px) - ep) / pip_size * yen_per_pip_001 * l for ep, l in st["pos"]) if side == "BUY" else sum((ep - (row["High"] + spread_px)) / pip_size * yen_per_pip_001 * l for ep, l in st["pos"])
-                floating_worst += fpnl
-                details.append(f"{pair_name} {side} {len(st['pos'])}段({sum(l for _, l in st['pos']):.2f}lot):{fpnl:+,.0f}円")
-
-        dd_now = (pnl_cum + floating_worst) - peak_pnl
-        if dd_now < -150_000:
-            snapshots.append({"ts": ts, "dd": dd_now, "float": floating_worst, "locked": cal_locked, "details": " / ".join(details)})
+                floating_worst += (sum(((row["Low"] - spread_px) - ep) / pip_size * yen_per_pip_001 * l for ep, l in st["pos"]) if side == "BUY" else sum((ep - (row["High"] + spread_px)) / pip_size * yen_per_pip_001 * l for ep, l in st["pos"])) * st["mult"]
+        dd_val = (equity + floating_worst) - peak_eq
+        max_dd_float = min(max_dd_float, dd_val if not compound else (dd_val / peak_eq) * 100.0)
 
         if cal_locked: continue
         for tk, df in aligned.items():
@@ -140,32 +155,39 @@ def analyze_worst_dd(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame
                 grp_cnt = sum(1 for k in states if BEST6_PAIRS[k][4] == grp and (states[k]["BUY"]["pos"] or states[k]["SELL"]["pos"]))
                 if (grp == "USD_STRAIGHT" and grp_cnt >= CFG["MAX_USD"]) or (grp == "JPY_CROSS" and grp_cnt >= CFG["MAX_JPY"]): continue
             if abs(df.iloc[i - 1]["Close"] - df.iloc[i - 1]["Open"]) / pip_size >= CFG["PREV_BODY_LIMIT_PIPS"]: continue
-            spread_px, macds = spread_pips * pip_size, df["MACD"].values
+            spread_px, cur_mult, macds = spread_pips * pip_size, (get_taper_mult(equity) if compound else 1.0), df["MACD"].values
             for side in ("BUY", "SELL"):
                 if len(states[tk]["SELL" if side == "BUY" else "BUY"]["pos"]) > max_hedge_step: continue
                 st = states[tk][side]
                 if st["pos"] or (i - st["last_exit"] <= CFG["REENTRY_BARS"]): continue
                 if sum(1 for a in range(1, 9) if i - a >= 0 and (macds[i - a] < 0 if side == "BUY" else macds[i - a] > 0)) >= 8: continue
-                if side == "BUY" and row["Low"] < row["BB_LO"]: st["pos"] = [(min(row["Open"], row["BB_LO"]) + spread_px, 1.0)]
-                elif side == "SELL" and row["High"] > row["BB_UP"]: st["pos"] = [(max(row["Open"], row["BB_UP"]) - spread_px, 1.0)]
+                if side == "BUY" and row["Low"] < row["BB_LO"]: st["mult"], st["pos"] = cur_mult, [(min(row["Open"], row["BB_LO"]) + spread_px, 1.0)]
+                elif side == "SELL" and row["High"] > row["BB_UP"]: st["mult"], st["pos"] = cur_mult, [(max(row["Open"], row["BB_UP"]) - spread_px, 1.0)]
 
-    snapshots.sort(key=lambda x: x["dd"])
-    picked, used_days = [], set()
-    for s in snapshots:
-        day_key = s["ts"].strftime("%Y-%m-%d")
-        if day_key in used_days: continue
-        used_days.add(day_key)
-        picked.append(s)
-        if len(picked) >= 5: break
-    return picked
+    wins, losses = [t["pnl"] for t in trades if t["pnl"] > 0], [t["pnl"] for t in trades if t["pnl"] <= 0]
+    pf = (sum(wins) / abs(sum(losses))) if losses else 99.9
+    return {"cnt": len(trades), "wr": (len(wins) / len(trades) * 100.0) if trades else 0.0, "pf": pf, "sl": sum(1 for t in trades if t["reason"] == "SL"), "deep": deep_cnt, "mdd": max_dd_float, "mdd_closed": max_dd_closed, "final": equity, "recover_ts": recover_ts}
 
 def main() -> None:
     tl, al = fetch_data()
-    worst_list = analyze_worst_dd(tl, al, max_hedge_step=4)
-    lines = ["🕵️ **FX V40（4段許可）瞬間DDワースト5（単利0.01lotベース）**"]
-    for idx, w in enumerate(worst_list, 1):
-        lock_str = "🔒ガード中" if w["locked"] else "🔓通常稼働"
-        lines.append(f"\n**#{idx} {w['ts'].strftime('%Y-%m-%d (%a) %H:%M JST')}** [{lock_str}]\n・瞬間DD: **`{w['dd']:,.0f}円`** (含み損合計: {w['float']:,.0f}円)\n・保有内訳: {w['details']}")
+    start_ts = tl[120]
+    cases = [
+        ("① 現行V40 (無制限・年末なし)", 8, False),
+        ("② 両建4段制限のみ", 4, False),
+        ("③ 年末年始ガードのみ(12/26-1/3)", 8, True),
+        ("④ V41候補 (両建4段＋年末ガード)", 4, True),
+    ]
+    lines = ["🚀 **FX V41 候補検証（730日｜複利本番 & 単利実力値）**\n**【複利・本番モード（初期50万）】**"]
+    for lbl, h_step, h_guard in cases:
+        r = run_sim(tl, al, h_step, h_guard, compound=True)
+        rec = f"**{(r['recover_ts'] - start_ts).days/30.4:.1f}ヶ月**" if r["recover_ts"] else "未達成"
+        lines.append(f"・**{lbl}**：{r['cnt']}回 | PF **{r['pf']:.2f}** (SL {r['sl']}/6段+{r['deep']}) | 確定DD {r['mdd_closed']:.1f}% (瞬間 **`{r['mdd']:.1f}%`**) | 回収:{rec} | 最終 **{r['final']/10000:,.1f}万**")
+
+    lines.append("\n**【単利0.01lot固定（実力・瞬間DD検証）】**")
+    for lbl, h_step, h_guard in cases:
+        r = run_sim(tl, al, h_step, h_guard, compound=False)
+        lines.append(f"・**{lbl}**：{r['cnt']}回 | PF **{r['pf']:.2f}** | 瞬間DD **`{r['mdd']:,.0f}円`** | 純益 **+{r['final'] - 500000:,.0f}円**")
+
     report = "\n".join(lines)
     print(report)
     if WEBHOOK_URL: requests.post(WEBHOOK_URL, json={"content": report[:1950]}, timeout=20)
