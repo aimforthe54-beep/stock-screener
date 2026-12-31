@@ -1,6 +1,6 @@
 # ==============================================================================
-# screen.py [Part 1 / 10]
-# 日本株スイングスクリーニング（業種ボラ別TP最適化・100%サイズ本命＆9:01予備表示版）
+# screen.py [Part 1 / 11]
+# 日本株スイングスクリーニング（業種ボラ別TP最適化・約定始値ベース利確・本命＆予備表示版）
 # ==============================================================================
 import argparse
 from collections import Counter
@@ -83,7 +83,7 @@ BOT_TOKEN = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
 BUDGET_CHANNEL_ID = os.environ.get("DISCORD_BUDGET_CHANNEL_ID", "").strip()
 POSITION_INPUT_CHANNEL_ID = os.environ.get("DISCORD_POSITION_CHANNEL_ID", "").strip()
 POSITION_STATE_FILE = "positions.json"
-SKIP_HOLIDAY = os.environ.get("SKIP_HOLIDAY", "true").strip().lower() == "false"
+SKIP_HOLIDAY = os.environ.get("SKIP_HOLIDAY", "true").strip().lower() == "true"
 
 JST = datetime.timezone(datetime.timedelta(hours=9))
 HEADERS = {"User-Agent": "Mozilla/5.0"}
@@ -98,7 +98,7 @@ STRATEGY_FILL_RATE_LABEL = {
     "squeeze": "約28%",
 }
 # ==============================================================================
-# screen.py [Part 2 / 10]
+# screen.py [Part 2 / 11]
 # 東証カレンダー・営業日判定・Tick丸め
 # ==============================================================================
 def jst_now() -> datetime.datetime:
@@ -198,7 +198,7 @@ def round_to_tick(price: float, mode: str = "nearest") -> float:
 def fmt_price(price: float) -> str:
     return f"{price:,.1f}" if (price * 10) % 10 != 0 else f"{int(round(price)):,}"
 # ==============================================================================
-# screen.py [Part 3 / 10]
+# screen.py [Part 3 / 11]
 # Discord予算取得・重要指標イベント・地合い判定
 # ==============================================================================
 def parse_budget_text(text: str) -> int | None:
@@ -317,7 +317,7 @@ def get_auto_market_regime(
         return {"is_restricted": False, "max_slots": max_slots, "reason": "通常運転モード", "calendar_ok": cal_ok}
     return {"is_restricted": True, "max_slots": max_slots, "reason": f"防御モード({' / '.join(reasons)})", "calendar_ok": cal_ok}
 # ==============================================================================
-# screen.py [Part 4 / 10]
+# screen.py [Part 4 / 11]
 # OHLCVデータ正規化・日経平均＆TOPIX売り方針判定
 # ==============================================================================
 def normalize_ohlcv_df(raw_df: pd.DataFrame) -> pd.DataFrame | None:
@@ -416,7 +416,7 @@ def get_topix_exit_regime() -> tuple[bool, str, bool]:
         return False, "売り方針: 固定利確 [TOPIX取得エラー]", False
 
 # ==============================================================================
-# screen.py [Part 5 / 10]
+# screen.py [Part 5 / 11]
 # 東証プライム銘柄(日本語業種名)・Yahoo信用残取得
 # ==============================================================================
 def get_prime_tickers() -> dict[str, tuple[str, str]]:
@@ -499,7 +499,7 @@ def fetch_yahoo_margin_for_ticker(ticker_code: str) -> tuple[float | None, float
         return None, None, None
 
 # ==============================================================================
-# screen.py [Part 6 / 10]
+# screen.py [Part 6 / 11]
 # 次回決算日・次回権利落ち日＆1株予想配当額・獲得済み配当額取得関数
 # ==============================================================================
 def fetch_next_earnings_date(ticker_code: str) -> datetime.date | None:
@@ -584,7 +584,7 @@ def fetch_earned_dividend_between(ticker_code: str, buy_date: datetime.date, ref
     return 0.0
 
 # ==============================================================================
-# screen.py [Part 7 / 10]
+# screen.py [Part 7 / 11]
 # 全指標計算・業種ボラ別TP/M4トリガー計算関数
 # ==============================================================================
 def get_sector_vol_multipliers(sec_atr_pct: float) -> tuple[float, float, str]:
@@ -703,7 +703,7 @@ def calc_indicators(df: pd.DataFrame) -> dict[str, Any] | None:
         "dist_to_break_pct": dist_break,
     }
 # ==============================================================================
-# screen.py [Part 8 / 10]
+# screen.py [Part 8 / 11]
 # 決算日除外・権利落ち配当情報付与・信用買残フィルター・CSV保存・Discord送信
 # ==============================================================================
 def filter_out_upcoming_earnings(
@@ -817,8 +817,8 @@ def send_discord(lines: list[str]) -> None:
     if buf:
         requests.post(WEBHOOK_URL, json={"content": buf}, timeout=15)
 # ==============================================================================
-# screen.py [Part 9 / 10]
-# 優先発注表（本命＋9:01失効時予備候補 区分け表示）＆トレードガイド
+# screen.py [Part 9 / 11]
+# 優先発注表（約定始値ベース利確表記・本命＋9:01失効時予備候補）＆トレードガイド
 # ==============================================================================
 def send_priority_table_image(
     final_hits: list[dict[str, Any]],
@@ -868,14 +868,23 @@ def send_priority_table_image(
         else:
             buy_s = f"寄付指値\n{fmt_price(it['max_gap_open'])}円"
 
-        if is_m4_mode and st != "dsc":
-            m4_pct = float(it.get("trail_trig_pct", 2.5))
-            trig_p = round_to_tick(ep * (1.0 + m4_pct / 100.0), mode="ceil")
-            tp_s = f"追従 {fmt_price(trig_p)}円\n(+{m4_pct:.1f}%超)"
+        if it["order_type"] == "direct":
+            if st == "dsc":
+                tp_s = f"約定始値 +7.0%\n(目安{fmt_price(tp_p)}円〜)"
+            elif is_m4_mode:
+                m4_pct = float(it.get("trail_trig_pct", 2.5))
+                tp_s = f"追従:始値+{m4_pct:.1f}%\n(高値-1%逆指値)"
+            else:
+                tp_s = f"約定始値 +{tp_pct:.1f}%\n(目安{fmt_price(tp_p)}円〜)"
         else:
-            tp_s = f"指値 {fmt_price(tp_p)}円\n(+{tp_pct:.1f}%)"
+            if is_m4_mode:
+                m4_pct = float(it.get("trail_trig_pct", 2.5))
+                trig_p = round_to_tick(ep * (1.0 + m4_pct / 100.0), mode="ceil")
+                tp_s = f"追従 {fmt_price(trig_p)}円\n(+{m4_pct:.1f}%超)"
+            else:
+                tp_s = f"指値 {fmt_price(tp_p)}円\n(+{tp_pct:.1f}%)"
 
-        sl_s = f"{fmt_price(sl_p)}円\n({sl_pct:.1f}%)"
+        sl_s = f"{fmt_price(sl_p)}円\n(終値比{sl_pct:.1f}%)"
         dtc = it.get("days_to_cover")
         dtc_s = f"{dtc:.1f}日" if dtc is not None else "-"
         cost_man = (it["close"] * 100) / 10000.0
@@ -961,23 +970,32 @@ def build_trade_guide(it: dict[str, Any], day5_td: datetime.date, day10_td: date
         buy_txt = f"寄付指値 **{fmt_price(it['max_gap_open'])}円**"
 
     if st == "dsc":
-        be_trig = round_to_tick(ep * (1.0 + CONFIG["DSC_BE_TRIGGER_PCT"] / 100.0), mode="ceil")
-        be_stop = round_to_tick(ep * (1.0 + CONFIG["DSC_BE_LOCK_PCT"] / 100.0), mode="ceil")
-        sl_txt = f"損切 **{fmt_price(it['sl_price'])}円** ({sl_pct:.1f}%)｜🛡️**+{CONFIG['DSC_BE_TRIGGER_PCT']:.0f}%**({fmt_price(be_trig)}円)到達→逆指値**{fmt_price(be_stop)}円**へ引上"
+        sl_txt = f"損切 **{fmt_price(it['sl_price'])}円** (終値比{sl_pct:.1f}%)｜🛡️**約定始値 +3.0%** 到達→逆指値 **約定始値 +0.2%** へ引上"
+    elif it["order_type"] == "direct":
+        sl_txt = f"損切 **{fmt_price(it['sl_price'])}円** (終値比{sl_pct:.1f}% / 始値-1.8%も目安)"
     else:
         sl_txt = f"損切 **{fmt_price(it['sl_price'])}円** ({sl_pct:.1f}%)"
 
-    if is_m4_mode:
+    if it["order_type"] == "direct":
         if st == "dsc":
-            exit_txt = f"利確 **{fmt_price(it['tp_price'])}円** (+{tp_pct:.1f}%) 超えで高値-1%逆指値へ切替｜最終 **{day10_str}** 引成"
+            if is_m4_mode:
+                exit_txt = f"利確 **約定始値 +7.0%** (終値目安{fmt_price(it['tp_price'])}円) 超えで高値-1%逆指値へ切替｜最終 **{day10_str}** 引成"
+            else:
+                exit_txt = f"利確指値 **約定始値 +7.0%** (終値目安{fmt_price(it['tp_price'])}円〜)｜最終 **{day10_str}** 引成"
         else:
-            exit_txt = f"{vol_tag}**{fmt_price(trail_trig)}円** (+{m4_trig_pct:.1f}%) 超えで高値-1%逆指値へ切替｜**{day5_str}** {fmt_price(cut5_line)}円未満なら引成｜最終 **{day10_str}** 引成"
+            if is_m4_mode:
+                exit_txt = f"{vol_tag}**約定始値 +{m4_trig_pct:.1f}%** 超えで高値-1%逆指値へ切替｜**{day5_str}** 始値+0.5%未満なら引成｜最終 **{day10_str}** 引成"
+            else:
+                exit_txt = f"{vol_tag}利確指値 **約定始値 +{tp_pct:.1f}%** (終値目安{fmt_price(it['tp_price'])}円〜)｜最終 **{day10_str}** 引成"
     else:
-        exit_txt = f"{vol_tag}利確指値 **{fmt_price(it['tp_price'])}円** (+{tp_pct:.1f}%)｜最終 **{day10_str}** 引成 (RR 1:{it['rr']:.2f})"
+        if is_m4_mode:
+            exit_txt = f"{vol_tag}**{fmt_price(trail_trig)}円** (+{m4_trig_pct:.1f}%) 超えで高値-1%逆指値へ切替｜**{day5_str}** {fmt_price(cut5_line)}円未満なら引成｜最終 **{day10_str}** 引成"
+        else:
+            exit_txt = f"{vol_tag}利確指値 **{fmt_price(it['tp_price'])}円** (+{tp_pct:.1f}%)｜最終 **{day10_str}** 引成 (RR 1:{it['rr']:.2f})"
     return f"　┗ 買い: {buy_txt} / {exit_txt} / {sl_txt}"
 # ==============================================================================
-# screen.py [Part 10A / 10]
-# 保有同期・確定終値診断・メイン前半
+# screen.py [Part 10 / 11]
+# 保有同期・確定終値診断・メイン前半（全銘柄データ取得まで）
 # ==============================================================================
 def _parse_shares_from_line(line_s: str, code: str, buy_price: float) -> int | None:
     m_kabu = re.search(r"(\d+)\s*株", line_s)
@@ -1185,7 +1203,7 @@ def main() -> None:
         time.sleep(0.6)
 
 # ==============================================================================
-# screen.py [Part 10B / 10]
+# screen.py [Part 11 / 11]
 # メイン後半（スクリーニング抽出・Discord送信・優先発注表画像出力）
 # ==============================================================================
     market_universe_count = len(analyzed)
