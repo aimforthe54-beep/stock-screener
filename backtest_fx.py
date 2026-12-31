@@ -208,7 +208,7 @@ def main() -> None:
         return
     start_ts = timeline[120]
     lines = ["📊 **FX V26 後半倍率（6〜8段目）多段階最適化（8段・85pips固定｜730日）**"]
-    for lm in [2.0, 1.8, 1.6, 1.5, 1.4, 1.3, 1.2]:
+    for lm in [2.0, 1.9, 1.8, 1.7, 1.6, 1.5]:
         r = run_sim(timeline, aligned, late_mult=lm)
         rec_str = f"**{(r['recover_ts'] - start_ts).days/30.4:.1f}ヶ月**" if r["recover_ts"] else "未達成"
         tag = " (現行V18)" if lm == 2.0 else ""
