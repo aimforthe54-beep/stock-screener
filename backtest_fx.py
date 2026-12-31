@@ -1,6 +1,6 @@
 # ==============================================================================
-# backtest_fx_v33_bb_return.py [Part 1 / 2]
-# FX V33: 「3σタッチ即エントリー」vs「3σ外からの戻り確認エントリー」比較
+# backtest_fx_v34_bb_std.py [Part 1 / 2]
+# FX V34: ボリンジャーバンド偏差（2.8σ / 3.0σ / 3.2σ / 3.5σ / 4.0σ）比較
 # ==============================================================================
 import logging
 import math
@@ -20,7 +20,6 @@ CFG = {
     "PERIOD_1H": "730d",
     "INTERVAL_1H": "1h",
     "BB_PERIOD": 21,
-    "BB_STD": 3.0,
     "REENTRY_BARS": 4,
     "SL_PIPS": 250.0,
     "TP1_PIPS": 60.0,
@@ -72,10 +71,8 @@ def fetch_aligned_data() -> tuple[pd.DatetimeIndex, dict[str, pd.DataFrame]]:
             continue
         df.index = df.index.tz_localize("UTC").tz_convert("Asia/Tokyo") if df.index.tz is None else df.index.tz_convert("Asia/Tokyo")
         c = df["Close"]
-        ma21 = c.rolling(CFG["BB_PERIOD"]).mean()
-        std21 = c.rolling(CFG["BB_PERIOD"]).std(ddof=0)
-        df["BB3_UP"] = ma21 + std21 * CFG["BB_STD"]
-        df["BB3_LO"] = ma21 - std21 * CFG["BB_STD"]
+        df["MA21"] = c.rolling(CFG["BB_PERIOD"]).mean()
+        df["STD21"] = c.rolling(CFG["BB_PERIOD"]).std(ddof=0)
         df["MACD"] = c.ewm(span=12, adjust=False).mean() - c.ewm(span=26, adjust=False).mean()
         df["ADX_4H"] = calc_adx(df, period=56)
         raw_map[tk] = df
@@ -95,10 +92,10 @@ def get_taper_mult(equity: float) -> float:
         m = 9 + math.floor((equity - 5_400_000.0) / 2_000_000.0)
     return min(max_m, max(1.0, float(m)))
 # ==============================================================================
-# backtest_fx_v33_bb_return.py [Part 2 / 2]
-# トリガー比較シミュレーション・結果出力
+# backtest_fx_v34_bb_std.py [Part 2 / 2]
+# 偏差別シミュレーション・比較レポート出力
 # ==============================================================================
-def run_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], entry_mode: str, use_body_filter: bool = True) -> dict[str, Any]:
+def run_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], bb_std: float) -> dict[str, Any]:
     init_cap = float(CFG["INITIAL_CAPITAL"])
     equity, peak_eq, max_dd_closed, max_dd_float, recover_ts = init_cap, init_cap, 0.0, 0.0, None
     max_pos, space_pips = CFG["MAX_STEPS"], CFG["SPACE_PIPS"]
@@ -116,7 +113,7 @@ def run_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], entry_
             continue
         for tk, df in aligned.items():
             row = df.iloc[i]
-            if pd.isna(row["Close"]) or pd.isna(row["BB3_UP"]):
+            if pd.isna(row["Close"]) or pd.isna(row["MA21"]):
                 continue
             _, spread_pips, pip_size, yen_per_pip_001, _ = FX_PAIRS[tk]
             spread_px, space_px = spread_pips * pip_size, space_pips * pip_size
@@ -183,10 +180,8 @@ def run_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], entry_
         max_dd_float = min(max_dd_float, (((equity + floating_worst) - peak_eq) / peak_eq) * 100.0)
 
         for tk, df in aligned.items():
-            row, r1, r2 = df.iloc[i], df.iloc[i - 1], df.iloc[i - 2]
-            if pd.isna(row["Close"]) or pd.isna(row["BB3_UP"]) or pd.isna(r1["BB3_UP"]) or pd.isna(r2["BB3_UP"]):
-                continue
-            if not pd.isna(row["ADX_4H"]) and row["ADX_4H"] >= CFG["MAX_ADX"]:
+            row = df.iloc[i]
+            if pd.isna(row["Close"]) or pd.isna(row["MA21"]) or (not pd.isna(row["ADX_4H"]) and row["ADX_4H"] >= CFG["MAX_ADX"]):
                 continue
             _, spread_pips, pip_size, _, grp = FX_PAIRS[tk]
             if not (states[tk]["BUY"]["pos"] or states[tk]["SELL"]["pos"]):
@@ -194,52 +189,38 @@ def run_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], entry_
                 if (grp == "USD_STRAIGHT" and grp_cnt >= CFG["MAX_USD"]) or (grp == "JPY_CROSS" and grp_cnt >= CFG["MAX_JPY"]):
                     continue
             spread_px, cur_mult, macds = spread_pips * pip_size, get_taper_mult(equity), df["MACD"].values
-            if use_body_filter and (abs(r1["Close"] - r1["Open"]) / pip_size >= CFG["PREV_BODY_LIMIT_PIPS"]):
+            if abs(df.iloc[i - 1]["Close"] - df.iloc[i - 1]["Open"]) / pip_size >= CFG["PREV_BODY_LIMIT_PIPS"]:
                 continue
 
+            bb_up = row["MA21"] + row["STD21"] * bb_std
+            bb_lo = row["MA21"] - row["STD21"] * bb_std
             for side in ("BUY", "SELL"):
                 st = states[tk][side]
                 if st["pos"] or (i - st["last_exit"] <= CFG["REENTRY_BARS"]):
                     continue
                 if sum(1 for a in range(1, 9) if i - a >= 0 and (macds[i - a] < 0 if side == "BUY" else macds[i - a] > 0)) >= 8:
                     continue
-
-                if side == "BUY":
-                    if entry_mode == "TOUCH" and row["Low"] < row["BB3_LO"]:
-                        st["mult"], st["pos"] = cur_mult, [(min(row["Open"], row["BB3_LO"]) + spread_px, 1.0)]
-                    elif entry_mode == "CLOSED_RETURN" and (r2["Low"] < r2["BB3_LO"] and r1["Close"] >= r1["BB3_LO"]):
-                        st["mult"], st["pos"] = cur_mult, [(row["Open"] + spread_px, 1.0)]
-                    elif entry_mode == "LIVE_RETURN" and (r1["Close"] < r1["BB3_LO"] and row["High"] >= row["BB3_LO"]):
-                        st["mult"], st["pos"] = cur_mult, [(max(row["Open"], row["BB3_LO"]) + spread_px, 1.0)]
-                else:
-                    if entry_mode == "TOUCH" and row["High"] > row["BB3_UP"]:
-                        st["mult"], st["pos"] = cur_mult, [(max(row["Open"], row["BB3_UP"]) - spread_px, 1.0)]
-                    elif entry_mode == "CLOSED_RETURN" and (r2["High"] > r2["BB3_UP"] and r1["Close"] <= r1["BB3_UP"]):
-                        st["mult"], st["pos"] = cur_mult, [(row["Open"] - spread_px, 1.0)]
-                    elif entry_mode == "LIVE_RETURN" and (r1["Close"] > r1["BB3_UP"] and row["Low"] <= row["BB3_UP"]):
-                        st["mult"], st["pos"] = cur_mult, [(min(row["Open"], row["BB3_UP"]) - spread_px, 1.0)]
+                if side == "BUY" and row["Low"] < bb_lo:
+                    st["mult"], st["pos"] = cur_mult, [(min(row["Open"], bb_lo) + spread_px, 1.0)]
+                elif side == "SELL" and row["High"] > bb_up:
+                    st["mult"], st["pos"] = cur_mult, [(max(row["Open"], bb_up) - spread_px, 1.0)]
 
     wins, losses = [t["pnl"] for t in trades if t["pnl"] > 0], [t["pnl"] for t in trades if t["pnl"] <= 0]
     pf = (sum(wins) / abs(sum(losses))) if losses else 99.9
     return {"cnt": len(trades), "wr": (len(wins) / len(trades) * 100.0) if trades else 0.0, "pf": pf, "sl": sum(1 for t in trades if t["reason"] == "SL"), "deep": deep_cnt, "mdd": max_dd_float, "mdd_closed": max_dd_closed, "final": equity, "recover_ts": recover_ts}
 
 def main() -> None:
-    print("FX V33（3σタッチ即 vs 3σ外からの戻り確認エントリー比較）：データ取得中...")
+    print("FX V34（ボリンジャーバンド偏差 2.8σ〜4.0σ 比較）：データ取得中...")
     timeline, aligned = fetch_aligned_data()
     if len(timeline) == 0:
         return
     start_ts = timeline[120]
-    configs = [
-        ("① 現行V32 (3σタッチ即 / 実体45除外)",           "TOUCH",         True),
-        ("② パターンA: 前足確定戻り (実体45除外)",        "CLOSED_RETURN", True),
-        ("③ パターンA: 前足確定戻り (実体フィルターなし)", "CLOSED_RETURN", False),
-        ("④ パターンB: リアルタイム3σ内側戻り (実体45除外)", "LIVE_RETURN",   True),
-    ]
-    lines = ["📊 **FX V33 トリガー比較：3σタッチ即 vs 3σ戻り確認（730日）**"]
-    for label, mode, b_flt in configs:
-        r = run_sim(timeline, aligned, entry_mode=mode, use_body_filter=b_flt)
+    lines = ["📊 **FX V34 ボリンジャーバンド偏差（σ）比較（V32確定ベース｜730日）**"]
+    for std_val in [2.8, 3.0, 3.2, 3.5, 4.0]:
+        r = run_sim(timeline, aligned, bb_std=std_val)
         rec_str = f"**{(r['recover_ts'] - start_ts).days/30.4:.1f}ヶ月**" if r["recover_ts"] else "未達成"
-        lines.append(f"・**{label}**：{r['cnt']}回 | 勝率 {r['wr']:.1f}% (SL {r['sl']}回 / 6段+ {r['deep']}回) | PF **{r['pf']:.2f}** | 確定DD {r['mdd_closed']:.1f}% (瞬間 **`{r['mdd']:.1f}%`**) | 回収:{rec_str} | 最終 **{r['final']/10000:,.1f}万**")
+        tag = " (現行V32)" if std_val == 3.0 else ""
+        lines.append(f"・**{std_val:.1f}σ{tag}**：{r['cnt']}回 | 勝率 {r['wr']:.1f}% (SL {r['sl']}回 / 6段+ {r['deep']}回) | PF **{r['pf']:.2f}** | 確定DD {r['mdd_closed']:.1f}% (瞬間 **`{r['mdd']:.1f}%`**) | 回収:{rec_str} | 最終 **{r['final']/10000:,.1f}万**")
 
     report = "\n".join(lines)
     print(report)
