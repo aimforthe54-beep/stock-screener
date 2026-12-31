@@ -1,6 +1,6 @@
 # ==============================================================================
-# backtest_fx_v26_late_mult.py [Part 1 / 2]
-# FX V26: 6〜8段目倍率の多段階比較（2.0倍 〜 1.2倍）
+# backtest_fx_v27_taper.py [Part 1 / 2]
+# FX V27: 複利昇格ライン（get_taper_mult）最適化（6〜8段 1.7倍 / 1.6倍）
 # ==============================================================================
 import logging
 import math
@@ -80,23 +80,23 @@ def fetch_aligned_data() -> tuple[pd.DatetimeIndex, dict[str, pd.DataFrame]]:
     return timeline, {tk: df.reindex(timeline) for tk, df in raw_map.items()}
 
 
-def get_taper_mult(equity: float) -> float:
+def get_taper_mult(equity: float, step1: float = 300_000.0) -> float:
     max_m = CFG["MAX_FIRST_LOT"] / 0.01
-    if equity < 900_000:
-        m = math.floor(equity / 300_000.0)
-    elif equity < 2_400_000:
-        m = 3 + math.floor((equity - 900_000.0) / 500_000.0)
-    elif equity < 5_400_000:
-        m = 6 + math.floor((equity - 2_400_000.0) / 1_000_000.0)
+    t3 = step1 * 3.0
+    if equity < t3:
+        m = math.floor(equity / step1)
+    elif equity < t3 + 1_500_000.0:
+        m = 3 + math.floor((equity - t3) / 500_000.0)
+    elif equity < t3 + 4_500_000.0:
+        m = 6 + math.floor((equity - (t3 + 1_500_000.0)) / 1_000_000.0)
     else:
-        m = 9 + math.floor((equity - 5_400_000.0) / 2_000_000.0)
+        m = 9 + math.floor((equity - (t3 + 4_500_000.0)) / 2_000_000.0)
     return min(max_m, max(1.0, float(m)))
-
 # ==============================================================================
-# backtest_fx_v26_late_mult.py [Part 2 / 2]
-# シミュレーション実行・多段階比較レポート出力
+# backtest_fx_v27_taper.py [Part 2 / 2]
+# シミュレーションエンジン・比較出力
 # ==============================================================================
-def run_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], late_mult: float) -> dict[str, Any]:
+def run_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], late_mult: float, step1: float) -> dict[str, Any]:
     init_cap = float(CFG["INITIAL_CAPITAL"])
     equity, peak_eq, max_dd_closed, max_dd_float, recover_ts = init_cap, init_cap, 0.0, 0.0, None
     max_pos, space_pips, mini_start, late_start_idx = 8, 85.0, 6, 5
@@ -186,7 +186,7 @@ def run_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], late_m
                 grp_cnt = sum(1 for k in states if FX_PAIRS[k][4] == grp and (states[k]["BUY"]["pos"] or states[k]["SELL"]["pos"]))
                 if (grp == "USD_STRAIGHT" and grp_cnt >= CFG["MAX_USD"]) or (grp == "JPY_CROSS" and grp_cnt >= CFG["MAX_JPY"]):
                     continue
-            spread_px, cur_mult, macds = spread_pips * pip_size, get_taper_mult(equity), df["MACD"].values
+            spread_px, cur_mult, macds = spread_pips * pip_size, get_taper_mult(equity, step1), df["MACD"].values
             for side in ("BUY", "SELL"):
                 st = states[tk][side]
                 if st["pos"] or (i - st["last_exit"] <= CFG["REENTRY_BARS"]):
@@ -202,17 +202,23 @@ def run_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], late_m
 
 
 def main() -> None:
-    print("FX V26（6〜8段目倍率の多段階比較 2.0倍〜1.2倍）：データ取得中...")
+    print("FX V27（複利昇格ライン最適化 ＆ 1.7倍/1.6倍比較）：データ取得中...")
     timeline, aligned = fetch_aligned_data()
     if len(timeline) == 0:
         return
     start_ts = timeline[120]
-    lines = ["📊 **FX V26 後半倍率（6〜8段目）多段階最適化（8段・85pips固定｜730日）**"]
-    for lm in [2.0, 1.9, 1.8, 1.7, 1.6, 1.5]:
-        r = run_sim(timeline, aligned, late_mult=lm)
+    configs = [
+        ("① 6-8段 1.7倍 / 現行複利(90万→3倍)",  1.7, 300_000.0),
+        ("② 6-8段 1.7倍 / 中間複利(105万→3倍)", 1.7, 350_000.0),
+        ("③ 6-8段 1.7倍 / 堅実複利(120万→3倍)", 1.7, 400_000.0),
+        ("④ 6-8段 1.6倍 / 中間複利(105万→3倍)", 1.6, 350_000.0),
+        ("⑤ 6-8段 1.6倍 / 堅実複利(120万→3倍)", 1.6, 400_000.0),
+    ]
+    lines = ["📊 **FX V27 複利昇格ライン最適化（8段・85pips固定｜730日）**"]
+    for label, lm, st1 in configs:
+        r = run_sim(timeline, aligned, late_mult=lm, step1=st1)
         rec_str = f"**{(r['recover_ts'] - start_ts).days/30.4:.1f}ヶ月**" if r["recover_ts"] else "未達成"
-        tag = " (現行V18)" if lm == 2.0 else ""
-        lines.append(f"・**6-8段 {lm:.1f}倍{tag}**：{r['cnt']}回 | 勝率 {r['wr']:.1f}% (SL {r['sl']}回) | PF **{r['pf']:.2f}** | 確定DD {r['mdd_closed']:.1f}% (瞬間 **`{r['mdd']:.1f}%`**) | 回収:{rec_str} | 最終 **{r['final']/10000:,.1f}万**")
+        lines.append(f"・**{label}**：{r['cnt']}回 | 勝率 {r['wr']:.1f}% (SL {r['sl']}回) | PF **{r['pf']:.2f}** | 確定DD {r['mdd_closed']:.1f}% (瞬間 **`{r['mdd']:.1f}%`**) | 回収:{rec_str} | 最終 **{r['final']/10000:,.1f}万**")
 
     report = "\n".join(lines)
     print(report)
@@ -222,4 +228,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
