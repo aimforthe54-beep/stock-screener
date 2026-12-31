@@ -1,6 +1,6 @@
 # ==============================================================================
-# backtest_fx_v31_robustness.py [Part 1 / 2]
-# FX V31: カーブフィッティング検証（35/40/45pips頑健性 ＆ 前半1年vs後半1年分割）
+# backtest_fx_v33_bb_return.py [Part 1 / 2]
+# FX V33: 「3σタッチ即エントリー」vs「3σ外からの戻り確認エントリー」比較
 # ==============================================================================
 import logging
 import math
@@ -27,6 +27,12 @@ CFG = {
     "MAX_USD": 1,
     "MAX_JPY": 2,
     "MAX_ADX": 28.0,
+    "MAX_STEPS": 8,
+    "SPACE_PIPS": 85.0,
+    "MINI_START_STEP": 6,
+    "LATE_START_IDX": 5,
+    "LATE_MULT": 1.6,
+    "PREV_BODY_LIMIT_PIPS": 45.0,
 }
 
 WEBHOOK_URL = os.environ.get("DISCORD_FX_WEBHOOK_URL", "").strip()
@@ -89,22 +95,25 @@ def get_taper_mult(equity: float) -> float:
         m = 9 + math.floor((equity - 5_400_000.0) / 2_000_000.0)
     return min(max_m, max(1.0, float(m)))
 # ==============================================================================
-# backtest_fx_v31_robustness.py [Part 2 / 2]
-# 期間指定シミュレーション・頑健性＆期間分割出力
+# backtest_fx_v33_bb_return.py [Part 2 / 2]
+# トリガー比較シミュレーション・結果出力
 # ==============================================================================
-def run_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], body_limit: float | None, start_idx: int, end_idx: int) -> dict[str, Any]:
+def run_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], entry_mode: str, use_body_filter: bool = True) -> dict[str, Any]:
     init_cap = float(CFG["INITIAL_CAPITAL"])
-    equity, peak_eq, max_dd_closed, max_dd_float = init_cap, init_cap, 0.0, 0.0
-    max_pos, space_pips, mini_start, late_start_idx, late_mult = 8, 85.0, 6, 5, 1.6
+    equity, peak_eq, max_dd_closed, max_dd_float, recover_ts = init_cap, init_cap, 0.0, 0.0, None
+    max_pos, space_pips = CFG["MAX_STEPS"], CFG["SPACE_PIPS"]
+    mini_start, late_idx, late_mult = CFG["MINI_START_STEP"], CFG["LATE_START_IDX"], CFG["LATE_MULT"]
     nanpin_profit_yen, mini_profit_yen = 1000.0 * (space_pips / 50.0), 100.0 * (space_pips / 50.0)
 
     states: dict[str, dict[str, dict[str, Any]]] = {
         tk: {"BUY": {"pos": [], "last_exit": -999, "mult": 1.0}, "SELL": {"pos": [], "last_exit": -999, "mult": 1.0}}
         for tk in aligned
     }
-    trades = []
+    trades, deep_cnt = [], 0
 
-    for i in range(start_idx, end_idx):
+    for i, ts in enumerate(timeline):
+        if i < 120:
+            continue
         for tk, df in aligned.items():
             row = df.iloc[i]
             if pd.isna(row["Close"]) or pd.isna(row["BB3_UP"]):
@@ -141,11 +150,15 @@ def run_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], body_l
                     peak_eq = max(peak_eq, equity)
                     max_dd_closed = min(max_dd_closed, ((equity - peak_eq) / peak_eq) * 100.0)
                     trades.append({"pnl": target_base * mult, "reason": "TP"})
+                    if cnt >= 6:
+                        deep_cnt += 1
                     st["pos"], st["last_exit"] = [], i
+                    if recover_ts is None and equity >= init_cap * 2.0:
+                        recover_ts = ts
                     continue
 
                 if cnt < max_pos:
-                    next_unit = round(pos[-1][1] * (2.0 if cnt < late_start_idx else late_mult), 2)
+                    next_unit = round(pos[-1][1] * (2.0 if cnt < late_idx else late_mult), 2)
                     if side == "BUY" and l_px <= min(ep for ep, _ in pos) - space_px:
                         pos.append((min(o_px, min(ep for ep, _ in pos) - space_px) + spread_px, next_unit))
                     elif side == "SELL" and h_px >= max(ep for ep, _ in pos) + space_px:
@@ -170,8 +183,10 @@ def run_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], body_l
         max_dd_float = min(max_dd_float, (((equity + floating_worst) - peak_eq) / peak_eq) * 100.0)
 
         for tk, df in aligned.items():
-            row = df.iloc[i]
-            if pd.isna(row["Close"]) or pd.isna(row["BB3_UP"]) or (not pd.isna(row["ADX_4H"]) and row["ADX_4H"] >= CFG["MAX_ADX"]):
+            row, r1, r2 = df.iloc[i], df.iloc[i - 1], df.iloc[i - 2]
+            if pd.isna(row["Close"]) or pd.isna(row["BB3_UP"]) or pd.isna(r1["BB3_UP"]) or pd.isna(r2["BB3_UP"]):
+                continue
+            if not pd.isna(row["ADX_4H"]) and row["ADX_4H"] >= CFG["MAX_ADX"]:
                 continue
             _, spread_pips, pip_size, _, grp = FX_PAIRS[tk]
             if not (states[tk]["BUY"]["pos"] or states[tk]["SELL"]["pos"]):
@@ -179,7 +194,8 @@ def run_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], body_l
                 if (grp == "USD_STRAIGHT" and grp_cnt >= CFG["MAX_USD"]) or (grp == "JPY_CROSS" and grp_cnt >= CFG["MAX_JPY"]):
                     continue
             spread_px, cur_mult, macds = spread_pips * pip_size, get_taper_mult(equity), df["MACD"].values
-            prev_body_pips = abs(df.iloc[i - 1]["Close"] - df.iloc[i - 1]["Open"]) / pip_size
+            if use_body_filter and (abs(r1["Close"] - r1["Open"]) / pip_size >= CFG["PREV_BODY_LIMIT_PIPS"]):
+                continue
 
             for side in ("BUY", "SELL"):
                 st = states[tk][side]
@@ -187,37 +203,43 @@ def run_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], body_l
                     continue
                 if sum(1 for a in range(1, 9) if i - a >= 0 and (macds[i - a] < 0 if side == "BUY" else macds[i - a] > 0)) >= 8:
                     continue
-                if body_limit is not None and prev_body_pips >= body_limit:
-                    continue
 
-                if side == "BUY" and row["Low"] < row["BB3_LO"]:
-                    st["mult"], st["pos"] = cur_mult, [(min(row["Open"], row["BB3_LO"]) + spread_px, 1.0)]
-                elif side == "SELL" and row["High"] > row["BB3_UP"]:
-                    st["mult"], st["pos"] = cur_mult, [(max(row["Open"], row["BB3_UP"]) - spread_px, 1.0)]
+                if side == "BUY":
+                    if entry_mode == "TOUCH" and row["Low"] < row["BB3_LO"]:
+                        st["mult"], st["pos"] = cur_mult, [(min(row["Open"], row["BB3_LO"]) + spread_px, 1.0)]
+                    elif entry_mode == "CLOSED_RETURN" and (r2["Low"] < r2["BB3_LO"] and r1["Close"] >= r1["BB3_LO"]):
+                        st["mult"], st["pos"] = cur_mult, [(row["Open"] + spread_px, 1.0)]
+                    elif entry_mode == "LIVE_RETURN" and (r1["Close"] < r1["BB3_LO"] and row["High"] >= row["BB3_LO"]):
+                        st["mult"], st["pos"] = cur_mult, [(max(row["Open"], row["BB3_LO"]) + spread_px, 1.0)]
+                else:
+                    if entry_mode == "TOUCH" and row["High"] > row["BB3_UP"]:
+                        st["mult"], st["pos"] = cur_mult, [(max(row["Open"], row["BB3_UP"]) - spread_px, 1.0)]
+                    elif entry_mode == "CLOSED_RETURN" and (r2["High"] > r2["BB3_UP"] and r1["Close"] <= r1["BB3_UP"]):
+                        st["mult"], st["pos"] = cur_mult, [(row["Open"] - spread_px, 1.0)]
+                    elif entry_mode == "LIVE_RETURN" and (r1["Close"] > r1["BB3_UP"] and row["Low"] <= row["BB3_UP"]):
+                        st["mult"], st["pos"] = cur_mult, [(min(row["Open"], row["BB3_UP"]) - spread_px, 1.0)]
 
     wins, losses = [t["pnl"] for t in trades if t["pnl"] > 0], [t["pnl"] for t in trades if t["pnl"] <= 0]
     pf = (sum(wins) / abs(sum(losses))) if losses else 99.9
-    return {"cnt": len(trades), "wr": (len(wins) / len(trades) * 100.0) if trades else 0.0, "pf": pf, "sl": sum(1 for t in trades if t["reason"] == "SL"), "mdd": max_dd_float, "mdd_closed": max_dd_closed, "final": equity}
+    return {"cnt": len(trades), "wr": (len(wins) / len(trades) * 100.0) if trades else 0.0, "pf": pf, "sl": sum(1 for t in trades if t["reason"] == "SL"), "deep": deep_cnt, "mdd": max_dd_float, "mdd_closed": max_dd_closed, "final": equity, "recover_ts": recover_ts}
 
 def main() -> None:
-    print("FX V31（頑健性 35/40/45pips ＆ 前半1年vs後半1年分割テスト）：データ取得中...")
+    print("FX V33（3σタッチ即 vs 3σ外からの戻り確認エントリー比較）：データ取得中...")
     timeline, aligned = fetch_aligned_data()
     if len(timeline) == 0:
         return
-    n = len(timeline)
-    mid = 120 + (n - 120) // 2
-
-    lines = ["📊 **FX V31 過学習チェック①：周辺閾値（35 / 40 / 45pips）頑健性（全730日）**"]
-    for label, lim in [("フィルターなし", None), ("実体 35pips除外", 35.0), ("実体 40pips除外", 40.0), ("実体 45pips除外", 45.0)]:
-        r = run_sim(timeline, aligned, body_limit=lim, start_idx=120, end_idx=n)
-        lines.append(f"・**{label}**：{r['cnt']}回 | SL {r['sl']}回 | PF **{r['pf']:.2f}** | 確定DD {r['mdd_closed']:.1f}% (瞬間 `{r['mdd']:.1f}%`) | 最終 **{r['final']/10000:,.1f}万**")
-
-    lines.append(f"\n📊 **FX V31 過学習チェック②：期間分割（前半 vs 後半｜各約1年・原資50万）**")
-    for p_name, s_i, e_i in [("前半1年", 120, mid), ("後半1年", mid, n)]:
-        lines.append(f"▼ **{p_name}** (`{timeline[s_i].strftime('%Y-%m-%d')}` 〜 `{timeline[e_i-1].strftime('%Y-%m-%d')}`)")
-        for label, lim in [("フィルターなし", None), ("実体 40pips除外", 40.0)]:
-            r = run_sim(timeline, aligned, body_limit=lim, start_idx=s_i, end_idx=e_i)
-            lines.append(f"　・**{label}**：{r['cnt']}回 | SL {r['sl']}回 | PF **{r['pf']:.2f}** | 確定DD {r['mdd_closed']:.1f}% (瞬間 `{r['mdd']:.1f}%`) | 最終 **{r['final']/10000:,.1f}万**")
+    start_ts = timeline[120]
+    configs = [
+        ("① 現行V32 (3σタッチ即 / 実体45除外)",           "TOUCH",         True),
+        ("② パターンA: 前足確定戻り (実体45除外)",        "CLOSED_RETURN", True),
+        ("③ パターンA: 前足確定戻り (実体フィルターなし)", "CLOSED_RETURN", False),
+        ("④ パターンB: リアルタイム3σ内側戻り (実体45除外)", "LIVE_RETURN",   True),
+    ]
+    lines = ["📊 **FX V33 トリガー比較：3σタッチ即 vs 3σ戻り確認（730日）**"]
+    for label, mode, b_flt in configs:
+        r = run_sim(timeline, aligned, entry_mode=mode, use_body_filter=b_flt)
+        rec_str = f"**{(r['recover_ts'] - start_ts).days/30.4:.1f}ヶ月**" if r["recover_ts"] else "未達成"
+        lines.append(f"・**{label}**：{r['cnt']}回 | 勝率 {r['wr']:.1f}% (SL {r['sl']}回 / 6段+ {r['deep']}回) | PF **{r['pf']:.2f}** | 確定DD {r['mdd_closed']:.1f}% (瞬間 **`{r['mdd']:.1f}%`**) | 回収:{rec_str} | 最終 **{r['final']/10000:,.1f}万**")
 
     report = "\n".join(lines)
     print(report)
