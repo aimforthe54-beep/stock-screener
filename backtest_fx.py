@@ -1,6 +1,6 @@
 # ==============================================================================
-# backtest_fx_v29_shock_filter.py [Part 1 / 2]
-# FX V29: 急落・急騰初動（MACD高値圏反転・急変足）フィルター検証
+# backtest_fx_v30_body_filter.py [Part 1 / 2]
+# FX V30: 直前1時間足「実体(Close-Open)」単体フィルター切り分け ＆ 40/50/60pips比較
 # ==============================================================================
 import logging
 import math
@@ -89,10 +89,10 @@ def get_taper_mult(equity: float) -> float:
         m = 9 + math.floor((equity - 5_400_000.0) / 2_000_000.0)
     return min(max_m, max(1.0, float(m)))
 # ==============================================================================
-# backtest_fx_v29_shock_filter.py [Part 2 / 2]
-# フィルター判定・シミュレーション実行・比較出力
+# backtest_fx_v30_body_filter.py [Part 2 / 2]
+# 実体フィルター判定・シミュレーション・比較出力
 # ==============================================================================
-def run_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], filter_mode: str) -> dict[str, Any]:
+def run_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], body_limit: float | None, with_macd: bool = False) -> dict[str, Any]:
     init_cap = float(CFG["INITIAL_CAPITAL"])
     equity, peak_eq, max_dd_closed, max_dd_float, recover_ts = init_cap, init_cap, 0.0, 0.0, None
     max_pos, space_pips, mini_start, late_start_idx, late_mult = 8, 85.0, 6, 5, 1.6
@@ -186,7 +186,7 @@ def run_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], filter
                     continue
             spread_px, cur_mult, macds = spread_pips * pip_size, get_taper_mult(equity), df["MACD"].values
             m1_pips = abs(macds[i - 1]) / pip_size
-            prev_bar_pips = abs(df.iloc[i - 1]["Close"] - df.iloc[i - 1]["Open"]) / pip_size
+            prev_body_pips = abs(df.iloc[i - 1]["Close"] - df.iloc[i - 1]["Open"]) / pip_size
 
             for side in ("BUY", "SELL"):
                 st = states[tk][side]
@@ -195,13 +195,9 @@ def run_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], filter
                 same_cnt = sum(1 for a in range(1, 9) if i - a >= 0 and (macds[i - a] < 0 if side == "BUY" else macds[i - a] > 0))
                 if same_cnt >= 8:
                     continue
-
-                # 追加急変フィルター判定
-                if filter_mode == "MACD_12" and m1_pips >= 12.0:
+                if body_limit is not None and prev_body_pips >= body_limit:
                     continue
-                if filter_mode == "ZERO_AND_12" and (same_cnt == 0 and m1_pips >= 12.0):
-                    continue
-                if filter_mode == "ZERO_AND_12_BAR50" and ((same_cnt == 0 and m1_pips >= 12.0) or prev_bar_pips >= 50.0):
+                if with_macd and (same_cnt == 0 and m1_pips >= 12.0):
                     continue
 
                 if side == "BUY" and row["Low"] < row["BB3_LO"]:
@@ -214,20 +210,21 @@ def run_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], filter
     return {"cnt": len(trades), "wr": (len(wins) / len(trades) * 100.0) if trades else 0.0, "pf": pf, "sl": sum(1 for t in trades if t["reason"] == "SL"), "deep": deep_cnt, "mdd": max_dd_float, "mdd_closed": max_dd_closed, "final": equity, "recover_ts": recover_ts}
 
 def main() -> None:
-    print("FX V29（急落・急騰初動フィルター比較｜6-8段1.6倍ベース）：データ取得中...")
+    print("FX V30（直前1h足実体フィルター切り分け ＆ 40/50/60pips比較）：データ取得中...")
     timeline, aligned = fetch_aligned_data()
     if len(timeline) == 0:
         return
     start_ts = timeline[120]
     configs = [
-        ("① 現行ベース (フィルターなし)",             "NONE"),
-        ("② MACD絶対値上限 (1本前 < 12pips)",         "MACD_12"),
-        ("③ 急変初動限定 (同符号0本 かつ >=12pips除外)", "ZERO_AND_12"),
-        ("④ ③ ＋ 直前1時間足50pips以上の大足除外",      "ZERO_AND_12_BAR50"),
+        ("① 現行ベース (フィルターなし)",         None, False),
+        ("② 実体 40pips以上除外 (単体)",          40.0, False),
+        ("③ 実体 50pips以上除外 (単体・本命)",     50.0, False),
+        ("④ 実体 60pips以上除外 (単体)",          60.0, False),
+        ("⑤ V29④比較用 (実体50 ＋ MACD0本12)",   50.0, True),
     ]
-    lines = ["📊 **FX V29 急落・急騰初動フィルター最適化（6-8段 1.6倍｜730日）**"]
-    for label, mode in configs:
-        r = run_sim(timeline, aligned, filter_mode=mode)
+    lines = ["📊 **FX V30 直前1時間足「実体」フィルター切り分け比較（6-8段 1.6倍｜730日）**"]
+    for label, b_lim, w_macd in configs:
+        r = run_sim(timeline, aligned, body_limit=b_lim, with_macd=w_macd)
         rec_str = f"**{(r['recover_ts'] - start_ts).days/30.4:.1f}ヶ月**" if r["recover_ts"] else "未達成"
         lines.append(f"・**{label}**：{r['cnt']}回 | 勝率 {r['wr']:.1f}% (SL {r['sl']}回 / 6段+ {r['deep']}回) | PF **{r['pf']:.2f}** | 確定DD {r['mdd_closed']:.1f}% (瞬間 **`{r['mdd']:.1f}%`**) | 回収:{rec_str} | 最終 **{r['final']/10000:,.1f}万**")
 
