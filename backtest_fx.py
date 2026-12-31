@@ -1,13 +1,15 @@
 # ==============================================================================
-# analyze_macd_v28.py [Part 1 / 2]
-# FX V28: 決済段数別（1-2段 / 3-5段 / 6-8段 / SL）のエントリー時MACD傾向分析
+# backtest_fx_v29_shock_filter.py [Part 1 / 2]
+# FX V29: 急落・急騰初動（MACD高値圏反転・急変足）フィルター検証
 # ==============================================================================
 import logging
 import math
+import os
 from typing import Any
 
 import numpy as np
 import pandas as pd
+import requests
 import yfinance as yf
 
 logging.getLogger("yfinance").setLevel(logging.CRITICAL)
@@ -27,6 +29,8 @@ CFG = {
     "MAX_ADX": 28.0,
 }
 
+WEBHOOK_URL = os.environ.get("DISCORD_FX_WEBHOOK_URL", "").strip()
+
 FX_PAIRS: dict[str, tuple[str, float, float, float, str]] = {
     "USDJPY=X": ("USD/JPY", 0.5, 0.01,   10.0, "JPY_CROSS"),
     "EURUSD=X": ("EUR/USD", 0.5, 0.0001, 15.0, "USD_STRAIGHT"),
@@ -34,7 +38,6 @@ FX_PAIRS: dict[str, tuple[str, float, float, float, str]] = {
     "EURJPY=X": ("EUR/JPY", 0.8, 0.01,   10.0, "JPY_CROSS"),
     "AUDJPY=X": ("AUD/JPY", 1.0, 0.01,   10.0, "JPY_CROSS"),
 }
-
 
 def calc_adx(df: pd.DataFrame, period: int = 14) -> pd.Series:
     h, l, c = df["High"], df["Low"], df["Close"]
@@ -47,7 +50,6 @@ def calc_adx(df: pd.DataFrame, period: int = 14) -> pd.Series:
     minus_di = 100.0 * pd.Series(minus_dm, index=df.index).ewm(alpha=1.0 / period, adjust=False).mean() / atr_s
     dx = 100.0 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)
     return dx.ewm(alpha=1.0 / period, adjust=False).mean()
-
 
 def fetch_aligned_data() -> tuple[pd.DatetimeIndex, dict[str, pd.DataFrame]]:
     raw_map: dict[str, pd.DataFrame] = {}
@@ -74,19 +76,33 @@ def fetch_aligned_data() -> tuple[pd.DatetimeIndex, dict[str, pd.DataFrame]]:
         all_times.update(df.index)
     timeline = pd.DatetimeIndex(sorted(all_times))
     return timeline, {tk: df.reindex(timeline) for tk, df in raw_map.items()}
+
+def get_taper_mult(equity: float) -> float:
+    max_m = CFG["MAX_FIRST_LOT"] / 0.01
+    if equity < 900_000:
+        m = math.floor(equity / 300_000.0)
+    elif equity < 2_400_000:
+        m = 3 + math.floor((equity - 900_000.0) / 500_000.0)
+    elif equity < 5_400_000:
+        m = 6 + math.floor((equity - 2_400_000.0) / 1_000_000.0)
+    else:
+        m = 9 + math.floor((equity - 5_400_000.0) / 2_000_000.0)
+    return min(max_m, max(1.0, float(m)))
 # ==============================================================================
-# analyze_macd_v28.py [Part 2 / 2]
-# シミュレーション記録・グループ別集計出力
+# backtest_fx_v29_shock_filter.py [Part 2 / 2]
+# フィルター判定・シミュレーション実行・比較出力
 # ==============================================================================
-def run_analysis(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame]) -> pd.DataFrame:
+def run_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], filter_mode: str) -> dict[str, Any]:
+    init_cap = float(CFG["INITIAL_CAPITAL"])
+    equity, peak_eq, max_dd_closed, max_dd_float, recover_ts = init_cap, init_cap, 0.0, 0.0, None
     max_pos, space_pips, mini_start, late_start_idx, late_mult = 8, 85.0, 6, 5, 1.6
     nanpin_profit_yen, mini_profit_yen = 1000.0 * (space_pips / 50.0), 100.0 * (space_pips / 50.0)
 
     states: dict[str, dict[str, dict[str, Any]]] = {
-        tk: {"BUY": {"pos": [], "last_exit": -999, "meta": {}}, "SELL": {"pos": [], "last_exit": -999, "meta": {}}}
+        tk: {"BUY": {"pos": [], "last_exit": -999, "mult": 1.0}, "SELL": {"pos": [], "last_exit": -999, "mult": 1.0}}
         for tk in aligned
     }
-    records: list[dict[str, Any]] = []
+    trades, deep_cnt = [], 0
 
     for i, ts in enumerate(timeline):
         if i < 120:
@@ -95,7 +111,7 @@ def run_analysis(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame]) -
             row = df.iloc[i]
             if pd.isna(row["Close"]) or pd.isna(row["BB3_UP"]):
                 continue
-            pair_name, spread_pips, pip_size, yen_per_pip_001, _ = FX_PAIRS[tk]
+            _, spread_pips, pip_size, yen_per_pip_001, _ = FX_PAIRS[tk]
             spread_px, space_px = spread_pips * pip_size, space_pips * pip_size
             o_px, h_px, l_px = row["Open"], row["High"], row["Low"]
 
@@ -104,7 +120,7 @@ def run_analysis(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame]) -
                 pos: list[tuple[float, float]] = st["pos"]
                 if not pos:
                     continue
-                tot_lots, cnt = sum(l for _, l in pos), len(pos)
+                mult, tot_lots, cnt = st["mult"], sum(l for _, l in pos), len(pos)
                 if side == "BUY":
                     pnl_w = sum(((l_px - spread_px) - ep) / pip_size * yen_per_pip_001 * l for ep, l in pos)
                     pnl_b = sum(((h_px - spread_px) - ep) / pip_size * yen_per_pip_001 * l for ep, l in pos)
@@ -113,15 +129,25 @@ def run_analysis(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame]) -
                     pnl_b = sum((ep - (l_px + spread_px)) / pip_size * yen_per_pip_001 * l for ep, l in pos)
 
                 if pnl_w <= -(CFG["SL_PIPS"] * tot_lots * yen_per_pip_001):
-                    records.append({**st["meta"], "result": "SL", "steps": cnt, "pair": pair_name, "side": side, "entry_ts": st["meta"]["ts"]})
+                    realized_loss = pnl_w * mult
+                    equity += realized_loss
+                    peak_eq = max(peak_eq, equity)
+                    max_dd_closed = min(max_dd_closed, ((equity - peak_eq) / peak_eq) * 100.0)
+                    trades.append({"pnl": realized_loss, "reason": "SL"})
                     st["pos"], st["last_exit"] = [], i
                     continue
 
                 target_base = (CFG["TP1_PIPS"] * tot_lots * yen_per_pip_001) if cnt == 1 else ((nanpin_profit_yen if cnt < mini_start else mini_profit_yen) * cnt)
                 if pnl_b >= target_base:
-                    grp_label = "1-2段利確" if cnt <= 2 else ("3-5段利確" if cnt <= 5 else "6-8段利確")
-                    records.append({**st["meta"], "result": grp_label, "steps": cnt, "pair": pair_name, "side": side, "entry_ts": st["meta"]["ts"]})
+                    equity += target_base * mult
+                    peak_eq = max(peak_eq, equity)
+                    max_dd_closed = min(max_dd_closed, ((equity - peak_eq) / peak_eq) * 100.0)
+                    trades.append({"pnl": target_base * mult, "reason": "TP"})
+                    if cnt >= 6:
+                        deep_cnt += 1
                     st["pos"], st["last_exit"] = [], i
+                    if recover_ts is None and equity >= init_cap * 2.0:
+                        recover_ts = ts
                     continue
 
                 if cnt < max_pos:
@@ -130,6 +156,24 @@ def run_analysis(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame]) -
                         pos.append((min(o_px, min(ep for ep, _ in pos) - space_px) + spread_px, next_unit))
                     elif side == "SELL" and h_px >= max(ep for ep, _ in pos) + space_px:
                         pos.append((max(o_px, max(ep for ep, _ in pos) + space_px) - spread_px, next_unit))
+
+        floating_worst = 0.0
+        for tk, df in aligned.items():
+            row = df.iloc[i]
+            if pd.isna(row["Close"]):
+                continue
+            _, spread_pips, pip_size, yen_per_pip_001, _ = FX_PAIRS[tk]
+            spread_px = spread_pips * pip_size
+            for side in ("BUY", "SELL"):
+                st = states[tk][side]
+                if not st["pos"]:
+                    continue
+                mult = st["mult"]
+                if side == "BUY":
+                    floating_worst += sum(((row["Low"] - spread_px) - ep) / pip_size * yen_per_pip_001 * l for ep, l in st["pos"]) * mult
+                else:
+                    floating_worst += sum((ep - (row["High"] + spread_px)) / pip_size * yen_per_pip_001 * l for ep, l in st["pos"]) * mult
+        max_dd_float = min(max_dd_float, (((equity + floating_worst) - peak_eq) / peak_eq) * 100.0)
 
         for tk, df in aligned.items():
             row = df.iloc[i]
@@ -140,55 +184,57 @@ def run_analysis(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame]) -
                 grp_cnt = sum(1 for k in states if FX_PAIRS[k][4] == grp and (states[k]["BUY"]["pos"] or states[k]["SELL"]["pos"]))
                 if (grp == "USD_STRAIGHT" and grp_cnt >= CFG["MAX_USD"]) or (grp == "JPY_CROSS" and grp_cnt >= CFG["MAX_JPY"]):
                     continue
-            spread_px, macds = spread_pips * pip_size, df["MACD"].values
+            spread_px, cur_mult, macds = spread_pips * pip_size, get_taper_mult(equity), df["MACD"].values
+            m1_pips = abs(macds[i - 1]) / pip_size
+            prev_bar_pips = abs(df.iloc[i - 1]["Close"] - df.iloc[i - 1]["Open"]) / pip_size
+
             for side in ("BUY", "SELL"):
                 st = states[tk][side]
                 if st["pos"] or (i - st["last_exit"] <= CFG["REENTRY_BARS"]):
                     continue
-                # pips換算に正規化したMACD値（通貨ペア間の単位差を吸収）
-                m1_pips = abs(macds[i - 1]) / pip_size
-                m8_pips = abs(macds[i - 8]) / pip_size
-                # 順行方向への変化量（プラスが大きいほど逆行トレンドが急加速中）
-                accel_pips = (abs(macds[i - 1]) - abs(macds[i - 8])) / pip_size if (macds[i - 1] * macds[i - 8] > 0) else m1_pips
+                same_cnt = sum(1 for a in range(1, 9) if i - a >= 0 and (macds[i - a] < 0 if side == "BUY" else macds[i - a] > 0))
+                if same_cnt >= 8:
+                    continue
+
+                # 追加急変フィルター判定
+                if filter_mode == "MACD_12" and m1_pips >= 12.0:
+                    continue
+                if filter_mode == "ZERO_AND_12" and (same_cnt == 0 and m1_pips >= 12.0):
+                    continue
+                if filter_mode == "ZERO_AND_12_BAR50" and ((same_cnt == 0 and m1_pips >= 12.0) or prev_bar_pips >= 50.0):
+                    continue
 
                 if side == "BUY" and row["Low"] < row["BB3_LO"]:
-                    same_cnt = sum(1 for a in range(1, 9) if i - a >= 0 and macds[i - a] < 0)
-                    if same_cnt < 8:
-                        st["pos"] = [(min(row["Open"], row["BB3_LO"]) + spread_px, 1.0)]
-                        st["meta"] = {"ts": ts, "same_cnt": same_cnt, "m1_pips": m1_pips, "m8_pips": m8_pips, "accel_pips": accel_pips, "adx": row["ADX_4H"]}
+                    st["mult"], st["pos"] = cur_mult, [(min(row["Open"], row["BB3_LO"]) + spread_px, 1.0)]
                 elif side == "SELL" and row["High"] > row["BB3_UP"]:
-                    same_cnt = sum(1 for a in range(1, 9) if i - a >= 0 and macds[i - a] > 0)
-                    if same_cnt < 8:
-                        st["pos"] = [(max(row["Open"], row["BB3_UP"]) - spread_px, 1.0)]
-                        st["meta"] = {"ts": ts, "same_cnt": same_cnt, "m1_pips": m1_pips, "m8_pips": m8_pips, "accel_pips": accel_pips, "adx": row["ADX_4H"]}
+                    st["mult"], st["pos"] = cur_mult, [(max(row["Open"], row["BB3_UP"]) - spread_px, 1.0)]
 
-    return pd.DataFrame(records)
-
+    wins, losses = [t["pnl"] for t in trades if t["pnl"] > 0], [t["pnl"] for t in trades if t["pnl"] <= 0]
+    pf = (sum(wins) / abs(sum(losses))) if losses else 99.9
+    return {"cnt": len(trades), "wr": (len(wins) / len(trades) * 100.0) if trades else 0.0, "pf": pf, "sl": sum(1 for t in trades if t["reason"] == "SL"), "deep": deep_cnt, "mdd": max_dd_float, "mdd_closed": max_dd_closed, "final": equity, "recover_ts": recover_ts}
 
 def main() -> None:
-    print("FX V28（決済段数別・エントリー時MACD傾向分析）：実行中...")
+    print("FX V29（急落・急騰初動フィルター比較｜6-8段1.6倍ベース）：データ取得中...")
     timeline, aligned = fetch_aligned_data()
-    df_res = run_analysis(timeline, aligned)
+    if len(timeline) == 0:
+        return
+    start_ts = timeline[120]
+    configs = [
+        ("① 現行ベース (フィルターなし)",             "NONE"),
+        ("② MACD絶対値上限 (1本前 < 12pips)",         "MACD_12"),
+        ("③ 急変初動限定 (同符号0本 かつ >=12pips除外)", "ZERO_AND_12"),
+        ("④ ③ ＋ 直前1時間足50pips以上の大足除外",      "ZERO_AND_12_BAR50"),
+    ]
+    lines = ["📊 **FX V29 急落・急騰初動フィルター最適化（6-8段 1.6倍｜730日）**"]
+    for label, mode in configs:
+        r = run_sim(timeline, aligned, filter_mode=mode)
+        rec_str = f"**{(r['recover_ts'] - start_ts).days/30.4:.1f}ヶ月**" if r["recover_ts"] else "未達成"
+        lines.append(f"・**{label}**：{r['cnt']}回 | 勝率 {r['wr']:.1f}% (SL {r['sl']}回 / 6段+ {r['deep']}回) | PF **{r['pf']:.2f}** | 確定DD {r['mdd_closed']:.1f}% (瞬間 **`{r['mdd']:.1f}%`**) | 回収:{rec_str} | 最終 **{r['final']/10000:,.1f}万**")
 
-    print("\n📊 **【決済結果別：エントリー時指標の平均値・中央値比較】**")
-    for grp in ["1-2段利確", "3-5段利確", "6-8段利確", "SL"]:
-        sub = df_res[df_res["result"] == grp]
-        if sub.empty:
-            continue
-        print(
-            f"・**{grp}** ({len(sub)}回) | 同符号本数: 平均{sub['same_cnt'].mean():.1f}本 | "
-            f"MACD(1本前): 平均{sub['m1_pips'].mean():.1f}pips (中央{sub['m1_pips'].median():.1f}) | "
-            f"加速幅(1-8本差): 平均{sub['accel_pips'].mean():+.1f}pips | ADX: {sub['adx'].mean():.1f}"
-        )
-
-    print("\n🔍 **【6-8段利確 ＆ SL の個別エントリー詳細一覧】**")
-    deep = df_res[df_res["result"].isin(["6-8段利確", "SL"])].sort_values("entry_ts")
-    for _, r in deep.iterrows():
-        print(
-            f"・`{r['entry_ts'].strftime('%Y-%m-%d %H:%M')}` {r['pair']} {r['side']} -> **{r['result']}**({r['steps']}段) | "
-            f"同符号:{r['same_cnt']}本 | MACD(8本前→1本前): {r['m8_pips']:.1f}→{r['m1_pips']:.1f}pips (差{r['accel_pips']:+.1f}) | ADX:{r['adx']:.1f}"
-        )
-
+    report = "\n".join(lines)
+    print(report)
+    if WEBHOOK_URL:
+        requests.post(WEBHOOK_URL, json={"content": report[:1950]}, timeout=20)
 
 if __name__ == "__main__":
     main()
