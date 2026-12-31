@@ -1,6 +1,6 @@
 # ==============================================================================
-# backtest_fx_v36_pair_eval.py [Part 1 / 2]
-# FX V36: 現行5ペア個別成績分解 ＆ 入れ替え候補7ペア適性スクリーニング
+# backtest_fx_v37_portfolio.py [Part 1 / 2]
+# FX V37: 最適ポートフォリオ入れ替え比較（GBP/USD → AUD/USD or NZD/USD ほか）
 # ==============================================================================
 import logging
 import math
@@ -22,21 +22,15 @@ CFG = {
 }
 WEBHOOK_URL = os.environ.get("DISCORD_FX_WEBHOOK_URL", "").strip()
 
-CURRENT_PAIRS: dict[str, tuple[str, float, float, float, str]] = {
+ALL_PAIRS: dict[str, tuple[str, float, float, float, str]] = {
     "USDJPY=X": ("USD/JPY", 0.5, 0.01,   10.0, "JPY_CROSS"),
-    "EURUSD=X": ("EUR/USD", 0.5, 0.0001, 15.0, "USD_STRAIGHT"),
-    "GBPUSD=X": ("GBP/USD", 0.8, 0.0001, 15.0, "USD_STRAIGHT"),
     "EURJPY=X": ("EUR/JPY", 0.8, 0.01,   10.0, "JPY_CROSS"),
     "AUDJPY=X": ("AUD/JPY", 1.0, 0.01,   10.0, "JPY_CROSS"),
-}
-
-CANDIDATE_PAIRS: dict[str, tuple[str, float, float, float, str]] = {
     "CADJPY=X": ("CAD/JPY", 1.0, 0.01,   10.0, "JPY_CROSS"),
-    "NZDJPY=X": ("NZD/JPY", 1.2, 0.01,   10.0, "JPY_CROSS"),
+    "EURUSD=X": ("EUR/USD", 0.5, 0.0001, 15.0, "USD_STRAIGHT"),
+    "GBPUSD=X": ("GBP/USD", 0.8, 0.0001, 15.0, "USD_STRAIGHT"),
     "AUDUSD=X": ("AUD/USD", 0.7, 0.0001, 15.0, "USD_STRAIGHT"),
     "NZDUSD=X": ("NZD/USD", 0.9, 0.0001, 15.0, "USD_STRAIGHT"),
-    "USDCAD=X": ("USD/CAD", 0.9, 0.0001, 11.0, "USD_STRAIGHT"),
-    "USDCHF=X": ("USD/CHF", 0.9, 0.0001, 17.0, "USD_STRAIGHT"),
     "EURGBP=X": ("EUR/GBP", 0.8, 0.0001, 19.5, "OTHER"),
 }
 
@@ -52,19 +46,17 @@ def calc_adx(df: pd.DataFrame, period: int = 56) -> pd.Series:
     dx = 100.0 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)
     return dx.ewm(alpha=1.0 / period, adjust=False).mean()
 
-def fetch_data(pair_map: dict[str, tuple[str, float, float, float, str]]) -> tuple[pd.DatetimeIndex, dict[str, pd.DataFrame]]:
+def fetch_all_data() -> tuple[pd.DatetimeIndex, dict[str, pd.DataFrame]]:
     raw_map: dict[str, pd.DataFrame] = {}
     all_times: set[pd.Timestamp] = set()
-    for tk in pair_map:
+    for tk in ALL_PAIRS:
         raw = yf.download(tk, period=CFG["PERIOD_1H"], interval=CFG["INTERVAL_1H"], progress=False)
-        if raw is None or raw.empty:
-            continue
+        if raw is None or raw.empty: continue
         df = raw.copy()
         if isinstance(df.columns, pd.MultiIndex):
             df.columns = df.columns.get_level_values(0 if "Close" in df.columns.get_level_values(0) else -1)
         df = df.loc[:, ~df.columns.duplicated()].dropna(subset=["Open", "High", "Low", "Close"])
-        if len(df) < 150:
-            continue
+        if len(df) < 150: continue
         df.index = df.index.tz_localize("UTC").tz_convert("Asia/Tokyo") if df.index.tz is None else df.index.tz_convert("Asia/Tokyo")
         c = df["Close"]
         ma21, std21 = c.rolling(CFG["BB_PERIOD"]).mean(), c.rolling(CFG["BB_PERIOD"]).std(ddof=0)
@@ -84,23 +76,25 @@ def get_taper_mult(equity: float) -> float:
     else: m = 9 + math.floor((equity - 5_400_000.0) / 2_000_000.0)
     return min(max_m, max(1.0, float(m)))
 # ==============================================================================
-# backtest_fx_v36_pair_eval.py [Part 2 / 2]
-# ペア別集計シミュレーション・結果出力
+# backtest_fx_v37_portfolio.py [Part 2 / 2]
+# ポートフォリオ比較シミュレーション・結果出力
 # ==============================================================================
-def run_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], pair_map: dict[str, tuple[str, float, float, float, str]]) -> dict[str, Any]:
+def run_portfolio(timeline: pd.DatetimeIndex, all_aligned: dict[str, pd.DataFrame], tickers: list[str]) -> dict[str, Any]:
+    aligned = {tk: all_aligned[tk] for tk in tickers if tk in all_aligned}
     init_cap = float(CFG["INITIAL_CAPITAL"])
-    equity, peak_eq, max_dd_float = init_cap, init_cap, 0.0
+    equity, peak_eq, max_dd_closed, max_dd_float, recover_ts = init_cap, init_cap, 0.0, 0.0, None
     max_pos, space_pips, mini_start, late_idx, late_mult = CFG["MAX_STEPS"], CFG["SPACE_PIPS"], CFG["MINI_START_STEP"], CFG["LATE_START_IDX"], CFG["LATE_MULT"]
     nanpin_profit_yen, mini_profit_yen = 1000.0 * (space_pips / 50.0), 100.0 * (space_pips / 50.0)
 
     states = {tk: {"BUY": {"pos": [], "last_exit": -999, "mult": 1.0}, "SELL": {"pos": [], "last_exit": -999, "mult": 1.0}} for tk in aligned}
-    p_stats = {tk: {"cnt": 0, "wins": 0.0, "losses": 0.0, "sl": 0, "deep": 0, "pnl": 0.0} for tk in aligned}
+    trades, deep_cnt = [], 0
 
     for i in range(120, len(timeline)):
+        ts = timeline[i]
         for tk, df in aligned.items():
             row = df.iloc[i]
             if pd.isna(row["Close"]) or pd.isna(row["BB_UP"]): continue
-            _, spread_pips, pip_size, yen_per_pip_001, _ = pair_map[tk]
+            _, spread_pips, pip_size, yen_per_pip_001, _ = ALL_PAIRS[tk]
             spread_px, space_px, o_px, h_px, l_px = spread_pips * pip_size, space_pips * pip_size, row["Open"], row["High"], row["Low"]
 
             for side in ("BUY", "SELL"):
@@ -114,7 +108,8 @@ def run_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], pair_m
                 if pnl_w <= -(CFG["SL_PIPS"] * tot_lots * yen_per_pip_001):
                     loss = pnl_w * mult
                     equity += loss; peak_eq = max(peak_eq, equity)
-                    p_stats[tk]["cnt"] += 1; p_stats[tk]["losses"] += abs(loss); p_stats[tk]["sl"] += 1; p_stats[tk]["pnl"] += loss
+                    max_dd_closed = min(max_dd_closed, ((equity - peak_eq) / peak_eq) * 100.0)
+                    trades.append({"pnl": loss, "reason": "SL"})
                     st["pos"], st["last_exit"] = [], i
                     continue
 
@@ -122,9 +117,11 @@ def run_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], pair_m
                 if pnl_b >= target_base:
                     win = target_base * mult
                     equity += win; peak_eq = max(peak_eq, equity)
-                    p_stats[tk]["cnt"] += 1; p_stats[tk]["wins"] += win; p_stats[tk]["pnl"] += win
-                    if cnt >= 6: p_stats[tk]["deep"] += 1
+                    max_dd_closed = min(max_dd_closed, ((equity - peak_eq) / peak_eq) * 100.0)
+                    trades.append({"pnl": win, "reason": "TP"})
+                    if cnt >= 6: deep_cnt += 1
                     st["pos"], st["last_exit"] = [], i
+                    if recover_ts is None and equity >= init_cap * 2.0: recover_ts = ts
                     continue
 
                 if cnt < max_pos:
@@ -138,7 +135,7 @@ def run_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], pair_m
         for tk, df in aligned.items():
             row = df.iloc[i]
             if pd.isna(row["Close"]): continue
-            _, spread_pips, pip_size, yen_per_pip_001, _ = pair_map[tk]
+            _, spread_pips, pip_size, yen_per_pip_001, _ = ALL_PAIRS[tk]
             spread_px = spread_pips * pip_size
             for side in ("BUY", "SELL"):
                 st = states[tk][side]
@@ -149,9 +146,9 @@ def run_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], pair_m
         for tk, df in aligned.items():
             row = df.iloc[i]
             if pd.isna(row["Close"]) or pd.isna(row["BB_UP"]) or (not pd.isna(row["ADX_4H"]) and row["ADX_4H"] >= CFG["MAX_ADX"]): continue
-            _, spread_pips, pip_size, _, grp = pair_map[tk]
-            if len(aligned) > 1 and not (states[tk]["BUY"]["pos"] or states[tk]["SELL"]["pos"]):
-                grp_cnt = sum(1 for k in states if pair_map[k][4] == grp and (states[k]["BUY"]["pos"] or states[k]["SELL"]["pos"]))
+            _, spread_pips, pip_size, _, grp = ALL_PAIRS[tk]
+            if not (states[tk]["BUY"]["pos"] or states[tk]["SELL"]["pos"]):
+                grp_cnt = sum(1 for k in states if ALL_PAIRS[k][4] == grp and (states[k]["BUY"]["pos"] or states[k]["SELL"]["pos"]))
                 if (grp == "USD_STRAIGHT" and grp_cnt >= CFG["MAX_USD"]) or (grp == "JPY_CROSS" and grp_cnt >= CFG["MAX_JPY"]): continue
             if abs(df.iloc[i - 1]["Close"] - df.iloc[i - 1]["Open"]) / pip_size >= CFG["PREV_BODY_LIMIT_PIPS"]: continue
             spread_px, cur_mult, macds = spread_pips * pip_size, get_taper_mult(equity), df["MACD"].values
@@ -162,26 +159,25 @@ def run_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], pair_m
                 if side == "BUY" and row["Low"] < row["BB_LO"]: st["mult"], st["pos"] = cur_mult, [(min(row["Open"], row["BB_LO"]) + spread_px, 1.0)]
                 elif side == "SELL" and row["High"] > row["BB_UP"]: st["mult"], st["pos"] = cur_mult, [(max(row["Open"], row["BB_UP"]) - spread_px, 1.0)]
 
-    return {"final": equity, "mdd": max_dd_float, "p_stats": p_stats}
+    wins, losses = [t["pnl"] for t in trades if t["pnl"] > 0], [t["pnl"] for t in trades if t["pnl"] <= 0]
+    pf = (sum(wins) / abs(sum(losses))) if losses else 99.9
+    return {"cnt": len(trades), "wr": (len(wins) / len(trades) * 100.0) if trades else 0.0, "pf": pf, "sl": sum(1 for t in trades if t["reason"] == "SL"), "deep": deep_cnt, "mdd": max_dd_float, "mdd_closed": max_dd_closed, "final": equity, "recover_ts": recover_ts}
 
 def main() -> None:
-    print("FX V36（現行5ペア個別成績 ＆ 入れ替え候補7ペア単体検証）：実行中...")
-    tl1, al1 = fetch_data(CURRENT_PAIRS)
-    res1 = run_sim(tl1, al1, CURRENT_PAIRS)
-    lines = [f"📊 **① 現行5ペア ポートフォリオ内訳（合計残高 {res1['final']/10000:,.1f}万 / 瞬間DD {res1['mdd']:.1f}%）**"]
-    for tk, (name, _, _, _, _) in CURRENT_PAIRS.items():
-        s = res1["p_stats"][tk]
-        pf = (s["wins"] / s["losses"]) if s["losses"] > 0 else 99.9
-        lines.append(f"・**{name}**：{s['cnt']}回 | SL {s['sl']}回 / 6段+ {s['deep']}回 | PF **{pf:.2f}** | 純損益 **{s['pnl']/10000:+,.1f}万**")
-
-    lines.append("\n📊 **② 入れ替え候補7ペア 単体適性テスト（原資50万・単独稼働｜730日）**")
-    tl2, al2 = fetch_data(CANDIDATE_PAIRS)
-    for tk, info in CANDIDATE_PAIRS.items():
-        if tk not in al2: continue
-        r = run_sim(tl2, {tk: al2[tk]}, {tk: info})
-        s = r["p_stats"][tk]
-        pf = (s["wins"] / s["losses"]) if s["losses"] > 0 else 99.9
-        lines.append(f"・**{info[0]}**：{s['cnt']}回 | SL {s['sl']}回 / 6段+ {s['deep']}回 | PF **{pf:.2f}** | 瞬間DD `{r['mdd']:.1f}%` | 単体最終 **{r['final']/10000:,.1f}万**")
+    print("FX V37（最適ポートフォリオ入れ替え比較）：データ取得中...")
+    tl, al = fetch_all_data()
+    start_ts = tl[120]
+    portfolios = [
+        ("① 現行5ペア (GBP/USDあり)",          ["USDJPY=X", "EURJPY=X", "AUDJPY=X", "EURUSD=X", "GBPUSD=X"]),
+        ("② GBP/USD → AUD/USD 入れ替え",      ["USDJPY=X", "EURJPY=X", "AUDJPY=X", "EURUSD=X", "AUDUSD=X"]),
+        ("③ GBP/USD → NZD/USD 入れ替え",      ["USDJPY=X", "EURJPY=X", "AUDJPY=X", "EURUSD=X", "NZDUSD=X"]),
+        ("④ GBP/USD → AUD/USD ＋ EUR/GBP追加", ["USDJPY=X", "EURJPY=X", "AUDJPY=X", "EURUSD=X", "AUDUSD=X", "EURGBP=X"]),
+    ]
+    lines = ["📊 **FX V37 最適ポートフォリオ入れ替え比較（2.8σ・V35確定スペック｜730日）**"]
+    for label, tks in portfolios:
+        r = run_portfolio(tl, al, tks)
+        rec_str = f"**{(r['recover_ts'] - start_ts).days/30.4:.1f}ヶ月**" if r["recover_ts"] else "未達成"
+        lines.append(f"・**{label}**：{r['cnt']}回 | 勝率 {r['wr']:.1f}% (SL {r['sl']}回 / 6段+ {r['deep']}回) | PF **{r['pf']:.2f}** | 確定DD {r['mdd_closed']:.1f}% (瞬間 **`{r['mdd']:.1f}%`**) | 回収:{rec_str} | 最終 **{r['final']/10000:,.1f}万**")
 
     report = "\n".join(lines)
     print(report)
