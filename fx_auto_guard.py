@@ -1,6 +1,6 @@
 # ==============================================================================
 # fx_auto_guard.py [Part 1 / 2]
-# FX自動緊急停止ガード V2確定版（全High指標前後停止・普遍ワードRSS監視・週明け防御）
+# FX自動緊急停止ガード V3確定版（V40絞り込み超重要指標・普遍ワードRSS監視）
 # ==============================================================================
 import datetime
 import json
@@ -16,11 +16,16 @@ BOT_TOKEN = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
 FX_CHANNEL_ID = os.environ.get("DISCORD_FX_GUARD_CHANNEL_ID", "").strip()
 
 HEARTBEAT_TIMEOUT_MIN = 45
-PRE_EVENT_STOP_MIN = 90.0    # 指標発表の90分前から停止
-POST_EVENT_STOP_MIN = 120.0  # 指標発表の120分後まで停止（総裁・議長会見カバー）
-NEWS_COOLDOWN_MIN = 90.0     # 突発要人発言・介入ニュース検知後の停止時間（分）
+PRE_EVENT_STOP_MIN = 60.0    # 超重要指標の60分前から新規1段目を停止
+POST_EVENT_STOP_MIN = 90.0   # 発表の90分後まで新規1段目を停止（総裁・議長会見カバー）
+NEWS_COOLDOWN_MIN = 90.0     # 突発介入・関税ニュース検知後の停止時間（分）
 
 TARGET_CURRENCIES = ("USD", "JPY", "EUR", "GBP", "AUD")
+MAJOR_EVENTS = (
+    "Non-Farm", "Nonfarm", "NFP", "CPI", "Consumer Price Index", "PCE",
+    "FOMC", "Federal Funds Rate", "Interest Rate Decision", "Monetary Policy",
+    "BOJ", "Bank of Japan", "ECB", "BOE", "RBA",
+)
 SHOCK_NEWS_KEYWORDS = (
     "為替介入", "レートチェック", "円買い介入", "円売り介入", "財務官",
     "FRB議長", "日銀総裁", "緊急会合", "臨時会合", "利上げ決定", "利下げ決定",
@@ -62,12 +67,7 @@ def notify_discord(msg: str) -> None:
         try:
             host = "discord" + ".com"
             url = f"https://{host}/api/v10/channels/{FX_CHANNEL_ID}/messages"
-            r = requests.post(
-                url,
-                headers={"Authorization": f"Bot {BOT_TOKEN}", "Content-Type": "application/json"},
-                json={"content": text},
-                timeout=15,
-            )
+            r = requests.post(url, headers={"Authorization": f"Bot {BOT_TOKEN}", "Content-Type": "application/json"}, json={"content": text}, timeout=15)
             r.raise_for_status()
         except Exception as e:
             print(f"[Warn] Bot送信失敗: {e}")
@@ -125,7 +125,7 @@ def check_discord_and_heartbeat(state: dict, now_utc: datetime.datetime) -> tupl
         return None, False, None
 # ==============================================================================
 # fx_auto_guard.py [Part 2 / 2]
-# 全High指標チェック・突発ニュースRSS監視・週明けガード・メイン処理
+# V40絞り込み超重要指標チェック・普遍ワード速報RSS監視・メイン処理
 # ==============================================================================
 def is_fx_market_open(now_utc: datetime.datetime) -> bool:
     wd = now_utc.weekday()
@@ -134,11 +134,6 @@ def is_fx_market_open(now_utc: datetime.datetime) -> bool:
     if wd == 6 and now_utc.hour < 21:
         return False
     return True
-
-def check_monday_open_guard(now_jst: datetime.datetime) -> str | None:
-    if now_jst.weekday() == 0 and (6 <= now_jst.hour < 8 or (now_jst.hour == 8 and now_jst.minute < 30)):
-        return "週明け窓開け警戒時間帯(月曜06:00-08:30 JST)"
-    return None
 
 def check_upcoming_economic_event(now_utc: datetime.datetime) -> tuple[str | None, bool]:
     try:
@@ -152,10 +147,12 @@ def check_upcoming_economic_event(now_utc: datetime.datetime) -> tuple[str | Non
             if ev.get("impact") != "High" or ev.get("country") not in TARGET_CURRENCIES:
                 continue
             title = str(ev.get("title", ""))
+            if not any(k.lower() in title.lower() for k in MAJOR_EVENTS):
+                continue
             ev_dt = datetime.datetime.fromisoformat(str(ev.get("date", ""))).astimezone(datetime.timezone.utc)
             diff_min = (ev_dt - now_utc).total_seconds() / 60.0
             if -POST_EVENT_STOP_MIN <= diff_min <= PRE_EVENT_STOP_MIN:
-                return f"重要指標({ev.get('country')} {title})", True
+                return f"超重要指標({ev.get('country')} {title})", True
         return None, True
     except Exception as e:
         print(f"[Warn] 経済指標カレンダー取得失敗: {e}")
@@ -199,7 +196,7 @@ def format_status_report(state: dict) -> str:
     updated = state.get("updated_at") or "不明"
     if st == "NORMAL":
         return f"🟢 **【FX自動売買ガード：稼働中（NORMAL）】**\n・直近の理由: {reason}\n・最終確認: `{updated}`"
-    return f"🚨 **【FX自動売買ガード：停止中（STOP）】**\n・停止理由: {reason}\n・最終確認: `{updated}`"
+    return f"🚨 **【FX自動売買ガード：新規停止中（STOP）】**\n・停止理由: {reason}\n・最終確認: `{updated}`"
 
 def main() -> None:
     now_jst = datetime.datetime.now(JST)
@@ -212,7 +209,7 @@ def main() -> None:
     if manual == "MANUAL_STOP":
         state.update({"status": "STOP", "reason": "Discord手動緊急停止", "updated_at": now_jst.isoformat(), "heartbeat_alerted": False})
         save_state(state)
-        notify_discord("🚨 **【FX緊急停止発動】** Discordコマンドにより新規＆ナンピン停止を指示しました。")
+        notify_discord("🚨 **【FX緊急停止発動】** Discordコマンドにより新規1段目の停止を指示しました。")
         return
     if manual == "MANUAL_RESUME":
         state.update({"status": "NORMAL", "reason": "Discord手動再開", "updated_at": now_jst.isoformat(), "heartbeat_alerted": False, "news_stop_until": ""})
@@ -232,12 +229,12 @@ def main() -> None:
     if fails["calendar"] == 2:
         notify_discord("⚠️ **【監視エラー警告】** 経済指標カレンダーの取得に連続失敗しました。")
 
-    stop_reason = check_monday_open_guard(now_jst) or cal_reason or check_shock_news_rss(state, now_utc)
+    stop_reason = cal_reason or check_shock_news_rss(state, now_utc)
     if stop_reason:
         state.update({"status": "STOP", "reason": stop_reason, "updated_at": now_jst.isoformat()})
         save_state(state)
         if prev_status != "STOP":
-            notify_discord(f"🚨 **【FX自動緊急停止】** `{stop_reason}` のため、MT4へ新規・ナンピン停止を発信しました。")
+            notify_discord(f"🚨 **【FX自動緊急停止】** `{stop_reason}` のため、MT4へ新規1段目ロックを発信しました。")
     else:
         if prev_status == "STOP" and state.get("reason") != "Discord手動緊急停止":
             state.update({"status": "NORMAL", "reason": "警戒時間帯終了・自動復旧", "updated_at": now_jst.isoformat()})
