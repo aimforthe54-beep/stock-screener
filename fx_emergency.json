@@ -1,13 +1,13 @@
 {
   "status": "NORMAL",
   "reason": "警戒時間帯終了・自動復旧",
-  "updated_at": "2027-01-01T03:35:02.057711+09:00",
-  "last_msg_id": "1588261595816005723",
+  "updated_at": "2027-01-01T04:36:05.392512+09:00",
+  "last_msg_id": "1588264238907129999",
   "fail_counts": {
     "news": 0,
     "calendar": 0
   },
-  "heartbeat_alerted": false,
+  "heartbeat_alerted": true,
   "news_stop_until": "",
   "news_reason": ""
 }
