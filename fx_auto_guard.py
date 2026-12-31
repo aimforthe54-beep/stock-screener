@@ -1,10 +1,12 @@
 # ==============================================================================
 # fx_auto_guard.py [Part 1 / 2]
-# FX自動緊急停止ガード（重要経済指標・Discordコマンド・PC死活監視対応）
+# FX自動緊急停止ガード V2確定版（全High指標前後停止・普遍ワードRSS監視・週明け防御）
 # ==============================================================================
 import datetime
 import json
 import os
+import urllib.parse
+import xml.etree.ElementTree as ET
 import requests
 
 STATE_FILE = "fx_emergency.json"
@@ -14,10 +16,15 @@ BOT_TOKEN = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
 FX_CHANNEL_ID = os.environ.get("DISCORD_FX_GUARD_CHANNEL_ID", "").strip()
 
 HEARTBEAT_TIMEOUT_MIN = 45
+PRE_EVENT_STOP_MIN = 90.0    # 指標発表の90分前から停止
+POST_EVENT_STOP_MIN = 120.0  # 指標発表の120分後まで停止（総裁・議長会見カバー）
+NEWS_COOLDOWN_MIN = 90.0     # 突発要人発言・介入ニュース検知後の停止時間（分）
 
-HIGH_IMPACT_EVENTS = (
-    "Non-Farm", "Nonfarm", "NFP", "CPI", "Consumer Price Index",
-    "FOMC", "Interest Rate Decision", "BOJ", "Bank of Japan",
+TARGET_CURRENCIES = ("USD", "JPY", "EUR", "GBP", "AUD")
+SHOCK_NEWS_KEYWORDS = (
+    "為替介入", "レートチェック", "円買い介入", "円売り介入", "財務官",
+    "FRB議長", "日銀総裁", "緊急会合", "臨時会合", "利上げ決定", "利下げ決定",
+    "相互関税", "追加関税", "緊急関税",
 )
 
 def load_state() -> dict:
@@ -27,16 +34,15 @@ def load_state() -> dict:
                 data = json.load(f)
                 data.setdefault("fail_counts", {"calendar": 0})
                 data.setdefault("heartbeat_alerted", False)
+                data.setdefault("news_stop_until", "")
+                data.setdefault("news_reason", "")
                 return data
         except Exception:
             pass
     return {
-        "status": "NORMAL",
-        "reason": "",
-        "updated_at": "",
-        "last_msg_id": None,
-        "fail_counts": {"calendar": 0},
-        "heartbeat_alerted": False,
+        "status": "NORMAL", "reason": "", "updated_at": "", "last_msg_id": None,
+        "fail_counts": {"calendar": 0}, "heartbeat_alerted": False,
+        "news_stop_until": "", "news_reason": "",
     }
 
 def save_state(state: dict) -> None:
@@ -69,8 +75,7 @@ def notify_discord(msg: str) -> None:
 def extract_full_text(m: dict) -> str:
     parts = [m.get("content", "")]
     for emb in m.get("embeds", []):
-        parts.append(str(emb.get("title", "")))
-        parts.append(str(emb.get("description", "")))
+        parts.extend([str(emb.get("title", "")), str(emb.get("description", ""))])
         for fld in emb.get("fields", []):
             parts.append(f"{fld.get('name', '')} {fld.get('value', '')}")
     return "\n".join(parts).strip()
@@ -85,8 +90,7 @@ def check_discord_and_heartbeat(state: dict, now_utc: datetime.datetime) -> tupl
         res.raise_for_status()
         msgs = list(reversed(res.json()))
         last_id = state.get("last_msg_id")
-        msg_ids = [str(m.get("id", "")) for m in msgs]
-        started = (last_id is None) or (str(last_id) not in msg_ids)
+        started = (last_id is None) or (str(last_id) not in [str(m.get("id", "")) for m in msgs])
 
         decision, ask_status, latest_mt4_dt = None, False, None
         for m in msgs:
@@ -101,13 +105,10 @@ def check_discord_and_heartbeat(state: dict, now_utc: datetime.datetime) -> tupl
                 if mid == str(last_id):
                     started = True
                 continue
-            if is_bot:
+            if is_bot or len(m.get("content", "").strip()) >= 20:
                 state["last_msg_id"] = mid
                 continue
             content = m.get("content", "").strip()
-            if len(content) >= 20:
-                state["last_msg_id"] = mid
-                continue
             low = content.lower()
             if any(w in content for w in ("緊急停止", "全決済", "ストップ", "STOP")):
                 decision = "MANUAL_STOP"
@@ -124,7 +125,7 @@ def check_discord_and_heartbeat(state: dict, now_utc: datetime.datetime) -> tupl
         return None, False, None
 # ==============================================================================
 # fx_auto_guard.py [Part 2 / 2]
-# 重要経済指標チェック・PC停止警告・メイン処理
+# 全High指標チェック・突発ニュースRSS監視・週明けガード・メイン処理
 # ==============================================================================
 def is_fx_market_open(now_utc: datetime.datetime) -> bool:
     wd = now_utc.weekday()
@@ -133,6 +134,11 @@ def is_fx_market_open(now_utc: datetime.datetime) -> bool:
     if wd == 6 and now_utc.hour < 21:
         return False
     return True
+
+def check_monday_open_guard(now_jst: datetime.datetime) -> str | None:
+    if now_jst.weekday() == 0 and (6 <= now_jst.hour < 8 or (now_jst.hour == 8 and now_jst.minute < 30)):
+        return "週明け窓開け警戒時間帯(月曜06:00-08:30 JST)"
+    return None
 
 def check_upcoming_economic_event(now_utc: datetime.datetime) -> tuple[str | None, bool]:
     try:
@@ -143,19 +149,49 @@ def check_upcoming_economic_event(now_utc: datetime.datetime) -> tuple[str | Non
         if not isinstance(events, list):
             return None, False
         for ev in events:
-            if ev.get("impact") != "High" or ev.get("country") not in ("USD", "JPY", "EUR", "GBP", "AUD"):
+            if ev.get("impact") != "High" or ev.get("country") not in TARGET_CURRENCIES:
                 continue
             title = str(ev.get("title", ""))
-            if not any(k.lower() in title.lower() for k in HIGH_IMPACT_EVENTS):
-                continue
             ev_dt = datetime.datetime.fromisoformat(str(ev.get("date", ""))).astimezone(datetime.timezone.utc)
             diff_min = (ev_dt - now_utc).total_seconds() / 60.0
-            if -30.0 <= diff_min <= 45.0:
-                return f"重要経済指標({ev.get('country')} {title})", True
+            if -POST_EVENT_STOP_MIN <= diff_min <= PRE_EVENT_STOP_MIN:
+                return f"重要指標({ev.get('country')} {title})", True
         return None, True
     except Exception as e:
         print(f"[Warn] 経済指標カレンダー取得失敗: {e}")
         return None, False
+
+def check_shock_news_rss(state: dict, now_utc: datetime.datetime) -> str | None:
+    stop_until_str = state.get("news_stop_until", "")
+    if stop_until_str:
+        try:
+            until_dt = datetime.datetime.fromisoformat(stop_until_str)
+            if now_utc < until_dt:
+                return state.get("news_reason", "突発ニュース警戒継続中")
+        except Exception:
+            pass
+    try:
+        q = urllib.parse.quote("為替介入 OR レートチェック OR 財務官 OR FRB議長 OR 日銀総裁 OR 追加関税 OR 相互関税")
+        rss_host = "news.google" + ".com"
+        rss_url = f"https://{rss_host}/rss/search?q={q}&hl=ja&gl=JP&ceid=JP:ja"
+        res = requests.get(rss_url, timeout=10)
+        if res.status_code == 200:
+            root = ET.fromstring(res.text)
+            for item in root.findall(".//item")[:5]:
+                title = item.findtext("title") or ""
+                pub_str = item.findtext("pubDate") or ""
+                if not pub_str or not any(k in title for k in SHOCK_NEWS_KEYWORDS):
+                    continue
+                pub_dt = datetime.datetime.strptime(pub_str, "%a, %d %b %Y %H:%M:%S %Z").replace(tzinfo=datetime.timezone.utc)
+                if 0 <= (now_utc - pub_dt).total_seconds() / 60.0 <= 30.0:
+                    until = now_utc + datetime.timedelta(minutes=NEWS_COOLDOWN_MIN)
+                    reason = f"突発ニュース検知({title[:28]}...)"
+                    state["news_stop_until"] = until.isoformat()
+                    state["news_reason"] = reason
+                    return reason
+    except Exception as e:
+        print(f"[Warn] ニュースRSS確認スキップ: {e}")
+    return None
 
 def format_status_report(state: dict) -> str:
     st = state.get("status", "NORMAL")
@@ -173,35 +209,22 @@ def main() -> None:
     fails = state.setdefault("fail_counts", {"calendar": 0})
 
     manual, ask_status, silent_min = check_discord_and_heartbeat(state, now_utc)
-
     if manual == "MANUAL_STOP":
-        state.update({
-            "status": "STOP",
-            "reason": "Discord手動緊急停止",
-            "updated_at": now_jst.isoformat(),
-            "heartbeat_alerted": False,
-        })
+        state.update({"status": "STOP", "reason": "Discord手動緊急停止", "updated_at": now_jst.isoformat(), "heartbeat_alerted": False})
         save_state(state)
-        notify_discord("🚨 **【FX緊急停止発動】** Discordコマンドにより全ポジション決済＆新規停止を指示しました。")
+        notify_discord("🚨 **【FX緊急停止発動】** Discordコマンドにより新規＆ナンピン停止を指示しました。")
         return
     if manual == "MANUAL_RESUME":
-        state.update({
-            "status": "NORMAL",
-            "reason": "Discord手動再開",
-            "updated_at": now_jst.isoformat(),
-            "heartbeat_alerted": False,
-        })
+        state.update({"status": "NORMAL", "reason": "Discord手動再開", "updated_at": now_jst.isoformat(), "heartbeat_alerted": False, "news_stop_until": ""})
         save_state(state)
         notify_discord("✅ **【FX自動売買再開】** 緊急停止を解除し、通常稼働（NORMAL）に戻しました。")
         return
 
-    # 稼働中（NORMAL）かつ市場オープン中のみ死活監視（異常時のみ1回通知・復旧通知なし）
     if state.get("status") == "NORMAL" and is_fx_market_open(now_utc) and silent_min is not None:
-        if silent_min >= HEARTBEAT_TIMEOUT_MIN:
-            if not state.get("heartbeat_alerted", False):
-                notify_discord(f"⚠️ **【自宅PC・MT4通信断の疑い】** MT4からの報告が `{int(silent_min)}分` 途絶えています。")
-                state["heartbeat_alerted"] = True
-        else:
+        if silent_min >= HEARTBEAT_TIMEOUT_MIN and not state.get("heartbeat_alerted", False):
+            notify_discord(f"⚠️ **【自宅PC・MT4通信断の疑い】** MT4からの報告が `{int(silent_min)}分` 途絶えています。")
+            state["heartbeat_alerted"] = True
+        elif silent_min < HEARTBEAT_TIMEOUT_MIN:
             state["heartbeat_alerted"] = False
 
     cal_reason, cal_ok = check_upcoming_economic_event(now_utc)
@@ -209,16 +232,17 @@ def main() -> None:
     if fails["calendar"] == 2:
         notify_discord("⚠️ **【監視エラー警告】** 経済指標カレンダーの取得に連続失敗しました。")
 
-    if cal_reason:
-        state.update({"status": "STOP", "reason": cal_reason, "updated_at": now_jst.isoformat()})
+    stop_reason = check_monday_open_guard(now_jst) or cal_reason or check_shock_news_rss(state, now_utc)
+    if stop_reason:
+        state.update({"status": "STOP", "reason": stop_reason, "updated_at": now_jst.isoformat()})
         save_state(state)
         if prev_status != "STOP":
-            notify_discord(f"🚨 **【FX自動緊急停止】** `{cal_reason}` の時間帯に入ったため、MT4へ新規ロックを発信しました。")
+            notify_discord(f"🚨 **【FX自動緊急停止】** `{stop_reason}` のため、MT4へ新規・ナンピン停止を発信しました。")
     else:
         if prev_status == "STOP" and state.get("reason") != "Discord手動緊急停止":
             state.update({"status": "NORMAL", "reason": "警戒時間帯終了・自動復旧", "updated_at": now_jst.isoformat()})
             save_state(state)
-            notify_discord("✅ **【FX自動復旧】** 重要指標の警戒時間帯が終了したため、通常稼働（NORMAL）へ自動復帰しました。")
+            notify_discord("✅ **【FX自動復旧】** 警戒時間帯が終了したため、通常稼働（NORMAL）へ自動復帰しました。")
         else:
             state["updated_at"] = now_jst.isoformat()
             save_state(state)
