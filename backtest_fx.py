@@ -1,6 +1,6 @@
 # ==============================================================================
-# backtest_fx_v34_bb_std.py [Part 1 / 2]
-# FX V34: ボリンジャーバンド偏差（2.8σ / 3.0σ / 3.2σ / 3.5σ / 4.0σ）比較
+# backtest_fx_v35_sigma_robust.py [Part 1 / 2]
+# FX V35: ボリンジャーバンド偏差（2.6σ / 2.7σ / 2.8σ / 2.9σ / 3.0σ）頑健性比較
 # ==============================================================================
 import logging
 import math
@@ -92,8 +92,8 @@ def get_taper_mult(equity: float) -> float:
         m = 9 + math.floor((equity - 5_400_000.0) / 2_000_000.0)
     return min(max_m, max(1.0, float(m)))
 # ==============================================================================
-# backtest_fx_v34_bb_std.py [Part 2 / 2]
-# 偏差別シミュレーション・比較レポート出力
+# backtest_fx_v35_sigma_robust.py [Part 2 / 2]
+# 2.6σ / 2.7σ / 2.8σ / 2.9σ / 3.0σ 頑健性比較・結果出力
 # ==============================================================================
 def run_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], bb_std: float) -> dict[str, Any]:
     init_cap = float(CFG["INITIAL_CAPITAL"])
@@ -210,13 +210,13 @@ def run_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], bb_std
     return {"cnt": len(trades), "wr": (len(wins) / len(trades) * 100.0) if trades else 0.0, "pf": pf, "sl": sum(1 for t in trades if t["reason"] == "SL"), "deep": deep_cnt, "mdd": max_dd_float, "mdd_closed": max_dd_closed, "final": equity, "recover_ts": recover_ts}
 
 def main() -> None:
-    print("FX V34（ボリンジャーバンド偏差 2.8σ〜4.0σ 比較）：データ取得中...")
+    print("FX V35（ボリンジャーバンド偏差 2.6σ〜3.0σ 頑健性テスト）：データ取得中...")
     timeline, aligned = fetch_aligned_data()
     if len(timeline) == 0:
         return
     start_ts = timeline[120]
-    lines = ["📊 **FX V34 ボリンジャーバンド偏差（σ）比較（V32確定ベース｜730日）**"]
-    for std_val in [2.8, 3.0, 3.2, 3.5, 4.0]:
+    lines = ["📊 **FX V35 ボリンジャーバンド偏差（2.6σ〜3.0σ）頑健性検証（730日）**"]
+    for std_val in [2.6, 2.7, 2.8, 2.9, 3.0]:
         r = run_sim(timeline, aligned, bb_std=std_val)
         rec_str = f"**{(r['recover_ts'] - start_ts).days/30.4:.1f}ヶ月**" if r["recover_ts"] else "未達成"
         tag = " (現行V32)" if std_val == 3.0 else ""
