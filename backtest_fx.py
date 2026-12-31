@@ -1,6 +1,6 @@
 # ==============================================================================
-# backtest_fx_v40_guard_mode.py [Part 1 / 2]
-# FX V40: ガード挙動比較（新規+ナンピン停止 vs 新規1段目のみ停止・絞り込み）
+# backtest_fx_v40_hedge_compare.py [Part 1 / 2]
+# FX V40: 両建てあり vs 両建てなし（反対ポジション保有中の新規ブロック）比較
 # ==============================================================================
 import logging
 import math
@@ -74,48 +74,35 @@ def get_taper_mult(equity: float) -> float:
     else: m = 9 + math.floor((equity - 5_400_000.0) / 2_000_000.0)
     return min(max_m, max(1.0, float(m)))
 
-def is_guard_locked(ts: pd.Timestamp, mode: str) -> bool:
+def is_guard_locked(ts: pd.Timestamp) -> bool:
     wd, hr, day = ts.weekday(), ts.hour, ts.day
-    if mode == "v39_broad":
-        if wd == 0 and 6 <= hr <= 8: return True
-        if (wd == 4 and 1 <= day <= 7 and hr >= 20) or (wd == 5 and 2 <= day <= 8 and hr == 0): return True
-        if 10 <= day <= 15 and wd in (1, 2, 3, 4) and hr >= 20: return True
-        if 15 <= day <= 21 and ((wd == 2 and hr >= 22) or (wd == 3 and (hr <= 5 or 11 <= hr <= 17))): return True
-        return False
-    if mode == "v40_focused":
-        # 超重要イベントのみ：米雇用統計（第1金曜 21:00-翌00:59 JST）＆ FOMC/CPI集中窓（12-14日・第3水木 21:00-翌02:59 JST）
-        if (wd == 4 and 1 <= day <= 7 and hr >= 21) or (wd == 5 and 2 <= day <= 8 and hr == 0): return True
-        if day in (12, 13, 14) and wd in (1, 2, 3, 4) and (hr >= 21 or hr <= 2): return True
-        if 15 <= day <= 21 and ((wd == 3 and hr <= 4) or (wd == 3 and 13 <= hr <= 16)): return True
-        return False
+    # V40方式：超重要イベントのみ新規停止
+    if (wd == 4 and 1 <= day <= 7 and hr >= 21) or (wd == 5 and 2 <= day <= 8 and hr == 0): return True
+    if day in (12, 13, 14) and wd in (1, 2, 3, 4) and (hr >= 21 or hr <= 2): return True
+    if 15 <= day <= 21 and ((wd == 3 and hr <= 4) or (wd == 3 and 13 <= hr <= 16)): return True
     return False
 # ==============================================================================
-# backtest_fx_v40_guard_mode.py [Part 2 / 2]
+# backtest_fx_v40_hedge_compare.py [Part 2 / 2]
 # シミュレーション実行・比較レポート出力
 # ==============================================================================
-def run_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], mode: str) -> dict[str, Any]:
+def run_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], no_hedge: bool) -> dict[str, Any]:
     init_cap = float(CFG["INITIAL_CAPITAL"])
     equity, peak_eq, max_dd_closed, max_dd_float, recover_ts = init_cap, init_cap, 0.0, 0.0, None
     max_pos, space_pips, mini_start, late_idx, late_mult = CFG["MAX_STEPS"], CFG["SPACE_PIPS"], CFG["MINI_START_STEP"], CFG["LATE_START_IDX"], CFG["LATE_MULT"]
     nanpin_profit_yen, mini_profit_yen = 1000.0 * (space_pips / 50.0), 100.0 * (space_pips / 50.0)
-    stop_nanpin_on_lock = (mode == "v39_broad")
 
-    states = {tk: {"BUY": {"pos": [], "last_exit": -999, "mult": 1.0, "freeze": -1}, "SELL": {"pos": [], "last_exit": -999, "mult": 1.0, "freeze": -1}} for tk in aligned}
-    trades, deep_cnt = [], 0
+    states = {tk: {"BUY": {"pos": [], "last_exit": -999, "mult": 1.0}, "SELL": {"pos": [], "last_exit": -999, "mult": 1.0}} for tk in aligned}
+    trades, deep_cnt, hedge_cnt = [], 0, 0
 
     for i in range(120, len(timeline)):
         ts = timeline[i]
-        cal_locked = is_guard_locked(ts, mode)
+        cal_locked = is_guard_locked(ts)
 
         for tk, df in aligned.items():
             row = df.iloc[i]
             if pd.isna(row["Close"]) or pd.isna(row["BB_UP"]): continue
             _, spread_pips, pip_size, yen_per_pip_001, _ = BEST6_PAIRS[tk]
             spread_px, space_px, o_px, h_px, l_px = spread_pips * pip_size, space_pips * pip_size, row["Open"], row["High"], row["Low"]
-
-            if stop_nanpin_on_lock and ((h_px - l_px) / pip_size >= CFG["FLASH_MOVE_PIPS"]):
-                states[tk]["BUY"]["freeze"] = i + 2
-                states[tk]["SELL"]["freeze"] = i + 2
 
             for side in ("BUY", "SELL"):
                 st = states[tk][side]
@@ -144,8 +131,7 @@ def run_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], mode: 
                     if recover_ts is None and equity >= init_cap * 2.0: recover_ts = ts
                     continue
 
-                nanpin_blocked = stop_nanpin_on_lock and (cal_locked or i <= st["freeze"])
-                if not nanpin_blocked and cnt < max_pos:
+                if cnt < max_pos:
                     next_unit = round(pos[-1][1] * (2.0 if cnt < late_idx else late_mult), 2)
                     if side == "BUY" and l_px <= min(ep for ep, _ in pos) - space_px:
                         pos.append((min(o_px, min(ep for ep, _ in pos) - space_px) + spread_px, next_unit))
@@ -164,8 +150,7 @@ def run_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], mode: 
                 floating_worst += (sum(((row["Low"] - spread_px) - ep) / pip_size * yen_per_pip_001 * l for ep, l in st["pos"]) if side == "BUY" else sum((ep - (row["High"] + spread_px)) / pip_size * yen_per_pip_001 * l for ep, l in st["pos"])) * st["mult"]
         max_dd_float = min(max_dd_float, (((equity + floating_worst) - peak_eq) / peak_eq) * 100.0)
 
-        if cal_locked:
-            continue
+        if cal_locked: continue
 
         for tk, df in aligned.items():
             row = df.iloc[i]
@@ -177,30 +162,31 @@ def run_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], mode: 
             if abs(df.iloc[i - 1]["Close"] - df.iloc[i - 1]["Open"]) / pip_size >= CFG["PREV_BODY_LIMIT_PIPS"]: continue
             spread_px, cur_mult, macds = spread_pips * pip_size, get_taper_mult(equity), df["MACD"].values
             for side in ("BUY", "SELL"):
+                opp_side = "SELL" if side == "BUY" else "BUY"
+                if no_hedge and states[tk][opp_side]["pos"]: continue
                 st = states[tk][side]
-                if st["pos"] or (i - st["last_exit"] <= CFG["REENTRY_BARS"]) or (stop_nanpin_on_lock and i <= st["freeze"]): continue
+                if st["pos"] or (i - st["last_exit"] <= CFG["REENTRY_BARS"]): continue
                 if sum(1 for a in range(1, 9) if i - a >= 0 and (macds[i - a] < 0 if side == "BUY" else macds[i - a] > 0)) >= 8: continue
-                if side == "BUY" and row["Low"] < row["BB_LO"]: st["mult"], st["pos"] = cur_mult, [(min(row["Open"], row["BB_LO"]) + spread_px, 1.0)]
-                elif side == "SELL" and row["High"] > row["BB_UP"]: st["mult"], st["pos"] = cur_mult, [(max(row["Open"], row["BB_UP"]) - spread_px, 1.0)]
+                if side == "BUY" and row["Low"] < row["BB_LO"]:
+                    if states[tk]["SELL"]["pos"]: hedge_cnt += 1
+                    st["mult"], st["pos"] = cur_mult, [(min(row["Open"], row["BB_LO"]) + spread_px, 1.0)]
+                elif side == "SELL" and row["High"] > row["BB_UP"]:
+                    if states[tk]["BUY"]["pos"]: hedge_cnt += 1
+                    st["mult"], st["pos"] = cur_mult, [(max(row["Open"], row["BB_UP"]) - spread_px, 1.0)]
 
     wins, losses = [t["pnl"] for t in trades if t["pnl"] > 0], [t["pnl"] for t in trades if t["pnl"] <= 0]
     pf = (sum(wins) / abs(sum(losses))) if losses else 99.9
-    return {"cnt": len(trades), "wr": (len(wins) / len(trades) * 100.0) if trades else 0.0, "pf": pf, "sl": sum(1 for t in trades if t["reason"] == "SL"), "deep": deep_cnt, "mdd": max_dd_float, "mdd_closed": max_dd_closed, "final": equity, "recover_ts": recover_ts}
+    return {"cnt": len(trades), "wr": (len(wins) / len(trades) * 100.0) if trades else 0.0, "pf": pf, "sl": sum(1 for t in trades if t["reason"] == "SL"), "deep": deep_cnt, "hedge": hedge_cnt, "mdd": max_dd_float, "mdd_closed": max_dd_closed, "final": equity, "recover_ts": recover_ts}
 
 def main() -> None:
-    print("FX V40（ガード挙動比較｜最強6ペア）：データ取得中...")
+    print("FX V40（両建て有無比較｜最強6ペア）：データ取得中...")
     tl, al = fetch_data()
     start_ts = tl[120]
-    modes = [
-        ("① ガードなし (基準)", "none"),
-        ("② V39方式 (広範囲・ナンピンも停止)", "v39_broad"),
-        ("③ V40方式 (絞り込み・新規のみ停止)", "v40_focused"),
-    ]
-    lines = ["📊 **FX V40 ガード挙動比較（最強6ペア・2.8σ｜730日）**"]
-    for label, mode in modes:
-        r = run_sim(tl, al, mode=mode)
+    lines = ["📊 **FX V40 両建て有無 比較レポート（最強6ペア・2.8σ｜730日）**"]
+    for label, flag in [("① 現行V40 (両建てあり)", False), ("② 修正案 (両建て禁止・新規ブロック)", True)]:
+        r = run_sim(tl, al, no_hedge=flag)
         rec_str = f"**{(r['recover_ts'] - start_ts).days/30.4:.1f}ヶ月**" if r["recover_ts"] else "未達成"
-        lines.append(f"・**{label}**：{r['cnt']}回 | 勝率 {r['wr']:.1f}% (SL {r['sl']}回 / 6段+ {r['deep']}回) | PF **{r['pf']:.2f}** | 確定DD {r['mdd_closed']:.1f}% (瞬間 **`{r['mdd']:.1f}%`**) | 回収:{rec_str} | 最終 **{r['final']/10000:,.1f}万**")
+        lines.append(f"・**{label}**：{r['cnt']}回 (両建発生 {r['hedge']}回) | 勝率 {r['wr']:.1f}% (SL {r['sl']}回 / 6段+ {r['deep']}回) | PF **{r['pf']:.2f}** | 確定DD {r['mdd_closed']:.1f}% (瞬間 **`{r['mdd']:.1f}%`**) | 回収:{rec_str} | 最終 **{r['final']/10000:,.1f}万**")
 
     report = "\n".join(lines)
     print(report)
