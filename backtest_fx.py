@@ -1,6 +1,6 @@
 # ==============================================================================
-# backtest_fx_v38_time_filter.py [Part 1 / 2]
-# FX V38: 新規エントリー時間帯フィルター検証（日本時間基準｜最強6ペア）
+# backtest_fx_v39_with_guard.py [Part 1 / 2]
+# FX V39: オートガード（指標・週明け・急変停止）反映バックテスト（最強6ペア）
 # ==============================================================================
 import logging
 import math
@@ -19,6 +19,7 @@ CFG = {
     "BB_PERIOD": 21, "BB_STD": 2.8, "REENTRY_BARS": 4, "SL_PIPS": 250.0, "TP1_PIPS": 60.0,
     "MAX_USD": 1, "MAX_JPY": 2, "MAX_ADX": 28.0, "MAX_STEPS": 8, "SPACE_PIPS": 85.0,
     "MINI_START_STEP": 6, "LATE_START_IDX": 5, "LATE_MULT": 1.6, "PREV_BODY_LIMIT_PIPS": 45.0,
+    "FLASH_MOVE_PIPS": 130.0,
 }
 WEBHOOK_URL = os.environ.get("DISCORD_FX_WEBHOOK_URL", "").strip()
 
@@ -72,27 +73,48 @@ def get_taper_mult(equity: float) -> float:
     elif equity < 5_400_000: m = 6 + math.floor((equity - 2_400_000.0) / 1_000_000.0)
     else: m = 9 + math.floor((equity - 5_400_000.0) / 2_000_000.0)
     return min(max_m, max(1.0, float(m)))
+
+def is_guard_locked(ts: pd.Timestamp) -> bool:
+    wd, hr, day = ts.weekday(), ts.hour, ts.day
+    # 1. 週明け窓開け警戒（月曜 06:00〜08:59 JST）
+    if wd == 0 and 6 <= hr <= 8:
+        return True
+    # 2. 米雇用統計（毎月第1金曜 20:00〜翌00:59 JST）
+    if (wd == 4 and 1 <= day <= 7 and hr >= 20) or (wd == 5 and 2 <= day <= 8 and hr == 0):
+        return True
+    # 3. 米CPI / 小売売上高 / FOMC・日銀会合集中窓（毎月10〜15日の20:00〜翌00:59 ＆ 毎月第3水木）
+    if 10 <= day <= 15 and wd in (1, 2, 3, 4) and hr >= 20:
+        return True
+    if 15 <= day <= 21 and ((wd == 2 and hr >= 22) or (wd == 3 and (hr <= 5 or 11 <= hr <= 17))):
+        return True
+    return False
 # ==============================================================================
-# backtest_fx_v38_time_filter.py [Part 2 / 2]
-# 時間帯フィルター判定・シミュレーション・結果出力
+# backtest_fx_v39_with_guard.py [Part 2 / 2]
+# シミュレーション実行・比較レポート出力
 # ==============================================================================
-def run_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], allowed_hours: set[int]) -> dict[str, Any]:
+def run_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], use_guard: bool) -> dict[str, Any]:
     init_cap = float(CFG["INITIAL_CAPITAL"])
     equity, peak_eq, max_dd_closed, max_dd_float, recover_ts = init_cap, init_cap, 0.0, 0.0, None
     max_pos, space_pips, mini_start, late_idx, late_mult = CFG["MAX_STEPS"], CFG["SPACE_PIPS"], CFG["MINI_START_STEP"], CFG["LATE_START_IDX"], CFG["LATE_MULT"]
     nanpin_profit_yen, mini_profit_yen = 1000.0 * (space_pips / 50.0), 100.0 * (space_pips / 50.0)
 
-    states = {tk: {"BUY": {"pos": [], "last_exit": -999, "mult": 1.0}, "SELL": {"pos": [], "last_exit": -999, "mult": 1.0}} for tk in aligned}
+    states = {tk: {"BUY": {"pos": [], "last_exit": -999, "mult": 1.0, "freeze": -1}, "SELL": {"pos": [], "last_exit": -999, "mult": 1.0, "freeze": -1}} for tk in aligned}
     trades, deep_cnt = [], 0
 
     for i in range(120, len(timeline)):
         ts = timeline[i]
-        cur_hour = ts.hour
+        cal_locked = use_guard and is_guard_locked(ts)
+
         for tk, df in aligned.items():
             row = df.iloc[i]
             if pd.isna(row["Close"]) or pd.isna(row["BB_UP"]): continue
             _, spread_pips, pip_size, yen_per_pip_001, _ = BEST6_PAIRS[tk]
             spread_px, space_px, o_px, h_px, l_px = spread_pips * pip_size, space_pips * pip_size, row["Open"], row["High"], row["Low"]
+
+            # 1時間足130pips以上の急変スピード検知（MT4 FlashCrashGuard再現）
+            if use_guard and ((h_px - l_px) / pip_size >= CFG["FLASH_MOVE_PIPS"]):
+                states[tk]["BUY"]["freeze"] = i + 2
+                states[tk]["SELL"]["freeze"] = i + 2
 
             for side in ("BUY", "SELL"):
                 st = states[tk][side]
@@ -102,6 +124,7 @@ def run_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], allowe
                 pnl_w = sum(((l_px - spread_px) - ep) / pip_size * yen_per_pip_001 * l for ep, l in pos) if side == "BUY" else sum((ep - (h_px + spread_px)) / pip_size * yen_per_pip_001 * l for ep, l in pos)
                 pnl_b = sum(((h_px - spread_px) - ep) / pip_size * yen_per_pip_001 * l for ep, l in pos) if side == "BUY" else sum((ep - (l_px + spread_px)) / pip_size * yen_per_pip_001 * l for ep, l in pos)
 
+                # SL・TPはロック中でも常に稼働
                 if pnl_w <= -(CFG["SL_PIPS"] * tot_lots * yen_per_pip_001):
                     loss = pnl_w * mult
                     equity += loss; peak_eq = max(peak_eq, equity)
@@ -121,7 +144,9 @@ def run_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], allowe
                     if recover_ts is None and equity >= init_cap * 2.0: recover_ts = ts
                     continue
 
-                if cnt < max_pos:
+                # ロック中は追加ナンピンを停止
+                is_locked = cal_locked or (use_guard and i <= st["freeze"])
+                if not is_locked and cnt < max_pos:
                     next_unit = round(pos[-1][1] * (2.0 if cnt < late_idx else late_mult), 2)
                     if side == "BUY" and l_px <= min(ep for ep, _ in pos) - space_px:
                         pos.append((min(o_px, min(ep for ep, _ in pos) - space_px) + spread_px, next_unit))
@@ -140,8 +165,7 @@ def run_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], allowe
                 floating_worst += (sum(((row["Low"] - spread_px) - ep) / pip_size * yen_per_pip_001 * l for ep, l in st["pos"]) if side == "BUY" else sum((ep - (row["High"] + spread_px)) / pip_size * yen_per_pip_001 * l for ep, l in st["pos"])) * st["mult"]
         max_dd_float = min(max_dd_float, (((equity + floating_worst) - peak_eq) / peak_eq) * 100.0)
 
-        # 新規1段目のみ許可時間帯フィルターを適用
-        if cur_hour not in allowed_hours:
+        if cal_locked:
             continue
 
         for tk, df in aligned.items():
@@ -155,7 +179,7 @@ def run_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], allowe
             spread_px, cur_mult, macds = spread_pips * pip_size, get_taper_mult(equity), df["MACD"].values
             for side in ("BUY", "SELL"):
                 st = states[tk][side]
-                if st["pos"] or (i - st["last_exit"] <= CFG["REENTRY_BARS"]): continue
+                if st["pos"] or (i - st["last_exit"] <= CFG["REENTRY_BARS"]) or (use_guard and i <= st["freeze"]): continue
                 if sum(1 for a in range(1, 9) if i - a >= 0 and (macds[i - a] < 0 if side == "BUY" else macds[i - a] > 0)) >= 8: continue
                 if side == "BUY" and row["Low"] < row["BB_LO"]: st["mult"], st["pos"] = cur_mult, [(min(row["Open"], row["BB_LO"]) + spread_px, 1.0)]
                 elif side == "SELL" and row["High"] > row["BB_UP"]: st["mult"], st["pos"] = cur_mult, [(max(row["Open"], row["BB_UP"]) - spread_px, 1.0)]
@@ -165,19 +189,12 @@ def run_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], allowe
     return {"cnt": len(trades), "wr": (len(wins) / len(trades) * 100.0) if trades else 0.0, "pf": pf, "sl": sum(1 for t in trades if t["reason"] == "SL"), "deep": deep_cnt, "mdd": max_dd_float, "mdd_closed": max_dd_closed, "final": equity, "recover_ts": recover_ts}
 
 def main() -> None:
-    print("FX V38（新規エントリー時間帯フィルター比較｜最強6ペア）：データ取得中...")
+    print("FX V39（オートガード反映バックテスト｜最強6ペア）：データ取得中...")
     tl, al = fetch_data()
     start_ts = tl[120]
-    time_rules = [
-        ("① 24時間稼働 (現行6ペア)",          set(range(0, 24))),
-        ("② JST 07:00〜21:59 のみ新規許可",    set(range(7, 22))),
-        ("③ JST 07:00〜20:59 のみ新規許可",    set(range(7, 21))),
-        ("④ JST 08:00〜22:59 のみ新規許可",    set(range(8, 23))),
-        ("⑤ JST 06:00〜21:59 のみ新規許可",    set(range(6, 22))),
-    ]
-    lines = ["📊 **FX V38 新規エントリー時間帯フィルター比較（最強6ペア・2.8σ｜730日）**"]
-    for label, hrs in time_rules:
-        r = run_sim(tl, al, allowed_hours=hrs)
+    lines = ["📊 **FX V39 オートガード反映比較（最強6ペア・2.8σ｜730日）**"]
+    for label, g_flag in [("① ガードなし (素の状態)", False), ("② オートガードあり (指標・週明け・急変停止)", True)]:
+        r = run_sim(tl, al, use_guard=g_flag)
         rec_str = f"**{(r['recover_ts'] - start_ts).days/30.4:.1f}ヶ月**" if r["recover_ts"] else "未達成"
         lines.append(f"・**{label}**：{r['cnt']}回 | 勝率 {r['wr']:.1f}% (SL {r['sl']}回 / 6段+ {r['deep']}回) | PF **{r['pf']:.2f}** | 確定DD {r['mdd_closed']:.1f}% (瞬間 **`{r['mdd']:.1f}%`**) | 回収:{rec_str} | 最終 **{r['final']/10000:,.1f}万**")
 
