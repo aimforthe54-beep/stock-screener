@@ -1,6 +1,6 @@
 # ==============================================================================
-# backtest_no_ma5.py [Part 1 / 6]
-# 現行5戦略 vs MA5除外・4戦略体制の比較＆月別・戦略別詳細検証
+# backtest_prio_compare.py [Part 1 / 6]
+# MA5優先順位比較（現行3位 vs 4位降格 vs 5位降格）同時シミュレーション
 # ==============================================================================
 import datetime
 import io
@@ -56,20 +56,21 @@ BT_CONFIG = {
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 JPX_BASE = "https://" + "www." + "jpx.co.jp"
 
-KEYS_4 = ("dsc", "ma25", "rsi", "squeeze")
-PRIO_4 = {"dsc": 1, "ma25": 2, "rsi": 3, "squeeze": 4}
-STRATEGY_LABELS_4 = {
-    "dsc": "1位:ディープセリクラ(成行)",
-    "ma25": "2位:新MA25押し目(指値)",
-    "rsi": "3位:RSI押し目(成行)",
-    "squeeze": "4位:三角保ち合い(逆指値)",
+PRIO_PATTERNS: list[tuple[str, dict[str, int]]] = [
+    ("現行（MA5=3位）", {"dsc": 1, "ma25": 2, "ma5": 3, "rsi": 4, "squeeze": 5}),
+    ("パターンB（MA5=4位）", {"dsc": 1, "ma25": 2, "rsi": 3, "ma5": 4, "squeeze": 5}),
+    ("パターンC（MA5=5位）", {"dsc": 1, "ma25": 2, "rsi": 3, "squeeze": 4, "ma5": 5}),
+]
+
+STRATEGY_NAMES = {
+    "dsc": "ディープセリクラ(成行)",
+    "ma25": "新MA25押し目(指値)",
+    "ma5": "MA5乖離押し目(指値)",
+    "rsi": "RSI押し目(成行)",
+    "squeeze": "三角保ち合い(逆指値)",
 }
-
-KEYS_5 = ("dsc", "ma25", "ma5", "rsi", "squeeze")
-PRIO_5 = {"dsc": 1, "ma25": 2, "ma5": 3, "rsi": 4, "squeeze": 5}
-
 # ==============================================================================
-# backtest_no_ma5.py [Part 2 / 6]
+# backtest_prio_compare.py [Part 2 / 6]
 # Tick丸め・地合い判定・データ正規化・TOPIX・銘柄・日中足取得
 # ==============================================================================
 def round_to_tick(price: float, mode: str = "nearest") -> float:
@@ -228,9 +229,8 @@ def fetch_intraday_data(codes: list[str]) -> dict[str, pd.DataFrame]:
             continue
         time.sleep(0.5)
     return intraday_map
-
 # ==============================================================================
-# backtest_no_ma5.py [Part 3 / 6]
+# backtest_prio_compare.py [Part 3 / 6]
 # 約定・出口シミュレーション（1時間足精密検証）
 # ==============================================================================
 def get_sector_vol_multipliers(sec_atr_pct: float, adj_tp: bool) -> tuple[float, float]:
@@ -384,10 +384,9 @@ def simulate_trade_outcome_intraday(
         "ret_pct": ret_pct,
         "exit_reason": exit_reason,
     }
-
 # ==============================================================================
-# backtest_no_ma5.py [Part 4 / 6]
-# シグナル抽出（現行5戦略分を抽出して4戦略版・5戦略版の両方を比較可能にする）
+# backtest_prio_compare.py [Part 4 / 6]
+# 5戦略シグナル抽出
 # ==============================================================================
 def extract_raw_candidates(
     code: str,
@@ -562,10 +561,9 @@ def extract_raw_candidates(
             })
 
     return raw_signals
-
 # ==============================================================================
-# backtest_no_ma5.py [Part 5 / 6]
-# ポートフォリオシミュレーション（優先度マップ引数対応）＆指標算出
+# backtest_prio_compare.py [Part 5 / 6]
+# ポートフォリオシミュレーション＆指標計算関数
 # ==============================================================================
 def run_portfolio_with_prio(
     all_signals: list[dict[str, Any]],
@@ -652,7 +650,7 @@ def run_portfolio_with_prio(
     return executed_trades
 
 
-def calc_pf_and_metrics(trades: list[dict[str, Any]]) -> dict[str, Any]:
+def calc_metrics(trades: list[dict[str, Any]]) -> dict[str, Any]:
     n = len(trades)
     if n == 0:
         return {
@@ -683,69 +681,50 @@ def calc_pf_and_metrics(trades: list[dict[str, Any]]) -> dict[str, Any]:
         "pf": pf, "avg_ret": sum(t["ret_pct"] for t in trades) / n,
         "max_dd_pct": max_dd,
     }
-
 # ==============================================================================
-# backtest_no_ma5.py [Part 6 / 6]
-# 比較レポート出力＆メイン実行処理
+# backtest_prio_compare.py [Part 6 / 6]
+# 3パターン比較レポート出力＆メイン実行処理
 # ==============================================================================
-def print_comparison_and_details(trades_5: list[dict[str, Any]], trades_4: list[dict[str, Any]]) -> None:
-    m5 = calc_pf_and_metrics(trades_5)
-    m4 = calc_pf_and_metrics(trades_4)
+def print_pattern_comparison(results: list[tuple[str, dict[str, int], list[dict[str, Any]]]]) -> None:
     init_cap = float(BT_CONFIG["INITIAL_CAPITAL"])
 
-    print("\n" + "=" * 96)
-    print("■ 【直接比較】現行5戦略（MA5あり） vs 新4戦略（MA5なし）")
-    print("=" * 96)
-    c_header = f"  {'モデル体制':<22} | {'回数':>4} | {'勝率':>6} | {'PF':>6} | {'最大DD':>7} | {'純損益':>9} | {'最終資産(税前)':>12}"
-    print(c_header)
-    print("  " + "-" * (len(c_header) + 6))
-    for label, m in [("現行5戦略(MA5あり)", m5), ("新4戦略(MA5なし)", m4)]:
+    print("\n" + "=" * 98)
+    print("■ 【MA5優先順位比較】現行3位 vs 4位降格 vs 5位降格（全期間サマリー）")
+    print("=" * 98)
+    header = f"  {'パターン名':<22} | {'回数':>4} | {'勝率':>6} | {'PF':>6} | {'最大DD':>7} | {'純損益':>9} | {'最終資産(税前)':>12}"
+    print(header)
+    print("  " + "-" * (len(header) + 6))
+
+    for label, _, trades in results:
+        m = calc_metrics(trades)
         print(
             f"  {label:<22} | {m['count']:>3}回 | {m['win_rate']:>5.1f}% | {m['pf']:>6.2f} | "
             f"{m['max_dd_pct']:>+6.2f}% | {m['net_pnl']/10000:>+8.1f}万 | {(init_cap + m['net_pnl'])/10000:>10.1f}万円"
         )
 
-    print("\n" + "=" * 100)
-    print("■ 【新4戦略（MA5なし）】戦略別サマリー")
-    print("=" * 100)
-    s_header = (
-        f"  {'戦略名':<24} | {'回数':>4} | {'勝敗':>7} | {'勝率':>6} | "
-        f"{'総利益':>9} | {'総損失':>9} | {'純損益':>9} | {'PF':>6} | {'平均損益率':>8}"
-    )
-    print(s_header)
-    print("  " + "-" * (len(s_header) + 6))
-    for k in KEYS_4:
-        st_trades = [t for t in trades_4 if t["strategy"] == k]
-        m = calc_pf_and_metrics(st_trades)
-        wl_str = f"{m['wins']}勝{m['losses']}敗"
-        pf_str = "  INF " if m["gross_loss"] == 0 and m["gross_profit"] > 0 else f"{m['pf']:>6.2f}"
-        print(
-            f"  {STRATEGY_LABELS_4[k]:<24} | {m['count']:>3}回 | {wl_str:>7} | {m['win_rate']:>5.1f}% | "
-            f"{m['gross_profit']/10000:>+8.1f}万 | {-m['gross_loss']/10000:>+8.1f}万 | "
-            f"{m['net_pnl']/10000:>+8.1f}万 | {pf_str} | {m['avg_ret']:>+7.2f}%"
+    for label, prio_map, trades in results:
+        print("\n" + "=" * 98)
+        print(f"■ 【{label}】戦略別内訳")
+        print("=" * 98)
+        s_header = (
+            f"  {'順位・戦略名':<24} | {'回数':>4} | {'勝敗':>7} | {'勝率':>6} | "
+            f"{'総利益':>9} | {'総損失':>9} | {'純損益':>9} | {'PF':>6}"
         )
+        print(s_header)
+        print("  " + "-" * (len(s_header) + 6))
 
-    all_months = sorted({t["exit_date"].strftime("%Y-%m") for t in trades_4})
-    print("\n" + "=" * 100)
-    print("■ 【新4戦略（MA5なし）】月別推移（回数・勝率・総利益・総損失・月間損益・月間PF・累計資産）")
-    print("=" * 100)
-    m_header = (
-        f"  {'年月':<8} | {'回数':>4} | {'勝率':>6} | {'総利益':>9} | {'総損失':>9} | "
-        f"{'月間損益':>9} | {'月間PF':>6} | {'累計資産(税前)':>12}"
-    )
-    print(m_header)
-    print("  " + "-" * (len(m_header) + 6))
-    cum_eq = init_cap
-    for ym in all_months:
-        mt = [t for t in trades_4 if t["exit_date"].strftime("%Y-%m") == ym]
-        m = calc_pf_and_metrics(mt)
-        cum_eq += m["net_pnl"]
-        pf_str = "  INF " if m["gross_loss"] == 0 and m["gross_profit"] > 0 else f"{m['pf']:>6.2f}"
-        print(
-            f"  {ym:<8} | {m['count']:>3}回 | {m['win_rate']:>5.1f}% | "
-            f"{m['gross_profit']/10000:>+8.1f}万 | {-m['gross_loss']/10000:>+8.1f}万 | "
-            f"{m['net_pnl']/10000:>+8.1f}万 | {pf_str} | {cum_eq/10000:>10.1f}万円"
-        )
+        ordered_keys = sorted(prio_map.keys(), key=lambda k: prio_map[k])
+        for k in ordered_keys:
+            st_trades = [t for t in trades if t["strategy"] == k]
+            m = calc_metrics(st_trades)
+            wl_str = f"{m['wins']}勝{m['losses']}敗"
+            pf_str = "  INF " if m["gross_loss"] == 0 and m["gross_profit"] > 0 else f"{m['pf']:>6.2f}"
+            st_label = f"{prio_map[k]}位:{STRATEGY_NAMES[k]}"
+            print(
+                f"  {st_label:<24} | {m['count']:>3}回 | {wl_str:>7} | {m['win_rate']:>5.1f}% | "
+                f"{m['gross_profit']/10000:>+8.1f}万 | {-m['gross_loss']/10000:>+8.1f}万 | "
+                f"{m['net_pnl']/10000:>+8.1f}万 | {pf_str}"
+            )
 
 
 def main() -> None:
@@ -814,18 +793,17 @@ def main() -> None:
         if outcome is not None:
             resolved_signals.append({**c, **outcome})
 
-    trades_5 = run_portfolio_with_prio(
-        resolved_signals, PRIO_5, universe_count_by_date,
-        pre_panic_by_date, dsc_count_by_date, median_vr_map,
-    )
-    trades_4 = run_portfolio_with_prio(
-        resolved_signals, PRIO_4, universe_count_by_date,
-        pre_panic_by_date, dsc_count_by_date, median_vr_map,
-    )
-    print_comparison_and_details(trades_5, trades_4)
+    results = []
+    for label, prio_map in PRIO_PATTERNS:
+        trades = run_portfolio_with_prio(
+            resolved_signals, prio_map, universe_count_by_date,
+            pre_panic_by_date, dsc_count_by_date, median_vr_map,
+        )
+        results.append((label, prio_map, trades))
+
+    print_pattern_comparison(results)
     print(f"\n完了（実行時間: {time.time() - t0:.1f}秒）")
 
 
 if __name__ == "__main__":
     main()
-
