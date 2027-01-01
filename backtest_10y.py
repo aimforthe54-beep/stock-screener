@@ -1,12 +1,11 @@
 # ==============================================================================
-# backtest_exit_breakdown.py [Part 1 / 6]
-# 確定版（Plan3）の出口理由別内訳（利確・5日撤退・10日期限・損切り）詳細分析
+# backtest_exit_breakdown.py [Part 1 / 7]
+# 確定版（Plan3）の全戦略別・月別推移・勝率・損益・PF詳細分析
 # ==============================================================================
 import datetime
 import io
 import logging
 import math
-import os
 import subprocess
 import sys
 import time
@@ -66,9 +65,8 @@ STRATEGY_LABELS_5 = {
     "rsi": "4位:RSI押し目(成行)",
     "squeeze": "5位:三角保ち合い(逆指値)",
 }
-
 # ==============================================================================
-# backtest_exit_breakdown.py [Part 2 / 6]
+# backtest_exit_breakdown.py [Part 2 / 7]
 # Tick丸め・地合い判定・データ正規化・TOPIX・銘柄・日中足取得
 # ==============================================================================
 def round_to_tick(price: float, mode: str = "nearest") -> float:
@@ -93,6 +91,7 @@ def round_to_tick(price: float, mode: str = "nearest") -> float:
         rounded = round(ratio) * tick
     return round(rounded, 1)
 
+
 def is_major_sq_week(target_date: datetime.date) -> bool:
     if target_date.month not in (3, 6, 9, 12):
         return False
@@ -100,6 +99,7 @@ def is_major_sq_week(target_date: datetime.date) -> bool:
     days_to_fri = (4 - first_day.weekday()) % 7
     second_fri = 1 + days_to_fri + 7
     return (second_fri - 2) <= target_date.day <= second_fri
+
 
 def get_backtest_regime(target_date: datetime.date, median_vol_ratio: float | None = None) -> dict[str, Any]:
     m, d = target_date.month, target_date.day
@@ -115,6 +115,7 @@ def get_backtest_regime(target_date: datetime.date, median_vol_ratio: float | No
     if median_vol_ratio is not None and median_vol_ratio <= 0.75:
         max_slots = min(max_slots, 2)
     return {"max_slots": max_slots}
+
 
 def normalize_ohlcv_df(raw_df: pd.DataFrame) -> pd.DataFrame | None:
     if raw_df is None or raw_df.empty:
@@ -135,6 +136,7 @@ def normalize_ohlcv_df(raw_df: pd.DataFrame) -> pd.DataFrame | None:
     df["Volume"] = df["Volume"].fillna(0.0)
     return df if not df.empty else None
 
+
 def build_topix_m4_map() -> dict[datetime.date, bool]:
     m4_map: dict[datetime.date, bool] = {}
     try:
@@ -148,10 +150,15 @@ def build_topix_m4_map() -> dict[datetime.date, bool]:
             if idx < 25:
                 m4_map[dt.date()] = False
             else:
-                m4_map[dt.date()] = bool((float(cl.iloc[idx]) > float(m5.iloc[idx])) and (float(m5.iloc[idx]) > float(m25.iloc[idx])) and (float(cl.iloc[idx]) < float(bb15.iloc[idx])))
+                m4_map[dt.date()] = bool(
+                    (float(cl.iloc[idx]) > float(m5.iloc[idx]))
+                    and (float(m5.iloc[idx]) > float(m25.iloc[idx]))
+                    and (float(cl.iloc[idx]) < float(bb15.iloc[idx]))
+                )
     except Exception:
         pass
     return m4_map
+
 
 def get_prime_tickers() -> dict[str, tuple[str, str]]:
     try:
@@ -160,7 +167,11 @@ def get_prime_tickers() -> dict[str, tuple[str, str]]:
         res.encoding = res.apparent_encoding
         soup = BeautifulSoup(res.text, "html.parser")
         xls_url = next(
-            (a["href"] if a["href"].startswith("http") else JPX_BASE + a["href"] for a in soup.find_all("a", href=True) if "data_j" in a["href"] and a["href"].endswith((".xls", ".xlsx"))),
+            (
+                a["href"] if a["href"].startswith("http") else JPX_BASE + a["href"]
+                for a in soup.find_all("a", href=True)
+                if "data_j" in a["href"] and a["href"].endswith((".xls", ".xlsx"))
+            ),
             f"{JPX_BASE}/markets/statistics-equities/misc/tvdivq0000001vg2-att/data_j.xls",
         )
         df = pd.read_excel(io.BytesIO(requests.get(xls_url, headers=HEADERS, timeout=25).content))
@@ -180,13 +191,21 @@ def get_prime_tickers() -> dict[str, tuple[str, str]]:
     except Exception:
         return {}
 
+
 def fetch_intraday_data(codes: list[str]) -> dict[str, pd.DataFrame]:
     intraday_map: dict[str, pd.DataFrame] = {}
     chunk_size = BT_CONFIG["INTRADAY_CHUNK"]
     for i in range(0, len(codes), chunk_size):
         chunk = codes[i : i + chunk_size]
         try:
-            data = yf.download(chunk, period=BT_CONFIG["INTRADAY_PERIOD"], interval=BT_CONFIG["INTRADAY_INTERVAL"], group_by="ticker", threads=True, progress=False)
+            data = yf.download(
+                chunk,
+                period=BT_CONFIG["INTRADAY_PERIOD"],
+                interval=BT_CONFIG["INTRADAY_INTERVAL"],
+                group_by="ticker",
+                threads=True,
+                progress=False,
+            )
             if data is None or data.empty:
                 continue
             is_multi = isinstance(data.columns, pd.MultiIndex)
@@ -194,7 +213,11 @@ def fetch_intraday_data(codes: list[str]) -> dict[str, pd.DataFrame]:
                 try:
                     df_m = normalize_ohlcv_df(data[code] if is_multi else data)
                     if df_m is not None and not df_m.empty:
-                        df_m.index = df_m.index.tz_localize("UTC").tz_convert("Asia/Tokyo") if df_m.index.tz is None else df_m.index.tz_convert("Asia/Tokyo")
+                        df_m.index = (
+                            df_m.index.tz_localize("UTC").tz_convert("Asia/Tokyo")
+                            if df_m.index.tz is None
+                            else df_m.index.tz_convert("Asia/Tokyo")
+                        )
                         intraday_map[code] = df_m
                 except Exception:
                     continue
@@ -202,9 +225,8 @@ def fetch_intraday_data(codes: list[str]) -> dict[str, pd.DataFrame]:
             continue
         time.sleep(0.5)
     return intraday_map
-
 # ==============================================================================
-# backtest_exit_breakdown.py [Part 3 / 6]
+# backtest_exit_breakdown.py [Part 3 / 7]
 # 約定・出口シミュレーション（詳細な決済理由ラベル付き）
 # ==============================================================================
 def get_sector_vol_multipliers(sec_atr_pct: float, adj_tp: bool) -> tuple[float, float]:
@@ -215,6 +237,7 @@ def get_sector_vol_multipliers(sec_atr_pct: float, adj_tp: bool) -> tuple[float,
     if sec_atr_pct > 2.8:
         return 1.042, 1.032
     return 1.030, 1.025
+
 
 def simulate_trade_outcome_intraday(
     df_daily: pd.DataFrame,
@@ -357,10 +380,9 @@ def simulate_trade_outcome_intraday(
         "ret_pct": ret_pct,
         "exit_reason": exit_reason,
     }
-
 # ==============================================================================
-# backtest_exit_breakdown.py [Part 4 / 6]
-# 5戦略シグナル抽出
+# backtest_exit_breakdown.py [Part 4 / 7]
+# 5戦略シグナル抽出（前半：指標計算〜市場集計）
 # ==============================================================================
 def extract_raw_candidates(
     code: str,
@@ -442,7 +464,10 @@ def extract_raw_candidates(
             sector_atr_list_by_date.setdefault((d_key, sector), []).append(float(atr14_pct.iloc[i]))
         vol_ratio = v_now / v_20 if v_20 > 0 else 0.0
         vol_ratios_by_date.setdefault(d_key.date(), []).append(vol_ratio)
-
+# ==============================================================================
+# backtest_exit_breakdown.py [Part 5 / 7]
+# 5戦略シグナル抽出（後半：各戦略エントリー判定）
+# ==============================================================================
         is_rpo = (c_now < m5 < m25 < m75) and (m5 < m5_prev) and (m25 < m25_prev) and (m75 < m75_prev)
         kairi_25 = ((c_now - m25) / m25) * 100
         ma25_slope = ((m25 - m25_prev) / m25_prev) * 100
@@ -459,9 +484,13 @@ def extract_raw_candidates(
             pre_panic_by_date[d_key] = pre_panic_by_date.get(d_key, 0) + 1
 
         is_dsc_hit = (
-            dsc_vol_ok and is_rpo and l_now <= float(bb_lower.iloc[i])
-            and float(vol_spike_3d.iloc[i]) >= 1.8 and is_rebound
-            and ma25_slope <= -0.5 and kairi_25 <= -15.0
+            dsc_vol_ok
+            and is_rpo
+            and l_now <= float(bb_lower.iloc[i])
+            and float(vol_spike_3d.iloc[i]) >= 1.8
+            and is_rebound
+            and ma25_slope <= -0.5
+            and kairi_25 <= -15.0
         )
         if is_dsc_hit:
             dsc_count_by_date[d_key] = dsc_count_by_date.get(d_key, 0) + 1
@@ -471,7 +500,9 @@ def extract_raw_candidates(
 
         atr = float(atr14.iloc[i])
         limit_buy = round_to_tick(min(max(c_now - (atr * 0.35), c_now * 0.985), c_now * 0.994), mode="floor")
-        tp_limit, tp_direct, tp_dsc = round_to_tick(limit_buy * 1.03, mode="ceil"), round_to_tick(c_now * 1.03, mode="ceil"), round_to_tick(c_now * 1.07, mode="ceil")
+        tp_limit = round_to_tick(limit_buy * 1.03, mode="ceil")
+        tp_direct = round_to_tick(c_now * 1.03, mode="ceil")
+        tp_dsc = round_to_tick(c_now * 1.07, mode="ceil")
 
         sl_support = float(recent_low_3d.iloc[i]) * 0.997
         sl_direct = round_to_tick(max(min(max(sl_support, c_now - atr * 1.5), c_now * 0.982), c_now * 0.94), mode="floor")
@@ -490,19 +521,52 @@ def extract_raw_candidates(
         kairi_5 = ((c_now - m5) / m5) * 100 if m5 > 0 else 99.0
         kairi_5_prev = ((c_prev - m5_prev) / m5_prev) * 100 if m5_prev > 0 else 99.0
         no_overheat = (daily_gain < BT_CONFIG["MAX_DAILY_GAIN"]) and (kairi_5 < BT_CONFIG["MAX_KAIRI_5MA"])
-        r_now, r_prev = float(rsi.iloc[i]) if pd.notna(rsi.iloc[i]) else 50.0, float(rsi.iloc[i - 1]) if pd.notna(rsi.iloc[i - 1]) else 50.0
+        r_now = float(rsi.iloc[i]) if pd.notna(rsi.iloc[i]) else 50.0
+        r_prev = float(rsi.iloc[i - 1]) if pd.notna(rsi.iloc[i - 1]) else 50.0
         macd_now, macd_prev = float(macd.iloc[i]), float(macd.iloc[i - 1])
         had_recent_gc = (m5 > m25) and any(float(ma5.iloc[i - d]) <= float(ma25.iloc[i - d]) for d in range(1, 13))
 
-        if no_overheat and had_recent_gc and macd_now > 0 and macd_now >= macd_prev and l_now < m25 and c_now >= m25 and is_strong_bull_ma25 and is_rebound and float(ma25_slope_5d.iloc[i]) >= -0.1 and m25 > m75 and rr_limit >= BT_CONFIG["MIN_RR_LIMIT"]:
+        if (
+            no_overheat
+            and had_recent_gc
+            and macd_now > 0
+            and macd_now >= macd_prev
+            and l_now < m25
+            and c_now >= m25
+            and is_strong_bull_ma25
+            and is_rebound
+            and float(ma25_slope_5d.iloc[i]) >= -0.1
+            and m25 > m75
+            and rr_limit >= BT_CONFIG["MIN_RR_LIMIT"]
+        ):
             candidates.append(("ma25", "limit", limit_buy, sl_limit, rr_limit))
 
-        if c_now > m25 > m75 and m25 > m25_prev and m75 > m75_prev and r_now > 42.0 and c_now > o_now and c_now > c_prev and is_rebound and min(kairi_5, kairi_5_prev) <= -3.0 and rr_limit >= BT_CONFIG["MIN_RR_LIMIT"]:
+        if (
+            c_now > m25 > m75
+            and m25 > m25_prev
+            and m75 > m75_prev
+            and r_now > 42.0
+            and c_now > o_now
+            and c_now > c_prev
+            and is_rebound
+            and min(kairi_5, kairi_5_prev) <= -3.0
+            and rr_limit >= BT_CONFIG["MIN_RR_LIMIT"]
+        ):
             candidates.append(("ma5", "limit", limit_buy, sl_limit, rr_limit))
 
         h30 = float(high_30d.iloc[i])
         drop_from_30d = ((c_now - h30) / h30) * 100 if h30 > 0 else -99.0
-        if no_overheat and m75 > m75_prev and m25 > m75 and r_prev <= 42.0 and r_now > r_prev and drop_from_30d >= BT_CONFIG["MAX_DROP_30D_HIGH"] and c_now > o_now and is_rebound and rr_direct >= BT_CONFIG["MIN_RR_DIRECT"]:
+        if (
+            no_overheat
+            and m75 > m75_prev
+            and m25 > m75
+            and r_prev <= 42.0
+            and r_now > r_prev
+            and drop_from_30d >= BT_CONFIG["MAX_DROP_30D_HIGH"]
+            and c_now > o_now
+            and is_rebound
+            and rr_direct >= BT_CONFIG["MIN_RR_DIRECT"]
+        ):
             candidates.append(("rsi", "direct", c_now, sl_direct, rr_direct))
 
         h60 = float(high_60d.iloc[i])
@@ -520,21 +584,43 @@ def extract_raw_candidates(
         rr_sq = (tp_sq - stop_buy_sq) / max(stop_buy_sq - sl_sq, 0.01)
         dist_break = ((stop_buy_sq - c_now) / c_now) * 100
 
-        if pd.notna(bw_q20) and (-50.0 <= drop_60d <= -15.0) and (bw_now <= bw_q20) and (contraction <= 0.55) and (-3.0 <= kairi_25 <= 3.0) and (float(ma25_slope_5d.iloc[i]) >= -1.5) and (vol_dry <= 0.40) and (macd_now > float(macd_sig.iloc[i])) and (0.2 <= dist_break <= 3.5) and (rr_sq >= BT_CONFIG["MIN_RR_SQUEEZE"]):
+        if (
+            pd.notna(bw_q20)
+            and (-50.0 <= drop_60d <= -15.0)
+            and (bw_now <= bw_q20)
+            and (contraction <= 0.55)
+            and (-3.0 <= kairi_25 <= 3.0)
+            and (float(ma25_slope_5d.iloc[i]) >= -1.5)
+            and (vol_dry <= 0.40)
+            and (macd_now > float(macd_sig.iloc[i]))
+            and (0.2 <= dist_break <= 3.5)
+            and (rr_sq >= BT_CONFIG["MIN_RR_SQUEEZE"])
+        ):
             candidates.append(("squeeze", "stop", stop_buy_sq, sl_sq, rr_sq))
 
         for st_key, mode, lb, sl_p, rr_val in candidates:
-            raw_signals.append({
-                "ticker": code, "code": short_code, "name": name, "sector": sector,
-                "strategy": st_key, "signal_date": d_key, "sig_idx": i,
-                "mode": mode, "c_now": c_now, "limit_buy": lb,
-                "sl": sl_p, "rr": rr_val, "vol_ratio": vol_ratio,
-            })
+            raw_signals.append(
+                {
+                    "ticker": code,
+                    "code": short_code,
+                    "name": name,
+                    "sector": sector,
+                    "strategy": st_key,
+                    "signal_date": d_key,
+                    "sig_idx": i,
+                    "mode": mode,
+                    "c_now": c_now,
+                    "limit_buy": lb,
+                    "sl": sl_p,
+                    "rr": rr_val,
+                    "vol_ratio": vol_ratio,
+                }
+            )
 
     return raw_signals
 # ==============================================================================
-# backtest_exit_breakdown.py [Part 5 / 6]
-# ポートフォリオシミュレーション実行＆出口理由別集計関数
+# backtest_exit_breakdown.py [Part 6 / 7]
+# ポートフォリオシミュレーション＆合算月別・戦略別サマリー出力
 # ==============================================================================
 def run_portfolio_and_get_trades(
     all_signals: list[dict[str, Any]],
@@ -617,98 +703,209 @@ def run_portfolio_and_get_trades(
 
     return executed_trades
 
-def print_exit_breakdown(title: str, trades: list[dict[str, Any]]) -> None:
-    print(f"\n==================== {title}（全{len(trades)}回） ====================")
+
+def calc_pf_and_metrics(trades: list[dict[str, Any]]) -> dict[str, Any]:
+    n = len(trades)
+    if n == 0:
+        return {
+            "count": 0,
+            "wins": 0,
+            "losses": 0,
+            "win_rate": 0.0,
+            "gross_profit": 0.0,
+            "gross_loss": 0.0,
+            "net_pnl": 0.0,
+            "pf": 0.0,
+            "avg_ret": 0.0,
+        }
+    wins = [t for t in trades if t["gross_pnl"] > 0]
+    losses = [t for t in trades if t["gross_pnl"] <= 0]
+    gp = sum(t["gross_pnl"] for t in wins)
+    gl = abs(sum(t["gross_pnl"] for t in losses))
+    net_pnl = gp - gl
+    pf = (gp / gl) if gl > 0 else (99.99 if gp > 0 else 0.0)
+    return {
+        "count": n,
+        "wins": len(wins),
+        "losses": len(losses),
+        "win_rate": (len(wins) / n) * 100.0,
+        "gross_profit": gp,
+        "gross_loss": gl,
+        "net_pnl": net_pnl,
+        "pf": pf,
+        "avg_ret": sum(t["ret_pct"] for t in trades) / n,
+    }
+
+
+def print_monthly_and_strategy_report(trades: list[dict[str, Any]]) -> None:
     if not trades:
-        print("データなし")
+        print("約定トレードが0件でした。")
         return
 
-    reasons = ("固定指値利確", "追従利確", "建値ガード", "5日撤退", "10日期限", "損切り(逆指値)")
-    for r in reasons:
-        sub = [t for t in trades if t["exit_reason"] == r]
-        if not sub:
-            continue
-        cnt = len(sub)
-        pct_of_all = (cnt / len(trades)) * 100.0
-        avg_ret = float(np.mean([t["ret_pct"] for t in sub]))
-        win_cnt = sum(1 for t in sub if t["ret_pct"] > 0)
-        tot_pnl = sum(t["gross_pnl"] for t in sub) / 10000.0
+    all_months = sorted({t["exit_date"].strftime("%Y-%m") for t in trades})
+
+    print("\n" + "=" * 100)
+    print("■ 【全戦略合算】月別推移（取引数・勝率・総利益・総損失・純損益・月間PF・累計資産）")
+    print("=" * 100)
+    header = (
+        f"  {'年月':<8} | {'回数':>4} | {'勝率':>6} | {'総利益':>9} | {'総損失':>9} | "
+        f"{'月間損益':>9} | {'月間PF':>6} | {'累計資産(税前)':>12}"
+    )
+    print(header)
+    print("  " + "-" * (len(header) + 6))
+
+    cum_equity = float(BT_CONFIG["INITIAL_CAPITAL"])
+    for ym in all_months:
+        m_trades = [t for t in trades if t["exit_date"].strftime("%Y-%m") == ym]
+        m = calc_pf_and_metrics(m_trades)
+        cum_equity += m["net_pnl"]
+        pf_str = "  INF " if m["gross_loss"] == 0 and m["gross_profit"] > 0 else f"{m['pf']:>6.2f}"
         print(
-            f"  ・{r:<10}: {cnt:>3}回 ({pct_of_all:>4.1f}%) | "
-            f"内プラス {win_cnt:>2}回 | 平均損益 {avg_ret:>+6.2f}% | 合計 {tot_pnl:>+7.1f}万円"
+            f"  {ym:<8} | {m['count']:>3}回 | {m['win_rate']:>5.1f}% | "
+            f"{m['gross_profit']/10000:>+8.1f}万 | {-m['gross_loss']/10000:>+8.1f}万 | "
+            f"{m['net_pnl']/10000:>+8.1f}万 | {pf_str} | {cum_equity/10000:>10.1f}万円"
+        )
+
+    tot = calc_pf_and_metrics(trades)
+    print("  " + "-" * (len(header) + 6))
+    print(
+        f"  {'全期間合計':<7} | {tot['count']:>3}回 | {tot['win_rate']:>5.1f}% | "
+        f"{tot['gross_profit']/10000:>+8.1f}万 | {-tot['gross_loss']/10000:>+8.1f}万 | "
+        f"{tot['net_pnl']/10000:>+8.1f}万 | {tot['pf']:>6.2f} | {cum_equity/10000:>10.1f}万円"
+    )
+
+    print("\n" + "=" * 100)
+    print("■ 【戦略別（1〜5位）全期間サマリー】")
+    print("=" * 100)
+    s_header = (
+        f"  {'戦略名':<24} | {'回数':>4} | {'勝敗':>7} | {'勝率':>6} | "
+        f"{'総利益':>9} | {'総損失':>9} | {'純損益':>9} | {'PF':>6} | {'平均損益率':>8}"
+    )
+    print(s_header)
+    print("  " + "-" * (len(s_header) + 6))
+
+    for k in KEYS_5:
+        st_trades = [t for t in trades if t["strategy"] == k]
+        m = calc_pf_and_metrics(st_trades)
+        wl_str = f"{m['wins']}勝{m['losses']}敗"
+        pf_str = "  INF " if m["gross_loss"] == 0 and m["gross_profit"] > 0 else f"{m['pf']:>6.2f}"
+        print(
+            f"  {STRATEGY_LABELS_5[k]:<24} | {m['count']:>3}回 | {wl_str:>7} | {m['win_rate']:>5.1f}% | "
+            f"{m['gross_profit']/10000:>+8.1f}万 | {-m['gross_loss']/10000:>+8.1f}万 | "
+            f"{m['net_pnl']/10000:>+8.1f}万 | {pf_str} | {m['avg_ret']:>+7.2f}%"
         )
 # ==============================================================================
-# backtest_exit_breakdown.py [Part 6 / 6]
-# メイン実行（ポートフォリオ全体 ＆ 4位RSI押し目単体の出口内訳出力）
+# backtest_exit_breakdown.py [Part 7 / 7]
+# 戦略別の月別詳細テーブル＆メイン実行処理
 # ==============================================================================
+def print_per_strategy_monthly(trades: list[dict[str, Any]]) -> None:
+    all_months = sorted({t["exit_date"].strftime("%Y-%m") for t in trades})
+
+    for k in KEYS_5:
+        st_trades = [t for t in trades if t["strategy"] == k]
+        print("\n" + "=" * 92)
+        print(f"■ 【{STRATEGY_LABELS_5[k]}】月別推移（全{len(st_trades)}回）")
+        print("=" * 92)
+        if not st_trades:
+            print("  ・約定なし")
+            continue
+
+        header = (
+            f"  {'年月':<8} | {'回数':>4} | {'勝率':>6} | {'総利益':>8} | "
+            f"{'総損失':>8} | {'月間損益':>8} | {'月間PF':>6} | {'累計損益':>9}"
+        )
+        print(header)
+        print("  " + "-" * (len(header) + 6))
+
+        cum_pnl = 0.0
+        for ym in all_months:
+            m_trades = [t for t in st_trades if t["exit_date"].strftime("%Y-%m") == ym]
+            if not m_trades:
+                continue
+            m = calc_pf_and_metrics(m_trades)
+            cum_pnl += m["net_pnl"]
+            pf_str = "  INF " if m["gross_loss"] == 0 and m["gross_profit"] > 0 else f"{m['pf']:>6.2f}"
+            print(
+                f"  {ym:<8} | {m['count']:>3}回 | {m['win_rate']:>5.1f}% | "
+                f"{m['gross_profit']/10000:>+7.1f}万 | {-m['gross_loss']/10000:>+7.1f}万 | "
+                f"{m['net_pnl']/10000:>+7.1f}万 | {pf_str} | {cum_pnl/10000:>+8.1f}万"
+            )
+
+
 def main() -> None:
-    print("[1H (730d)] TOPIX連動マップ・東証プライム銘柄を取得中...")
-    topix_m4_map = build_topix_m4_map()
+    t0 = time.time()
+    print(f"[{BT_CONFIG['INTRADAY_INTERVAL']} ({BT_CONFIG['INTRADAY_PERIOD']})] TOPIX連動マップ・東証プライム銘柄を取得中...")
+    m4_map = build_topix_m4_map()
     tickers = get_prime_tickers()
     if not tickers:
+        print("銘柄取得に失敗しました。")
         return
 
     codes = list(tickers.keys())
-    daily_map: dict[str, pd.DataFrame] = {}
     print(f"日足データ取得中（全{len(codes)}銘柄）...")
-    for i in range(0, len(codes), BT_CONFIG["CHUNK_SIZE"]):
-        chunk = codes[i : i + BT_CONFIG["CHUNK_SIZE"]]
+    daily_map: dict[str, pd.DataFrame] = {}
+    chunk_size = BT_CONFIG["CHUNK_SIZE"]
+    for i in range(0, len(codes), chunk_size):
+        chunk = codes[i : i + chunk_size]
         try:
             data = yf.download(chunk, period=BT_CONFIG["DAILY_PERIOD"], group_by="ticker", threads=True, progress=False)
             if data is None or data.empty:
                 continue
             is_multi = isinstance(data.columns, pd.MultiIndex)
             for code in chunk:
-                try:
-                    df_d = normalize_ohlcv_df(data[code] if is_multi else data)
-                    if df_d is not None and len(df_d) >= 100:
-                        daily_map[code] = df_d
-                except Exception:
-                    continue
+                df_d = normalize_ohlcv_df(data[code] if is_multi else data)
+                if df_d is not None and len(df_d) >= 100:
+                    daily_map[code] = df_d
         except Exception:
             continue
-        time.sleep(0.5)
 
-    cutoff_date = (datetime.datetime.now() - datetime.timedelta(days=BT_CONFIG["LOOKBACK_DAYS"])).date()
+    cutoff_date = (datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=9))) - datetime.timedelta(days=BT_CONFIG["LOOKBACK_DAYS"])).date()
     universe_count_by_date: dict[Any, int] = {}
     pre_panic_by_date: dict[Any, int] = {}
     dsc_count_by_date: dict[Any, int] = {}
     sector_atr_list_by_date: dict[tuple[Any, str], list[float]] = {}
     vol_ratios_by_date: dict[Any, list[float]] = {}
-    raw_candidates: list[dict[str, Any]] = []
+    raw_cands: list[dict[str, Any]] = []
 
     for code, df_d in daily_map.items():
         name, sector = tickers[code]
-        raw_candidates.extend(extract_raw_candidates(
-            code, name, sector, df_d, universe_count_by_date, pre_panic_by_date,
-            dsc_count_by_date, sector_atr_list_by_date, vol_ratios_by_date, cutoff_date,
-        ))
+        raw_cands.extend(
+            extract_raw_candidates(
+                code, name, sector, df_d,
+                universe_count_by_date, pre_panic_by_date, dsc_count_by_date,
+                sector_atr_list_by_date, vol_ratios_by_date, cutoff_date,
+            )
+        )
 
-    sector_atr_map = {k: float(np.mean(v)) for k, v in sector_atr_list_by_date.items() if v}
-    hit_codes = sorted(list({s["ticker"] for s in raw_candidates}))
-    print(f"シグナル候補抽出完了: {len(raw_candidates)}件（対象 {len(hit_codes)}銘柄）→ 1時間足データ取得中...")
-    intraday_map = fetch_intraday_data(hit_codes)
+    target_codes = sorted({c["ticker"] for c in raw_cands})
+    print(f"シグナル候補抽出完了: {len(raw_cands)}件（対象 {len(target_codes)}銘柄）→ 1時間足データ取得中...")
+    intraday_map = fetch_intraday_data(target_codes)
+
+    sector_atr_avg_map = {k: float(np.mean(v)) for k, v in sector_atr_list_by_date.items() if v}
+    median_vr_map = {d: float(np.median(v)) for d, v in vol_ratios_by_date.items() if v}
 
     rng = np.random.default_rng(42)
-    sim_signals = [
-        {**s, **sim}
-        for s in raw_candidates
-        if (sim := simulate_trade_outcome_intraday(
-            daily_map[s["ticker"]], intraday_map.get(s["ticker"]),
-            s["sig_idx"], s["strategy"], s["mode"], s["c_now"], s["limit_buy"], s["sl"],
-            topix_m4_map.get(s["signal_date"].date(), False),
-            sector_atr_map.get((s["signal_date"], s["sector"]), 2.5), rng,
-        )) is not None
-    ]
+    resolved_signals: list[dict[str, Any]] = []
+    for c in raw_cands:
+        sig_dt = c["signal_date"]
+        use_m4 = m4_map.get(sig_dt.date(), False)
+        sec_atr = sector_atr_avg_map.get((sig_dt, c["sector"]), 2.5)
+        outcome = simulate_trade_outcome_intraday(
+            daily_map[c["ticker"]], intraday_map.get(c["ticker"]),
+            c["sig_idx"], c["strategy"], c["mode"], c["c_now"],
+            c["limit_buy"], c["sl"], use_m4, sec_atr, rng,
+        )
+        if outcome is not None:
+            resolved_signals.append({**c, **outcome})
 
-    median_vr_map = {dt: float(np.median(vrs)) for dt, vrs in vol_ratios_by_date.items() if vrs}
     trades = run_portfolio_and_get_trades(
-        sim_signals, universe_count_by_date, pre_panic_by_date, dsc_count_by_date, median_vr_map
+        resolved_signals, universe_count_by_date,
+        pre_panic_by_date, dsc_count_by_date, median_vr_map,
     )
+    print_monthly_and_strategy_report(trades)
+    print_per_strategy_monthly(trades)
+    print(f"\n完了（実行時間: {time.time() - t0:.1f}秒）")
 
-    print_exit_breakdown("ポートフォリオ全体（Plan3確定版）出口理由内訳", trades)
-    rsi_trades = [t for t in trades if t["strategy"] == "rsi"]
-    print_exit_breakdown("4位：RSI押し目(成行) 単体の出口理由内訳", rsi_trades)
 
 if __name__ == "__main__":
     main()
