@@ -84,7 +84,7 @@ BUDGET_CHANNEL_ID = os.environ.get("DISCORD_BUDGET_CHANNEL_ID", "").strip()
 POSITION_INPUT_CHANNEL_ID = os.environ.get("DISCORD_POSITION_CHANNEL_ID", "").strip()
 SCREEN_OUTPUT_CHANNEL_ID = os.environ.get("DISCORD_SCREEN_CHANNEL_ID", "").strip()
 POSITION_STATE_FILE = "positions.json"
-SKIP_HOLIDAY = os.environ.get("SKIP_HOLIDAY", "true").strip().lower() == "true"
+SKIP_HOLIDAY = os.environ.get("SKIP_HOLIDAY", "true").strip().lower() == "false"
 
 JST = datetime.timezone(datetime.timedelta(hours=9))
 HEADERS = {"User-Agent": "Mozilla/5.0"}
