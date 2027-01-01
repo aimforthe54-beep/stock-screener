@@ -1,6 +1,6 @@
 # ==============================================================================
-# screen.py [Part 1 / 11]
-# 日本株スイングスクリーニング（業種ボラ別TP最適化・約定始値ベース利確・本命＆予備表示版）
+# screen.py [Part 1 / 10]
+# インポート・フォント設定・CONFIG・定数定義
 # ==============================================================================
 import argparse
 from collections import Counter
@@ -83,7 +83,7 @@ BOT_TOKEN = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
 BUDGET_CHANNEL_ID = os.environ.get("DISCORD_BUDGET_CHANNEL_ID", "").strip()
 POSITION_INPUT_CHANNEL_ID = os.environ.get("DISCORD_POSITION_CHANNEL_ID", "").strip()
 POSITION_STATE_FILE = "positions.json"
-SKIP_HOLIDAY = os.environ.get("SKIP_HOLIDAY", "true").strip().lower() == "true"
+SKIP_HOLIDAY = os.environ.get("SKIP_HOLIDAY", "true").strip().lower() == "false"
 
 JST = datetime.timezone(datetime.timedelta(hours=9))
 HEADERS = {"User-Agent": "Mozilla/5.0"}
@@ -98,22 +98,26 @@ STRATEGY_FILL_RATE_LABEL = {
     "squeeze": "約28%",
 }
 # ==============================================================================
-# screen.py [Part 2 / 11]
+# screen.py [Part 2 / 10]
 # 東証カレンダー・営業日判定・Tick丸め
 # ==============================================================================
 def jst_now() -> datetime.datetime:
     return datetime.datetime.now(JST)
+
 
 def _nth_monday(year: int, month: int, n: int) -> datetime.date:
     first = datetime.date(year, month, 1)
     offset = (0 - first.weekday()) % 7
     return first + datetime.timedelta(days=offset + (n - 1) * 7)
 
+
 def _vernal_equinox_day(year: int) -> int:
     return int(20.8431 + 0.242194 * (year - 1980) - int((year - 1980) / 4))
 
+
 def _autumnal_equinox_day(year: int) -> int:
     return int(23.2488 + 0.242194 * (year - 1980) - int((year - 1980) / 4))
+
 
 def get_jp_holidays(year: int) -> set[datetime.date]:
     holidays: set[datetime.date] = set()
@@ -144,6 +148,7 @@ def get_jp_holidays(year: int) -> set[datetime.date]:
 
     return holidays
 
+
 def is_market_holiday(d: datetime.date) -> bool:
     if d.weekday() >= 5:
         return True
@@ -151,17 +156,20 @@ def is_market_holiday(d: datetime.date) -> bool:
         return True
     return d in get_jp_holidays(d.year)
 
+
 def get_latest_trading_day(base_date: datetime.date) -> datetime.date:
     cur = base_date
     while is_market_holiday(cur):
         cur -= datetime.timedelta(days=1)
     return cur
 
+
 def get_next_trading_day(base_date: datetime.date) -> datetime.date:
     cur = base_date + datetime.timedelta(days=1)
     while is_market_holiday(cur):
         cur += datetime.timedelta(days=1)
     return cur
+
 
 def get_nth_trading_day(start_td: datetime.date, n: int) -> datetime.date:
     cur = start_td
@@ -171,6 +179,7 @@ def get_nth_trading_day(start_td: datetime.date, n: int) -> datetime.date:
         if not is_market_holiday(cur):
             count += 1
     return cur
+
 
 def round_to_tick(price: float, mode: str = "nearest") -> float:
     if price <= 0:
@@ -195,10 +204,11 @@ def round_to_tick(price: float, mode: str = "nearest") -> float:
         rounded = round(ratio) * tick
     return round(rounded, 1)
 
+
 def fmt_price(price: float) -> str:
     return f"{price:,.1f}" if (price * 10) % 10 != 0 else f"{int(round(price)):,}"
 # ==============================================================================
-# screen.py [Part 3 / 11]
+# screen.py [Part 3 / 10]
 # Discord予算取得・重要指標イベント・地合い判定
 # ==============================================================================
 def parse_budget_text(text: str) -> int | None:
@@ -216,6 +226,7 @@ def parse_budget_text(text: str) -> int | None:
         val = int(m_num.group(1))
         return val if val >= 100_000 else None
     return None
+
 
 def fetch_budget_from_discord(default_budget: int) -> tuple[int, str]:
     if not BOT_TOKEN or not BUDGET_CHANNEL_ID:
@@ -235,6 +246,7 @@ def fetch_budget_from_discord(default_budget: int) -> tuple[int, str]:
         print(f"[Warn] Discord予算取得スキップ: {e}")
     return default_budget, "初期設定"
 
+
 def is_major_sq_week(target_date: datetime.date) -> bool:
     if target_date.month not in (3, 6, 9, 12):
         return False
@@ -243,8 +255,9 @@ def is_major_sq_week(target_date: datetime.date) -> bool:
     second_fri = 1 + days_to_fri + 7
     return (second_fri - 2) <= target_date.day <= second_fri
 
+
 def fetch_high_impact_events(target_date: datetime.date) -> tuple[list[str], bool]:
-    events: list[str] = []
+    events: list[str] = list()
     source_ok = False
     keywords = (
         "雇用統計", "非農業部門", "消費者物価", "CPI", "FOMC", "政策金利",
@@ -279,11 +292,12 @@ def fetch_high_impact_events(target_date: datetime.date) -> tuple[list[str], boo
             continue
     return events, source_ok
 
+
 def get_auto_market_regime(
     target_date: datetime.date,
     median_vol_ratio: float | None = None,
 ) -> dict[str, Any]:
-    reasons: list[str] = []
+    reasons: list[str] = list()
     max_slots = CONFIG["MAX_POSITIONS"]
     m, d = target_date.month, target_date.day
 
@@ -317,8 +331,8 @@ def get_auto_market_regime(
         return {"is_restricted": False, "max_slots": max_slots, "reason": "通常運転モード", "calendar_ok": cal_ok}
     return {"is_restricted": True, "max_slots": max_slots, "reason": f"防御モード({' / '.join(reasons)})", "calendar_ok": cal_ok}
 # ==============================================================================
-# screen.py [Part 4 / 11]
-# OHLCVデータ正規化・日経平均＆TOPIX売り方針判定
+# screen.py [Part 4 / 10]
+# OHLCV正規化・指数判定・プライム銘柄取得
 # ==============================================================================
 def normalize_ohlcv_df(raw_df: pd.DataFrame) -> pd.DataFrame | None:
     if raw_df is None or raw_df.empty:
@@ -348,6 +362,7 @@ def normalize_ohlcv_df(raw_df: pd.DataFrame) -> pd.DataFrame | None:
     df["Volume"] = df["Volume"].fillna(0.0)
     return df if not df.empty else None
 
+
 def extract_ticker_df(data: pd.DataFrame, code: str, chunk_len: int) -> pd.DataFrame | None:
     if data is None or data.empty:
         return None
@@ -369,6 +384,7 @@ def extract_ticker_df(data: pd.DataFrame, code: str, chunk_len: int) -> pd.DataF
     except Exception:
         return None
 
+
 def get_nikkei_status() -> tuple[str, float, bool]:
     try:
         raw = yf.download("^N225", period="3mo", progress=False)
@@ -383,6 +399,7 @@ def get_nikkei_status() -> tuple[str, float, bool]:
         return f"日経平均: **{now:,.0f}円** (25MA比: {kairi:+.2f}% / {status})", kairi, True
     except Exception:
         return "日経平均: 取得エラー", 0.0, False
+
 
 def get_topix_exit_regime() -> tuple[bool, str, bool]:
     try:
@@ -415,10 +432,7 @@ def get_topix_exit_regime() -> tuple[bool, str, bool]:
     except Exception:
         return False, "売り方針: 固定利確 [TOPIX取得エラー]", False
 
-# ==============================================================================
-# screen.py [Part 5 / 11]
-# 東証プライム銘柄(日本語業種名)・Yahoo信用残取得
-# ==============================================================================
+
 def get_prime_tickers() -> dict[str, tuple[str, str]]:
     cache_path = "prime_tickers_cache.csv"
     url = f"{JPX_BASE}/markets/statistics-equities/misc/01.html"
@@ -469,7 +483,10 @@ def get_prime_tickers() -> dict[str, tuple[str, str]]:
         return {str(r["ticker"]): (str(r["name"]), str(r["sector"])) for _, r in cdf.iterrows()}
 
     return {}
-
+# ==============================================================================
+# screen.py [Part 5 / 10]
+# Yahoo信用残・次回決算日・権利落ち配当情報取得
+# ==============================================================================
 def fetch_yahoo_margin_for_ticker(ticker_code: str) -> tuple[float | None, float | None, float | None]:
     url = "https://" + "finance.yahoo.co" + f".jp/quote/{ticker_code}"
     headers = {
@@ -498,10 +515,7 @@ def fetch_yahoo_margin_for_ticker(ticker_code: str) -> tuple[float | None, float
     except Exception:
         return None, None, None
 
-# ==============================================================================
-# screen.py [Part 6 / 11]
-# 次回決算日・次回権利落ち日＆1株予想配当額・獲得済み配当額取得関数
-# ==============================================================================
+
 def fetch_next_earnings_date(ticker_code: str) -> datetime.date | None:
     try:
         t = yf.Ticker(ticker_code)
@@ -527,6 +541,7 @@ def fetch_next_earnings_date(ticker_code: str) -> datetime.date | None:
     except Exception:
         pass
     return None
+
 
 def fetch_dividend_info(ticker_code: str) -> tuple[datetime.date | None, float | None]:
     ex_date: datetime.date | None = None
@@ -564,6 +579,7 @@ def fetch_dividend_info(ticker_code: str) -> tuple[datetime.date | None, float |
         pass
     return ex_date, div_val
 
+
 def fetch_earned_dividend_between(ticker_code: str, buy_date: datetime.date, ref_date: datetime.date) -> float:
     try:
         t = yf.Ticker(ticker_code)
@@ -582,10 +598,9 @@ def fetch_earned_dividend_between(ticker_code: str, buy_date: datetime.date, ref
     except Exception:
         pass
     return 0.0
-
 # ==============================================================================
-# screen.py [Part 7 / 11]
-# 全指標計算・業種ボラ別TP/M4トリガー計算関数
+# screen.py [Part 6 / 10]
+# 業種ボラ倍率・テクニカル指標計算
 # ==============================================================================
 def get_sector_vol_multipliers(sec_atr_pct: float) -> tuple[float, float, str]:
     if sec_atr_pct < 2.2:
@@ -593,6 +608,7 @@ def get_sector_vol_multipliers(sec_atr_pct: float) -> tuple[float, float, str]:
     if sec_atr_pct > 2.8:
         return 1.042, 1.032, "高ボラ"
     return 1.030, 1.025, "中ボラ"
+
 
 def calc_indicators(df: pd.DataFrame) -> dict[str, Any] | None:
     if len(df) < 85:
@@ -604,7 +620,13 @@ def calc_indicators(df: pd.DataFrame) -> dict[str, Any] | None:
     if c_now <= 0 or c_prev <= 0:
         return None
 
-    ma5, ma20, ma25, ma75, std20 = close.rolling(5).mean(), close.rolling(20).mean(), close.rolling(25).mean(), close.rolling(75).mean(), close.rolling(20).std()
+    ma5, ma20, ma25, ma75, std20 = (
+        close.rolling(5).mean(),
+        close.rolling(20).mean(),
+        close.rolling(25).mean(),
+        close.rolling(75).mean(),
+        close.rolling(20).std(),
+    )
     m5, m5_prev = float(ma5.iloc[-1]), float(ma5.iloc[-2])
     m25, m25_prev, m25_5d_ago = float(ma25.iloc[-1]), float(ma25.iloc[-2]), float(ma25.iloc[-6])
     m75, m75_prev = float(ma75.iloc[-1]), float(ma75.iloc[-2])
@@ -702,20 +724,22 @@ def calc_indicators(df: pd.DataFrame) -> dict[str, Any] | None:
         "stop_buy_squeeze": stop_buy_sq, "sl_squeeze": sl_sq, "tp_squeeze": tp_sq,
         "dist_to_break_pct": dist_break,
     }
+
 # ==============================================================================
-# screen.py [Part 8 / 11]
-# 決算日除外・権利落ち配当情報付与・信用買残フィルター・CSV保存・Discord送信
+# screen.py [Part 7 / 10]
+# 決算7営業日除外・権利落ち配当情報・信用買残フィルター・CSV保存・Discord送信
 # ==============================================================================
 def filter_out_upcoming_earnings(
     hits: list[dict[str, Any]],
     next_td: datetime.date,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
-    warn_days = CONFIG["EXCLUDE_EARNINGS_DAYS"]
+    warn_bdays = CONFIG["EXCLUDE_EARNINGS_DAYS"]
     if not hits:
-        return [], [], 0
+        return list(), list(), 0
 
-    passed: list[dict[str, Any]] = []
-    excluded: list[dict[str, Any]] = []
+    limit_td = get_nth_trading_day(next_td, warn_bdays + 1) if warn_bdays > 0 else next_td
+    passed: list[dict[str, Any]] = list()
+    excluded: list[dict[str, Any]] = list()
     ok_cnt = 0
 
     with ThreadPoolExecutor(max_workers=4) as ex:
@@ -724,13 +748,13 @@ def filter_out_upcoming_earnings(
             ed = fut.result()
             if ed is not None:
                 ok_cnt += 1
-                diff_days = (ed - next_td).days
-                if warn_days > 0 and 0 <= diff_days <= warn_days:
+                if warn_bdays > 0 and next_td <= ed <= limit_td:
                     excluded.append({**h, "earnings_date": f"{ed.month}/{ed.day}"})
                     continue
             passed.append(h)
 
     return passed, excluded, ok_cnt
+
 
 def attach_upcoming_dividend_info(
     hits: list[dict[str, Any]],
@@ -738,8 +762,8 @@ def attach_upcoming_dividend_info(
     day10_td: datetime.date,
 ) -> list[dict[str, Any]]:
     if not hits:
-        return []
-    out: list[dict[str, Any]] = []
+        return list()
+    out: list[dict[str, Any]] = list()
     with ThreadPoolExecutor(max_workers=4) as ex:
         fut_map = {ex.submit(fetch_dividend_info, h["ticker"]): h for h in hits}
         for fut, h in fut_map.items():
@@ -757,15 +781,16 @@ def attach_upcoming_dividend_info(
             out.append({**h, "ex_div_text": ex_txt, "ex_div_table_str": ex_tbl})
     return out
 
+
 def apply_margin_filter(
     hits: list[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
     if not hits:
-        return [], [], 0
+        return list(), list(), 0
 
     max_dtc = CONFIG["MAX_DAYS_TO_COVER"]
-    passed: list[dict[str, Any]] = []
-    excluded: list[dict[str, Any]] = []
+    passed: list[dict[str, Any]] = list()
+    excluded: list[dict[str, Any]] = list()
     ok_cnt = 0
 
     with ThreadPoolExecutor(max_workers=4) as ex:
@@ -782,6 +807,7 @@ def apply_margin_filter(
             passed.append({**h, "days_to_cover": dtc})
 
     return passed, excluded, ok_cnt
+
 
 def save_log_csv(date_str: str, hits: list[dict[str, Any]]) -> None:
     if not hits:
@@ -800,6 +826,7 @@ def save_log_csv(date_str: str, hits: list[dict[str, Any]]) -> None:
                 fmt_price(h["sl_price"]), f"{h['rr']:.2f}", f"{h['vol_today_ratio']:.2f}", dtc_s,
             ])
 
+
 def send_discord(lines: list[str]) -> None:
     if not WEBHOOK_URL:
         print("\n".join(lines))
@@ -816,9 +843,10 @@ def send_discord(lines: list[str]) -> None:
             buf = f"{buf}\n{line}" if buf else line
     if buf:
         requests.post(WEBHOOK_URL, json={"content": buf}, timeout=15)
+
 # ==============================================================================
-# screen.py [Part 9 / 11]
-# 優先発注表（約定始値ベース利確表記・本命＋9:01失効時予備候補）＆トレードガイド
+# screen.py [Part 8 / 10]
+# 優先発注表画像生成・トレードガイド文生成
 # ==============================================================================
 def send_priority_table_image(
     final_hits: list[dict[str, Any]],
@@ -840,7 +868,7 @@ def send_priority_table_image(
         "区分", "コード", "銘柄名", "戦略(約定目安)", "現在値",
         "単元/消化", "朝の買い注文", "損切り", "利確/追従目標", "権利落ち(配当)"
     ]
-    rows: list[list[str]] = []
+    rows: list[list[str]] = list()
 
     for idx, it in enumerate(target_items):
         role_lbl = f"★本命{idx + 1}" if idx < remaining_slots else f"予備{idx - remaining_slots + 1}\n(9:01差替)"
@@ -949,6 +977,7 @@ def send_priority_table_image(
         res = requests.post(TABLE_WEBHOOK_URL, data={"content": caption}, files={"file": (out_path, f, "image/png")}, timeout=25)
         res.raise_for_status()
 
+
 def build_trade_guide(it: dict[str, Any], day5_td: datetime.date, day10_td: datetime.date, is_m4_mode: bool) -> str:
     st = it["strategy_key"]
     ep = it["entry_price"]
@@ -970,7 +999,9 @@ def build_trade_guide(it: dict[str, Any], day5_td: datetime.date, day10_td: date
         buy_txt = f"寄付指値 **{fmt_price(it['max_gap_open'])}円**"
 
     if st == "dsc":
-        sl_txt = f"損切 **{fmt_price(it['sl_price'])}円** (終値比{sl_pct:.1f}%)｜🛡️**約定始値 +3.0%** 到達→逆指値 **約定始値 +0.2%** へ引上"
+        be_trig = CONFIG["DSC_BE_TRIGGER_PCT"]
+        be_lock = CONFIG["DSC_BE_LOCK_PCT"]
+        sl_txt = f"損切 **{fmt_price(it['sl_price'])}円** (終値比{sl_pct:.1f}%)｜🛡️**約定始値 +{be_trig:.1f}%** 到達→逆指値 **約定始値 +{be_lock:.1f}%** へ引上"
     elif it["order_type"] == "direct":
         sl_txt = f"損切 **{fmt_price(it['sl_price'])}円** (終値比{sl_pct:.1f}% / 始値-1.8%も目安)"
     else:
@@ -993,9 +1024,10 @@ def build_trade_guide(it: dict[str, Any], day5_td: datetime.date, day10_td: date
         else:
             exit_txt = f"{vol_tag}利確指値 **{fmt_price(it['tp_price'])}円** (+{tp_pct:.1f}%)｜最終 **{day10_str}** 引成 (RR 1:{it['rr']:.2f})"
     return f"　┗ 買い: {buy_txt} / {exit_txt} / {sl_txt}"
+
 # ==============================================================================
-# screen.py [Part 10 / 11]
-# 保有同期・確定終値診断・メイン前半（全銘柄データ取得まで）
+# screen.py [Part 9 / 10]
+# 保有銘柄同期（ma25判定・投稿時刻ベース約定日補正済み）・確定終値診断
 # ==============================================================================
 def _parse_shares_from_line(line_s: str, code: str, buy_price: float) -> int | None:
     m_kabu = re.search(r"(\d+)\s*株", line_s)
@@ -1023,12 +1055,13 @@ def _parse_shares_from_line(line_s: str, code: str, buy_price: float) -> int | N
                 return val
     return None
 
+
 def sync_and_diagnose_positions_at_close(
     tickers_map: dict[str, tuple[str, str]],
     b_td: datetime.date,
     m4_flag: bool,
 ) -> tuple[list[dict[str, Any]], list[str]]:
-    state: dict[str, Any] = {"last_message_id": None, "positions": []}
+    state: dict[str, Any] = {"last_message_id": None, "positions": list()}
     if os.path.exists(POSITION_STATE_FILE):
         try:
             with open(POSITION_STATE_FILE, "r", encoding="utf-8") as f:
@@ -1046,7 +1079,7 @@ def sync_and_diagnose_positions_at_close(
             res.raise_for_status()
             msgs = list(reversed(res.json()))
             last_id = state.get("last_message_id")
-            positions = state.get("positions", [])
+            positions = state.get("positions", list())
             started = last_id is None
             for msg in msgs:
                 mid = str(msg.get("id", ""))
@@ -1057,12 +1090,26 @@ def sync_and_diagnose_positions_at_close(
                 if msg.get("author", {}).get("bot"):
                     state["last_message_id"] = mid
                     continue
+
+                msg_buy_date = b_td
+                ts_raw = msg.get("timestamp", "")
+                if ts_raw:
+                    try:
+                        dt_jst = datetime.datetime.fromisoformat(ts_raw.replace("Z", "+00:00")).astimezone(JST)
+                        m_d = dt_jst.date()
+                        if is_market_holiday(m_d) or (dt_jst.hour > 15 or (dt_jst.hour == 15 and dt_jst.minute >= 30)):
+                            msg_buy_date = get_next_trading_day(m_d)
+                        else:
+                            msg_buy_date = m_d
+                    except Exception:
+                        pass
+
                 for line in msg.get("content", "").splitlines():
                     ls = line.strip()
                     if not ls:
                         continue
                     if any(w in ls for w in ("全売却", "全部売却", "リセット", "ノーポジ")):
-                        positions = []
+                        positions = list()
                         continue
                     m_sell = re.search(r"(\d{4})\D{0,10}(?:売|決済|利確|損切|手仕舞|撤退)", ls)
                     if m_sell:
@@ -1075,12 +1122,21 @@ def sync_and_diagnose_positions_at_close(
                         shares_add = _parse_shares_from_line(ls, c_add, price_add)
                         name, sec = tickers_map.get(f"{c_add}.T", ("", "その他"))
                         low_s = ls.lower()
-                        st_h = "dsc" if any(k in low_s for k in ("dsc", "セリクラ", "1位")) else ("squeeze" if any(k in low_s for k in ("保ち合い", "squeeze", "5位")) else ("ma5" if any(k in low_s for k in ("ma5", "5ma", "3位")) else "rsi"))
+                        if any(k in low_s for k in ("dsc", "セリクラ", "1位")):
+                            st_h = "dsc"
+                        elif any(k in low_s for k in ("ma25", "25ma", "2位")):
+                            st_h = "ma25"
+                        elif any(k in low_s for k in ("ma5", "5ma", "3位")):
+                            st_h = "ma5"
+                        elif any(k in low_s for k in ("保ち合い", "squeeze", "5位")):
+                            st_h = "squeeze"
+                        else:
+                            st_h = "rsi"
                         positions = [p for p in positions if str(p.get("code")) != c_add]
                         positions.append({
                             "code": c_add, "ticker": f"{c_add}.T", "name": name,
                             "sector": sec, "buy_price": price_add,
-                            "buy_date": b_td.isoformat(), "strategy": st_h,
+                            "buy_date": msg_buy_date.isoformat(), "strategy": st_h,
                             "shares": shares_add,
                         })
                 state["last_message_id"] = mid
@@ -1090,9 +1146,9 @@ def sync_and_diagnose_positions_at_close(
         except Exception as e:
             print(f"[Warn] 18:00保有同期スキップ: {e}")
 
-    held = state.get("positions", [])
+    held = state.get("positions", list())
     if not held:
-        return [], []
+        return list(), list()
 
     diag_lines = [f"\n💼 **保有銘柄の確定終値診断（現在 {len(held)}銘柄保有中）**"]
     for p in held:
@@ -1153,8 +1209,12 @@ def sync_and_diagnose_positions_at_close(
 
     return held, diag_lines
 
+# ==============================================================================
+# screen.py [Part 10A / 10]
+# メイン前半（全銘柄データ取得・5戦略抽出・フィルター処理まで）
+# ==============================================================================
 def main() -> None:
-    parser = argparse.ArgumentParser(description="日本株スイングスクリーニング（2・4位業種ボラ別TP最適化・完成版）")
+    parser = argparse.ArgumentParser(description="日本株スイングスクリーニング（確定版5戦略・業種ボラ別TP最適化）")
     parser.add_argument("--force", action="store_true", help="休場日でも強制実行する")
     args = parser.parse_args()
 
@@ -1181,8 +1241,8 @@ def main() -> None:
         return
 
     codes = list(tickers.keys())
-    analyzed: list[dict[str, Any]] = []
-    latest_bar_dates: list[datetime.date] = []
+    analyzed: list[dict[str, Any]] = list()
+    latest_bar_dates: list[datetime.date] = list()
     expected_latest_td = get_latest_trading_day(today_date if now_jst.hour >= 16 else today_date - datetime.timedelta(days=1))
 
     for i in range(0, len(codes), CONFIG["CHUNK_SIZE"]):
@@ -1202,10 +1262,6 @@ def main() -> None:
             print(f"[Warn] チャンク取得エラー: {e}")
         time.sleep(0.6)
 
-# ==============================================================================
-# screen.py [Part 11 / 11]
-# メイン後半（スクリーニング抽出・Discord送信・優先発注表画像出力）
-# ==============================================================================
     market_universe_count = len(analyzed)
     median_vol_ratio = float(np.median([x["vol_today_ratio"] for x in analyzed])) if analyzed else None
     regime = get_auto_market_regime(next_td, median_vol_ratio)
@@ -1214,7 +1270,7 @@ def main() -> None:
 
     sector_atr_groups: dict[str, list[float]] = {}
     for x in analyzed:
-        sector_atr_groups.setdefault(x["sector"], []).append(x["atr14_pct"])
+        sector_atr_groups.setdefault(x["sector"], list()).append(x["atr14_pct"])
     sector_atr_map: dict[str, float] = {sec: float(np.mean(vals)) for sec, vals in sector_atr_groups.items() if vals}
 
     held_positions, pos_diag_lines = sync_and_diagnose_positions_at_close(tickers, base_td, is_m4_mode)
@@ -1223,7 +1279,7 @@ def main() -> None:
 
     strategy_priority = {"dsc": 1, "ma25": 2, "ma5": 3, "rsi": 4, "squeeze": 5}
     market_dsc_count = 0
-    raw_hits: list[dict[str, Any]] = []
+    raw_hits: list[dict[str, Any]] = list()
     excluded_sectors = set(CONFIG.get("EXCLUDED_SECTORS_2TO5", ("食料品",)))
 
     for ind in analyzed:
@@ -1243,7 +1299,7 @@ def main() -> None:
         tp_limit_base = round_to_tick(ind["limit_buy"] * 1.030, mode="ceil")
         tp_direct_sec = round_to_tick(ind["close"] * tp_mult, mode="ceil")
 
-        cands: list[tuple[str, str, str, float, float, float, float, str]] = []
+        cands: list[tuple[str, str, str, float, float, float, float, str]] = list()
         if is_dsc_hit:
             cands.append(("dsc", "🔥1位:ディープセリクラ", "direct", ind["close"], ind["tp_dsc"], ind["sl_dsc"], 7.0, f"25MA乖離:{ind['kairi_25']:.1f}%"))
 
@@ -1284,7 +1340,11 @@ def main() -> None:
     final_hits.sort(key=lambda x: (strategy_priority[x["strategy_key"]], -x["vol_today_ratio"], -x["rr"]))
     save_log_csv(date_str, final_hits)
 
-    health_alerts: list[str] = []
+# ==============================================================================
+# screen.py [Part 10B / 10]
+# メイン後半（ヘルスチェック・Discordテキスト送信・優先発注表画像出力）
+# ==============================================================================
+    health_alerts: list[str] = list()
     mode_bar_date = Counter(latest_bar_dates).most_common(1)[0][0] if latest_bar_dates else None
     bar_date_str = f"{mode_bar_date.month}/{mode_bar_date.day}" if mode_bar_date else "不明"
     if not nikkei_ok or not topix_ok:
@@ -1299,7 +1359,7 @@ def main() -> None:
         health_alerts.append(f"Yahoo信用残の取得率が低下（{margin_ok_cnt}/{len(exdiv_passed)}件）")
 
     lines = [
-        f"📊 **日本株スイングスクリーニング（2・4位業種ボラ別TP最適化・完成版）** `{date_str}` → 翌営業日 `{next_str}` 向け",
+        f"📊 **日本株スイングスクリーニング（確定版5戦略・業種ボラ別TP最適化）** `{date_str}` → 翌営業日 `{next_str}` 向け",
         f"・{nikkei_msg}",
         f"・{topix_exit_msg}",
         f"・相場判定: **{regime['reason']}**（推奨同時保有上限: **{regime['max_slots']}銘柄** / 残り新規枠: **{remaining_slots}枠** / 予算: **{CONFIG['MAX_BUDGET']//10000:,}万円** [{budget_src}]）",
@@ -1319,7 +1379,7 @@ def main() -> None:
     elif is_pre_panic_crash:
         lines.append(f"\n⚠️ **暴落警戒モード**（全市場 {pre_panic_crash_pct:.2f}%）：2〜5位の新規エントリー見送り中")
     if excluded_earnings:
-        lines.append(f"🗓️ 決算直前除外（{CONFIG['EXCLUDE_EARNINGS_DAYS']}日以内）: " + ", ".join(f"{e['code']}{e['name']}({e['earnings_date']})" for e in excluded_earnings))
+        lines.append(f"🗓️ 決算直前除外（{CONFIG['EXCLUDE_EARNINGS_DAYS']}営業日以内）: " + ", ".join(f"{e['code']}{e['name']}({e['earnings_date']})" for e in excluded_earnings))
     if excluded_margin:
         lines.append(f"⚖️ 信用買残過多除外（{CONFIG['MAX_DAYS_TO_COVER']:.1f}日超）: " + ", ".join(f"{m['code']}{m['name']}({m['days_to_cover']:.1f}日)" for m in excluded_margin))
 
@@ -1355,5 +1415,7 @@ def main() -> None:
     except Exception as e:
         print(f"[Warn] 優先発注表画像の送信失敗: {e}")
 
+
 if __name__ == "__main__":
     main()
+
