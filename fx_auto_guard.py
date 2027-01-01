@@ -1,8 +1,9 @@
 # ==============================================================================
 # fx_auto_guard.py [Part 1 / 2]
-# FX自動緊急停止ガード V4.1（全角半角・大小文字正規化関数追加版）
+# FX自動緊急停止ガード V4.2（コラム記事誤検知除外・日時パース安全化版）
 # ==============================================================================
 import datetime
+from email.utils import parsedate_to_datetime
 import json
 import os
 import unicodedata
@@ -32,9 +33,12 @@ SHOCK_NEWS_KEYWORDS = (
     "FRB議長", "日銀総裁", "緊急会合", "臨時会合", "利上げ決定", "利下げ決定",
     "相互関税", "追加関税", "緊急関税",
 )
+COLUMN_EXCLUDE_WORDS = (
+    "コラム", "特集", "展望", "振り返", "なぜ", "歴史", "大国",
+    "検証", "解説", "インタビュー", "社説", "寄稿", "アフター", "見通し",
+)
 
 def normalize_cmd(text: str) -> str:
-    # 全角英数字・全角記号を半角に変換し、前後の空白除去＆小文字化
     return unicodedata.normalize("NFKC", text).strip().lower()
 
 def load_state() -> dict:
@@ -85,7 +89,10 @@ def extract_full_text(m: dict) -> str:
         for fld in emb.get("fields", []):
             parts.append(f"{fld.get('name', '')} {fld.get('value', '')}")
     return "\n".join(parts).strip()
-
+# ==============================================================================
+# fx_auto_guard.py [Part 2 / 2]
+# Discord監視・休場判定・指標＆RSS監視・メイン処理
+# ==============================================================================
 def check_discord_and_heartbeat(state: dict, now_utc: datetime.datetime) -> tuple[str | None, bool, float | None]:
     if not BOT_TOKEN or not FX_CHANNEL_ID:
         return None, False, None
@@ -129,10 +136,6 @@ def check_discord_and_heartbeat(state: dict, now_utc: datetime.datetime) -> tupl
         print(f"[Warn] Discord読み取りエラー: {e}")
         return None, False, None
 
-# ==============================================================================
-# fx_auto_guard.py [Part 2 / 2]
-# 休場判定(土日+12/25+1/1)・指標＆RSS監視・手動ロック保護付きメイン処理
-# ==============================================================================
 def is_fx_market_open(now_utc: datetime.datetime) -> bool:
     if (now_utc.month == 12 and now_utc.day == 25) or (now_utc.month == 1 and now_utc.day == 1):
         return False
@@ -185,9 +188,11 @@ def check_shock_news_rss(state: dict, now_utc: datetime.datetime) -> str | None:
             for item in root.findall(".//item")[:5]:
                 title = item.findtext("title") or ""
                 pub_str = item.findtext("pubDate") or ""
-                if not pub_str or not any(k in title for k in SHOCK_NEWS_KEYWORDS):
+                if not pub_str or any(ng in title for ng in COLUMN_EXCLUDE_WORDS):
                     continue
-                pub_dt = datetime.datetime.strptime(pub_str, "%a, %d %b %Y %H:%M:%S %Z").replace(tzinfo=datetime.timezone.utc)
+                if not any(k in title for k in SHOCK_NEWS_KEYWORDS):
+                    continue
+                pub_dt = parsedate_to_datetime(pub_str).astimezone(datetime.timezone.utc)
                 if 0 <= (now_utc - pub_dt).total_seconds() / 60.0 <= 30.0:
                     until = now_utc + datetime.timedelta(minutes=NEWS_COOLDOWN_MIN)
                     reason = f"突発ニュース検知({title[:28]}...)"
@@ -264,4 +269,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
