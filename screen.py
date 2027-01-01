@@ -1,5 +1,5 @@
 # ==============================================================================
-# screen.py [Part 1 / 10]
+# screen.py [Part 1 / 12]
 # インポート・フォント設定・CONFIG・定数定義
 # ==============================================================================
 import argparse
@@ -82,8 +82,9 @@ TABLE_WEBHOOK_URL = os.environ.get("DISCORD_TABLE_WEBHOOK_URL", "").strip()
 BOT_TOKEN = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
 BUDGET_CHANNEL_ID = os.environ.get("DISCORD_BUDGET_CHANNEL_ID", "").strip()
 POSITION_INPUT_CHANNEL_ID = os.environ.get("DISCORD_POSITION_CHANNEL_ID", "").strip()
+SCREEN_OUTPUT_CHANNEL_ID = os.environ.get("DISCORD_SCREEN_CHANNEL_ID", "").strip()
 POSITION_STATE_FILE = "positions.json"
-SKIP_HOLIDAY = os.environ.get("SKIP_HOLIDAY", "true").strip().lower() == "false"
+SKIP_HOLIDAY = os.environ.get("SKIP_HOLIDAY", "true").strip().lower() == "true"
 
 JST = datetime.timezone(datetime.timedelta(hours=9))
 HEADERS = {"User-Agent": "Mozilla/5.0"}
@@ -98,7 +99,7 @@ STRATEGY_FILL_RATE_LABEL = {
     "squeeze": "約28%",
 }
 # ==============================================================================
-# screen.py [Part 2 / 10]
+# screen.py [Part 2 / 12]
 # 東証カレンダー・営業日判定・Tick丸め
 # ==============================================================================
 def jst_now() -> datetime.datetime:
@@ -208,7 +209,7 @@ def round_to_tick(price: float, mode: str = "nearest") -> float:
 def fmt_price(price: float) -> str:
     return f"{price:,.1f}" if (price * 10) % 10 != 0 else f"{int(round(price)):,}"
 # ==============================================================================
-# screen.py [Part 3 / 10]
+# screen.py [Part 3 / 12]
 # Discord予算取得・重要指標イベント・地合い判定
 # ==============================================================================
 def parse_budget_text(text: str) -> int | None:
@@ -331,7 +332,7 @@ def get_auto_market_regime(
         return {"is_restricted": False, "max_slots": max_slots, "reason": "通常運転モード", "calendar_ok": cal_ok}
     return {"is_restricted": True, "max_slots": max_slots, "reason": f"防御モード({' / '.join(reasons)})", "calendar_ok": cal_ok}
 # ==============================================================================
-# screen.py [Part 4 / 10]
+# screen.py [Part 4 / 12]
 # OHLCV正規化・指数判定・プライム銘柄取得
 # ==============================================================================
 def normalize_ohlcv_df(raw_df: pd.DataFrame) -> pd.DataFrame | None:
@@ -484,7 +485,7 @@ def get_prime_tickers() -> dict[str, tuple[str, str]]:
 
     return {}
 # ==============================================================================
-# screen.py [Part 5 / 10]
+# screen.py [Part 5 / 12]
 # Yahoo信用残・次回決算日・権利落ち配当情報取得
 # ==============================================================================
 def fetch_yahoo_margin_for_ticker(ticker_code: str) -> tuple[float | None, float | None, float | None]:
@@ -599,7 +600,7 @@ def fetch_earned_dividend_between(ticker_code: str, buy_date: datetime.date, ref
         pass
     return 0.0
 # ==============================================================================
-# screen.py [Part 6 / 10]
+# screen.py [Part 6 / 12]
 # 業種ボラ倍率・テクニカル指標計算
 # ==============================================================================
 def get_sector_vol_multipliers(sec_atr_pct: float) -> tuple[float, float, str]:
@@ -724,9 +725,8 @@ def calc_indicators(df: pd.DataFrame) -> dict[str, Any] | None:
         "stop_buy_squeeze": stop_buy_sq, "sl_squeeze": sl_sq, "tp_squeeze": tp_sq,
         "dist_to_break_pct": dist_break,
     }
-
 # ==============================================================================
-# screen.py [Part 7 / 10]
+# screen.py [Part 7 / 12]
 # 決算7営業日除外・権利落ち配当情報・信用買残フィルター・CSV保存・Discord送信
 # ==============================================================================
 def filter_out_upcoming_earnings(
@@ -843,9 +843,8 @@ def send_discord(lines: list[str]) -> None:
             buf = f"{buf}\n{line}" if buf else line
     if buf:
         requests.post(WEBHOOK_URL, json={"content": buf}, timeout=15)
-
 # ==============================================================================
-# screen.py [Part 8 / 10]
+# screen.py [Part 8 / 12]
 # 優先発注表画像生成・トレードガイド文生成
 # ==============================================================================
 def send_priority_table_image(
@@ -976,8 +975,10 @@ def send_priority_table_image(
     with open(out_path, "rb") as f:
         res = requests.post(TABLE_WEBHOOK_URL, data={"content": caption}, files={"file": (out_path, f, "image/png")}, timeout=25)
         res.raise_for_status()
-
-
+# ==============================================================================
+# screen.py [Part 9 / 12]
+# トレードガイド文生成・スクリーニング通知チャンネルからの戦略自動取得
+# ==============================================================================
 def build_trade_guide(it: dict[str, Any], day5_td: datetime.date, day10_td: datetime.date, is_m4_mode: bool) -> str:
     st = it["strategy_key"]
     ep = it["entry_price"]
@@ -1025,9 +1026,46 @@ def build_trade_guide(it: dict[str, Any], day5_td: datetime.date, day10_td: date
             exit_txt = f"{vol_tag}利確指値 **{fmt_price(it['tp_price'])}円** (+{tp_pct:.1f}%)｜最終 **{day10_str}** 引成 (RR 1:{it['rr']:.2f})"
     return f"　┗ 買い: {buy_txt} / {exit_txt} / {sl_txt}"
 
+
+def _detect_strategy_from_text(text: str) -> str | None:
+    low_s = text.lower()
+    if any(k in low_s for k in ("dsc", "セリクラ", "1位")):
+        return "dsc"
+    if any(k in low_s for k in ("ma25", "25ma", "2位")):
+        return "ma25"
+    if any(k in low_s for k in ("ma5", "5ma", "3位")):
+        return "ma5"
+    if any(k in low_s for k in ("保ち合い", "squeeze", "5位")):
+        return "squeeze"
+    if any(k in low_s for k in ("rsi", "4位")):
+        return "rsi"
+    return None
+
+
+def fetch_recent_screened_strategies() -> dict[str, str]:
+    strategy_map: dict[str, str] = {}
+    if not BOT_TOKEN or not SCREEN_OUTPUT_CHANNEL_ID:
+        return strategy_map
+    try:
+        host = "discord" + ".com"
+        url = f"https://{host}/api/v10/channels/{SCREEN_OUTPUT_CHANNEL_ID}/messages?limit=20"
+        res = requests.get(url, headers={"Authorization": f"Bot {BOT_TOKEN}"}, timeout=15)
+        res.raise_for_status()
+        for msg in res.json():
+            for line in msg.get("content", "").splitlines():
+                m_code = re.search(r"\((\d{4})\)", line)
+                if m_code:
+                    code = m_code.group(1)
+                    if code not in strategy_map:
+                        st = _detect_strategy_from_text(line)
+                        if st:
+                            strategy_map[code] = st
+    except Exception as e:
+        print(f"[Warn] 通知チャンネルからの戦略自動取得スキップ: {e}")
+    return strategy_map
 # ==============================================================================
-# screen.py [Part 9 / 10]
-# 保有銘柄同期（ma25判定・投稿時刻ベース約定日補正済み）・確定終値診断
+# screen.py [Part 10 / 12]
+# 保有銘柄同期（戦略自動紐付け・投稿時刻ベース約定日補正）・確定終値診断
 # ==============================================================================
 def _parse_shares_from_line(line_s: str, code: str, buy_price: float) -> int | None:
     m_kabu = re.search(r"(\d+)\s*株", line_s)
@@ -1035,7 +1073,7 @@ def _parse_shares_from_line(line_s: str, code: str, buy_price: float) -> int | N
         val = int(m_kabu.group(1))
         if val > 0:
             return val
-    cleaned = re.sub(r"\d{1,2}/\d{1,2}", " ", line_s)
+    cleaned = re.sub(r"\d{1,4}/\d{1,2}(?:/\d{1,2})?", " ", line_s)
     skipped_code = False
     skipped_price = False
     for tok in cleaned.split():
@@ -1081,6 +1119,8 @@ def sync_and_diagnose_positions_at_close(
             last_id = state.get("last_message_id")
             positions = state.get("positions", list())
             started = last_id is None
+            recent_strategies: dict[str, str] | None = None
+
             for msg in msgs:
                 mid = str(msg.get("id", ""))
                 if not started:
@@ -1115,23 +1155,20 @@ def sync_and_diagnose_positions_at_close(
                     if m_sell:
                         positions = [p for p in positions if str(p.get("code")) != m_sell.group(1)]
                         continue
-                    m_buy = re.search(r"(\d{4})\D{1,12}?(\d+(?:\.\d+)?)", ls)
+                    ls_no_date = re.sub(r"\d{1,4}/\d{1,2}(?:/\d{1,2})?", " ", ls)
+                    m_buy = re.search(r"(\d{4})\D{1,12}?(\d+(?:\.\d+)?)", ls_no_date)
                     if m_buy and float(m_buy.group(2)) >= 10.0:
                         c_add = m_buy.group(1)
                         price_add = float(m_buy.group(2))
                         shares_add = _parse_shares_from_line(ls, c_add, price_add)
                         name, sec = tickers_map.get(f"{c_add}.T", ("", "その他"))
-                        low_s = ls.lower()
-                        if any(k in low_s for k in ("dsc", "セリクラ", "1位")):
-                            st_h = "dsc"
-                        elif any(k in low_s for k in ("ma25", "25ma", "2位")):
-                            st_h = "ma25"
-                        elif any(k in low_s for k in ("ma5", "5ma", "3位")):
-                            st_h = "ma5"
-                        elif any(k in low_s for k in ("保ち合い", "squeeze", "5位")):
-                            st_h = "squeeze"
-                        else:
-                            st_h = "rsi"
+
+                        st_h = _detect_strategy_from_text(ls)
+                        if st_h is None:
+                            if recent_strategies is None:
+                                recent_strategies = fetch_recent_screened_strategies()
+                            st_h = recent_strategies.get(c_add, "rsi")
+
                         positions = [p for p in positions if str(p.get("code")) != c_add]
                         positions.append({
                             "code": c_add, "ticker": f"{c_add}.T", "name": name,
@@ -1208,9 +1245,8 @@ def sync_and_diagnose_positions_at_close(
         diag_lines.append(f"・**[{code}] {name}**（{days}営業日目）買値 {fmt_price(buy_p)}円 → 確定終値 **{c_s}** ({pnl_s}){note}")
 
     return held, diag_lines
-
 # ==============================================================================
-# screen.py [Part 10A / 10]
+# screen.py [Part 11 / 12]
 # メイン前半（全銘柄データ取得・5戦略抽出・フィルター処理まで）
 # ==============================================================================
 def main() -> None:
@@ -1339,9 +1375,8 @@ def main() -> None:
     final_hits, excluded_margin, margin_ok_cnt = apply_margin_filter(exdiv_passed)
     final_hits.sort(key=lambda x: (strategy_priority[x["strategy_key"]], -x["vol_today_ratio"], -x["rr"]))
     save_log_csv(date_str, final_hits)
-
 # ==============================================================================
-# screen.py [Part 10B / 10]
+# screen.py [Part 12 / 12]
 # メイン後半（ヘルスチェック・Discordテキスト送信・優先発注表画像出力）
 # ==============================================================================
     health_alerts: list[str] = list()
@@ -1418,4 +1453,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
