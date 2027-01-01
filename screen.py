@@ -845,7 +845,7 @@ def send_discord(lines: list[str]) -> None:
         requests.post(WEBHOOK_URL, json={"content": buf}, timeout=15)
 # ==============================================================================
 # screen.py [Part 8 / 12]
-# 優先発注表画像生成・トレードガイド文生成
+# 優先発注表画像生成
 # ==============================================================================
 def send_priority_table_image(
     final_hits: list[dict[str, Any]],
@@ -1044,11 +1044,19 @@ def _detect_strategy_from_text(text: str) -> str | None:
 
 def fetch_recent_screened_strategies() -> dict[str, str]:
     strategy_map: dict[str, str] = {}
-    if not BOT_TOKEN or not SCREEN_OUTPUT_CHANNEL_ID:
+    if not BOT_TOKEN:
         return strategy_map
+    channel_id = SCREEN_OUTPUT_CHANNEL_ID
     try:
+        if not channel_id and WEBHOOK_URL:
+            wh_res = requests.get(WEBHOOK_URL, timeout=10)
+            if wh_res.status_code == 200:
+                channel_id = str(wh_res.json().get("channel_id", "")).strip()
+        if not channel_id:
+            return strategy_map
+
         host = "discord" + ".com"
-        url = f"https://{host}/api/v10/channels/{SCREEN_OUTPUT_CHANNEL_ID}/messages?limit=20"
+        url = f"https://{host}/api/v10/channels/{channel_id}/messages?limit=20"
         res = requests.get(url, headers={"Authorization": f"Bot {BOT_TOKEN}"}, timeout=15)
         res.raise_for_status()
         for msg in res.json():
@@ -1245,6 +1253,7 @@ def sync_and_diagnose_positions_at_close(
         diag_lines.append(f"・**[{code}] {name}**（{days}営業日目）買値 {fmt_price(buy_p)}円 → 確定終値 **{c_s}** ({pnl_s}){note}")
 
     return held, diag_lines
+
 # ==============================================================================
 # screen.py [Part 11 / 12]
 # メイン前半（全銘柄データ取得・5戦略抽出・フィルター処理まで）
@@ -1375,6 +1384,7 @@ def main() -> None:
     final_hits, excluded_margin, margin_ok_cnt = apply_margin_filter(exdiv_passed)
     final_hits.sort(key=lambda x: (strategy_priority[x["strategy_key"]], -x["vol_today_ratio"], -x["rr"]))
     save_log_csv(date_str, final_hits)
+
 # ==============================================================================
 # screen.py [Part 12 / 12]
 # メイン後半（ヘルスチェック・Discordテキスト送信・優先発注表画像出力）
@@ -1453,3 +1463,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
