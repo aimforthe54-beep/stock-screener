@@ -1,10 +1,11 @@
 # ==============================================================================
 # fx_auto_guard.py [Part 1 / 2]
-# FX自動緊急停止ガード V4確定版（手動停止/stop完全対応・手動ロック保護・休場誤報防止）
+# FX自動緊急停止ガード V4.1（全角半角・大小文字正規化関数追加版）
 # ==============================================================================
 import datetime
 import json
 import os
+import unicodedata
 import urllib.parse
 import xml.etree.ElementTree as ET
 import requests
@@ -31,6 +32,10 @@ SHOCK_NEWS_KEYWORDS = (
     "FRB議長", "日銀総裁", "緊急会合", "臨時会合", "利上げ決定", "利下げ決定",
     "相互関税", "追加関税", "緊急関税",
 )
+
+def normalize_cmd(text: str) -> str:
+    # 全角英数字・全角記号を半角に変換し、前後の空白除去＆小文字化
+    return unicodedata.normalize("NFKC", text).strip().lower()
 
 def load_state() -> dict:
     if os.path.exists(STATE_FILE):
@@ -109,7 +114,7 @@ def check_discord_and_heartbeat(state: dict, now_utc: datetime.datetime) -> tupl
             if is_bot or len(m.get("content", "").strip()) >= 25:
                 state["last_msg_id"] = mid
                 continue
-            low = m.get("content", "").strip().lower()
+            low = normalize_cmd(m.get("content", ""))
             if any(w in low for w in ("停止", "stop", "ストップ", "緊急停止")):
                 decision = "MANUAL_STOP"
             elif any(w in low for w in ("再開", "解除", "start", "normal", "稼働")):
@@ -123,6 +128,7 @@ def check_discord_and_heartbeat(state: dict, now_utc: datetime.datetime) -> tupl
     except Exception as e:
         print(f"[Warn] Discord読み取りエラー: {e}")
         return None, False, None
+
 # ==============================================================================
 # fx_auto_guard.py [Part 2 / 2]
 # 休場判定(土日+12/25+1/1)・指標＆RSS監視・手動ロック保護付きメイン処理
@@ -258,3 +264,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
