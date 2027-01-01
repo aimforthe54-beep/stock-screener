@@ -1,6 +1,6 @@
 # ==============================================================================
-# backtest_prio_compare.py [Part 1 / 6]
-# MA5優先順位比較（現行3位 vs 4位降格 vs 5位降格）同時シミュレーション
+# backtest_budget_scale.py [Part 1 / 6]
+# 1枠予算拡大検証（100万円 vs 150万円 vs 200万円）流動性連動バックテスト
 # ==============================================================================
 import datetime
 import io
@@ -30,10 +30,8 @@ BT_CONFIG = {
     "INTRADAY_INTERVAL": "1h",
     "LOOKBACK_DAYS": 730,
     "INTRADAY_CHUNK": 200,
-    "INITIAL_CAPITAL": 3_000_000,
     "MAX_POSITIONS": 3,
     "DAILY_PERIOD": "3y",
-    "MAX_BUDGET": 1_000_000,
     "UNIVERSE_MIN_TURNOVER_20D": 500_000_000,
     "MIN_TURNOVER_MULT": 500,
     "DSC_MIN_VOL_MULT": 300,
@@ -56,21 +54,25 @@ BT_CONFIG = {
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 JPX_BASE = "https://" + "www." + "jpx.co.jp"
 
-PRIO_PATTERNS: list[tuple[str, dict[str, int]]] = [
-    ("現行（MA5=3位）", {"dsc": 1, "ma25": 2, "ma5": 3, "rsi": 4, "squeeze": 5}),
-    ("パターンB（MA5=4位）", {"dsc": 1, "ma25": 2, "rsi": 3, "ma5": 4, "squeeze": 5}),
-    ("パターンC（MA5=5位）", {"dsc": 1, "ma25": 2, "rsi": 3, "squeeze": 4, "ma5": 5}),
-]
-
+KEYS_5 = ("dsc", "ma25", "ma5", "rsi", "squeeze")
+PRIO_5 = {"dsc": 1, "ma25": 2, "ma5": 3, "rsi": 4, "squeeze": 5}
 STRATEGY_NAMES = {
-    "dsc": "ディープセリクラ(成行)",
-    "ma25": "新MA25押し目(指値)",
-    "ma5": "MA5乖離押し目(指値)",
-    "rsi": "RSI押し目(成行)",
-    "squeeze": "三角保ち合い(逆指値)",
+    "dsc": "1位:ディープセリクラ(成行)",
+    "ma25": "2位:新MA25押し目(指値)",
+    "ma5": "3位:MA5乖離押し目(指値)",
+    "rsi": "4位:RSI押し目(成行)",
+    "squeeze": "5位:三角保ち合い(逆指値)",
 }
+
+BUDGET_SCENARIOS: list[tuple[str, int, int]] = [
+    ("① 現行（初期300万→上限100万/枠）", 3_000_000, 1_000_000),
+    ("② ステップUP（初期300万→上限150万/枠）", 3_000_000, 1_500_000),
+    ("③ ステップUP（初期300万→上限200万/枠）", 3_000_000, 2_000_000),
+    ("④ フル稼働（初期450万→上限150万/枠）", 4_500_000, 1_500_000),
+    ("⑤ フル稼働（初期600万→上限200万/枠）", 6_000_000, 2_000_000),
+]
 # ==============================================================================
-# backtest_prio_compare.py [Part 2 / 6]
+# backtest_budget_scale.py [Part 2 / 6]
 # Tick丸め・地合い判定・データ正規化・TOPIX・銘柄・日中足取得
 # ==============================================================================
 def round_to_tick(price: float, mode: str = "nearest") -> float:
@@ -95,7 +97,6 @@ def round_to_tick(price: float, mode: str = "nearest") -> float:
         rounded = round(ratio) * tick
     return round(rounded, 1)
 
-
 def is_major_sq_week(target_date: datetime.date) -> bool:
     if target_date.month not in (3, 6, 9, 12):
         return False
@@ -103,7 +104,6 @@ def is_major_sq_week(target_date: datetime.date) -> bool:
     days_to_fri = (4 - first_day.weekday()) % 7
     second_fri = 1 + days_to_fri + 7
     return (second_fri - 2) <= target_date.day <= second_fri
-
 
 def get_backtest_regime(target_date: datetime.date, median_vol_ratio: float | None = None) -> dict[str, Any]:
     m, d = target_date.month, target_date.day
@@ -119,7 +119,6 @@ def get_backtest_regime(target_date: datetime.date, median_vol_ratio: float | No
     if median_vol_ratio is not None and median_vol_ratio <= 0.75:
         max_slots = min(max_slots, 2)
     return {"max_slots": max_slots}
-
 
 def normalize_ohlcv_df(raw_df: pd.DataFrame) -> pd.DataFrame | None:
     if raw_df is None or raw_df.empty:
@@ -139,7 +138,6 @@ def normalize_ohlcv_df(raw_df: pd.DataFrame) -> pd.DataFrame | None:
     df = df.dropna(subset=["Open", "High", "Low", "Close"])
     df["Volume"] = df["Volume"].fillna(0.0)
     return df if not df.empty else None
-
 
 def build_topix_m4_map() -> dict[datetime.date, bool]:
     m4_map: dict[datetime.date, bool] = {}
@@ -162,7 +160,6 @@ def build_topix_m4_map() -> dict[datetime.date, bool]:
     except Exception:
         pass
     return m4_map
-
 
 def get_prime_tickers() -> dict[str, tuple[str, str]]:
     try:
@@ -194,7 +191,6 @@ def get_prime_tickers() -> dict[str, tuple[str, str]]:
         return tickers
     except Exception:
         return {}
-
 
 def fetch_intraday_data(codes: list[str]) -> dict[str, pd.DataFrame]:
     intraday_map: dict[str, pd.DataFrame] = {}
@@ -230,7 +226,7 @@ def fetch_intraday_data(codes: list[str]) -> dict[str, pd.DataFrame]:
         time.sleep(0.5)
     return intraday_map
 # ==============================================================================
-# backtest_prio_compare.py [Part 3 / 6]
+# backtest_budget_scale.py [Part 3 / 6]
 # 約定・出口シミュレーション（1時間足精密検証）
 # ==============================================================================
 def get_sector_vol_multipliers(sec_atr_pct: float, adj_tp: bool) -> tuple[float, float]:
@@ -241,7 +237,6 @@ def get_sector_vol_multipliers(sec_atr_pct: float, adj_tp: bool) -> tuple[float,
     if sec_atr_pct > 2.8:
         return 1.042, 1.032
     return 1.030, 1.025
-
 
 def simulate_trade_outcome_intraday(
     df_daily: pd.DataFrame,
@@ -385,8 +380,8 @@ def simulate_trade_outcome_intraday(
         "exit_reason": exit_reason,
     }
 # ==============================================================================
-# backtest_prio_compare.py [Part 4 / 6]
-# 5戦略シグナル抽出
+# backtest_budget_scale.py [Part 4 / 6]
+# シグナル抽出（200万円上限まで広めに抽出し、シミュレーション時に予算別フィルタ）
 # ==============================================================================
 def extract_raw_candidates(
     code: str,
@@ -446,7 +441,7 @@ def extract_raw_candidates(
     raw_signals = []
     dates = df.index
     short_code = code.replace(".T", "")
-    base_budget = BT_CONFIG["MAX_BUDGET"]
+    max_cap_budget = 2_000_000
 
     for i in range(80, len(df) - 1):
         d_key = dates[i]
@@ -478,21 +473,21 @@ def extract_raw_candidates(
         is_strong_bull_ma25 = (c_now > o_now) and (close_pos >= 0.60)
 
         unit_cost = c_now * 100
-        est_shares = max(100, math.floor(base_budget / unit_cost) * 100) if unit_cost <= base_budget else 100
-        dsc_vol_ok = v_20 >= (est_shares * BT_CONFIG["DSC_MIN_VOL_MULT"])
+        est_shares_1m = max(100, math.floor(1_000_000 / unit_cost) * 100) if unit_cost <= 1_000_000 else 100
+        dsc_vol_ok_1m = v_20 >= (est_shares_1m * BT_CONFIG["DSC_MIN_VOL_MULT"])
 
-        if is_rpo and kairi_25 <= -7.0 and dsc_vol_ok:
+        if is_rpo and kairi_25 <= -7.0 and dsc_vol_ok_1m:
             pre_panic_by_date[d_key] = pre_panic_by_date.get(d_key, 0) + 1
 
         is_dsc_hit = (
-            dsc_vol_ok and is_rpo and l_now <= float(bb_lower.iloc[i])
+            dsc_vol_ok_1m and is_rpo and l_now <= float(bb_lower.iloc[i])
             and float(vol_spike_3d.iloc[i]) >= 1.8 and is_rebound
             and ma25_slope <= -0.5 and kairi_25 <= -15.0
         )
         if is_dsc_hit:
             dsc_count_by_date[d_key] = dsc_count_by_date.get(d_key, 0) + 1
 
-        if unit_cost > base_budget or t_20 < base_budget * BT_CONFIG["MIN_TURNOVER_MULT"]:
+        if unit_cost > max_cap_budget or t_20 < 500_000_000:
             continue
 
         atr = float(atr14.iloc[i])
@@ -558,31 +553,41 @@ def extract_raw_candidates(
                 "strategy": st_key, "signal_date": d_key, "sig_idx": i,
                 "mode": mode, "c_now": c_now, "limit_buy": lb,
                 "sl": sl_p, "rr": rr_val, "vol_ratio": vol_ratio,
+                "t_20": t_20, "v_20": v_20,
             })
 
     return raw_signals
 # ==============================================================================
-# backtest_prio_compare.py [Part 5 / 6]
-# ポートフォリオシミュレーション＆指標計算関数
+# backtest_budget_scale.py [Part 5 / 6]
+# 1枠予算＆流動性連動ポートフォリオシミュレーション
 # ==============================================================================
-def run_portfolio_with_prio(
+def run_portfolio_for_budget(
     all_signals: list[dict[str, Any]],
-    prio_map: dict[str, int],
+    init_capital: int,
+    max_slot_budget: int,
     universe_count_by_date: dict[Any, int],
     pre_panic_by_date: dict[Any, int],
     dsc_count_by_date: dict[Any, int],
     median_vr_map: dict[datetime.date, float],
 ) -> list[dict[str, Any]]:
+    min_req_turnover = max_slot_budget * BT_CONFIG["MIN_TURNOVER_MULT"]
     best_per_ticker_day: dict[tuple[str, Any], dict[str, Any]] = {}
+
     for s in all_signals:
-        if s["strategy"] not in prio_map:
+        unit_cost_sig = s["c_now"] * 100
+        if unit_cost_sig > max_slot_budget or s["t_20"] < min_req_turnover:
             continue
+
         sig_dt = s["signal_date"]
         univ_cnt = universe_count_by_date.get(sig_dt, 0)
         if univ_cnt <= 0:
             continue
+
         if s["strategy"] == "dsc":
             if (dsc_count_by_date.get(sig_dt, 0) / univ_cnt) * 100.0 < BT_CONFIG["PANIC_ALERT_PCT"]:
+                continue
+            est_shares = max(100, math.floor(max_slot_budget / unit_cost_sig) * 100)
+            if s["v_20"] < est_shares * BT_CONFIG["DSC_MIN_VOL_MULT"]:
                 continue
         else:
             if (pre_panic_by_date.get(sig_dt, 0) / univ_cnt) * 100.0 >= BT_CONFIG["PRE_PANIC_CRASH_PCT"]:
@@ -591,21 +596,21 @@ def run_portfolio_with_prio(
                 continue
 
         k = (s["ticker"], sig_dt)
-        if k not in best_per_ticker_day or prio_map[s["strategy"]] < prio_map[best_per_ticker_day[k]["strategy"]]:
+        if k not in best_per_ticker_day or PRIO_5[s["strategy"]] < PRIO_5[best_per_ticker_day[k]["strategy"]]:
             best_per_ticker_day[k] = s
 
     filtered = list(best_per_ticker_day.values())
     if not filtered:
         return []
 
-    sorted_sigs = sorted(filtered, key=lambda x: (x["entry_date"], prio_map[x["strategy"]], -x["vol_ratio"]))
+    sorted_sigs = sorted(filtered, key=lambda x: (x["entry_date"], PRIO_5[x["strategy"]], -x["vol_ratio"]))
     exit_dates = {s["exit_date"] for s in sorted_sigs}
     all_dates = sorted(list({s["entry_date"] for s in sorted_sigs} | exit_dates))
     sigs_by_entry: dict[Any, list[dict[str, Any]]] = {}
     for s in sorted_sigs:
         sigs_by_entry.setdefault(s["entry_date"], []).append(s)
 
-    cash = float(BT_CONFIG["INITIAL_CAPITAL"])
+    cash = float(init_capital)
     base_max_pos = BT_CONFIG["MAX_POSITIONS"]
     active_positions: list[dict[str, Any]] = []
     executed_trades: list[dict[str, Any]] = []
@@ -634,7 +639,7 @@ def run_portfolio_with_prio(
                     break
                 if any(p["code"] == sig["code"] for p in active_positions):
                     continue
-                slot_budget = total_equity / base_max_pos
+                slot_budget = min(total_equity / base_max_pos, float(max_slot_budget))
                 unit_cost = sig["entry_price"] * 100
                 lots = int(min(slot_budget, cash) // unit_cost)
                 if lots >= 1:
@@ -649,14 +654,13 @@ def run_portfolio_with_prio(
 
     return executed_trades
 
-
-def calc_metrics(trades: list[dict[str, Any]]) -> dict[str, Any]:
+def calc_budget_metrics(trades: list[dict[str, Any]], init_cap: int) -> dict[str, Any]:
     n = len(trades)
     if n == 0:
         return {
-            "count": 0, "wins": 0, "losses": 0, "win_rate": 0.0,
-            "gross_profit": 0.0, "gross_loss": 0.0, "net_pnl": 0.0,
-            "pf": 0.0, "avg_ret": 0.0, "max_dd_pct": 0.0,
+            "count": 0, "win_rate": 0.0, "pf": 0.0, "max_dd_pct": 0.0,
+            "net_pnl": 0.0, "final_eq": float(init_cap), "avg_invested": 0.0,
+            "avg_turnover_oku": 0.0,
         }
     wins = [t for t in trades if t["gross_pnl"] > 0]
     losses = [t for t in trades if t["gross_pnl"] <= 0]
@@ -665,7 +669,7 @@ def calc_metrics(trades: list[dict[str, Any]]) -> dict[str, Any]:
     net_pnl = gp - gl
     pf = (gp / gl) if gl > 0 else (99.99 if gp > 0 else 0.0)
 
-    eq = float(BT_CONFIG["INITIAL_CAPITAL"])
+    eq = float(init_cap)
     peak = eq
     max_dd = 0.0
     for t in sorted(trades, key=lambda x: x["exit_date"]):
@@ -675,57 +679,65 @@ def calc_metrics(trades: list[dict[str, Any]]) -> dict[str, Any]:
         max_dd = min(max_dd, dd)
 
     return {
-        "count": n, "wins": len(wins), "losses": len(losses),
+        "count": n,
         "win_rate": (len(wins) / n) * 100.0,
-        "gross_profit": gp, "gross_loss": gl, "net_pnl": net_pnl,
-        "pf": pf, "avg_ret": sum(t["ret_pct"] for t in trades) / n,
+        "pf": pf,
         "max_dd_pct": max_dd,
+        "net_pnl": net_pnl,
+        "final_eq": float(init_cap) + net_pnl,
+        "avg_invested": sum(t["invested"] for t in trades) / n,
+        "avg_turnover_oku": sum(t["t_20"] for t in trades) / n / 100_000_000,
     }
 # ==============================================================================
-# backtest_prio_compare.py [Part 6 / 6]
-# 3パターン比較レポート出力＆メイン実行処理
+# backtest_budget_scale.py [Part 6 / 6]
+# 予算別比較テーブル出力＆メイン実行処理
 # ==============================================================================
-def print_pattern_comparison(results: list[tuple[str, dict[str, int], list[dict[str, Any]]]]) -> None:
-    init_cap = float(BT_CONFIG["INITIAL_CAPITAL"])
+def print_budget_report(
+    scenario_results: list[tuple[str, int, int, list[dict[str, Any]]]],
+    raw_signals: list[dict[str, Any]],
+) -> None:
+    print("\n" + "=" * 102)
+    print("■ 【流動性フィルター別】有効シグナル候補数の変化（2年間全候補ベース）")
+    print("=" * 102)
+    for b_yen in (1_000_000, 1_500_000, 2_000_000):
+        req_t = b_yen * BT_CONFIG["MIN_TURNOVER_MULT"]
+        cnt = sum(1 for s in raw_signals if (s["c_now"] * 100 <= b_yen) and (s["t_20"] >= req_t))
+        uniq = len({s["ticker"] for s in raw_signals if (s["c_now"] * 100 <= b_yen) and (s["t_20"] >= req_t)})
+        print(f"  ・1枠 {b_yen//10000:>3}万円（売買代金 {req_t/100_000_000:>4.1f}億円以上）: 延べ {cnt:>4}件 / 対象 {uniq:>3}銘柄")
 
-    print("\n" + "=" * 98)
-    print("■ 【MA5優先順位比較】現行3位 vs 4位降格 vs 5位降格（全期間サマリー）")
-    print("=" * 98)
-    header = f"  {'パターン名':<22} | {'回数':>4} | {'勝率':>6} | {'PF':>6} | {'最大DD':>7} | {'純損益':>9} | {'最終資産(税前)':>12}"
+    print("\n" + "=" * 112)
+    print("■ 【1枠予算拡大シミュレーション】100万円 vs 150万円 vs 200万円（全期間・税引前比較）")
+    print("=" * 112)
+    header = (
+        f"  {'シナリオ':<32} | {'回数':>4} | {'勝率':>6} | {'PF':>6} | {'最大DD':>7} | "
+        f"{'平均投入額':>8} | {'平均売買代金':>9} | {'純損益':>9} | {'最終資産':>10}"
+    )
     print(header)
     print("  " + "-" * (len(header) + 6))
 
-    for label, _, trades in results:
-        m = calc_metrics(trades)
+    for label, init_cap, max_slot, trades in scenario_results:
+        m = calc_budget_metrics(trades, init_cap)
         print(
-            f"  {label:<22} | {m['count']:>3}回 | {m['win_rate']:>5.1f}% | {m['pf']:>6.2f} | "
-            f"{m['max_dd_pct']:>+6.2f}% | {m['net_pnl']/10000:>+8.1f}万 | {(init_cap + m['net_pnl'])/10000:>10.1f}万円"
+            f"  {label:<32} | {m['count']:>3}回 | {m['win_rate']:>5.1f}% | {m['pf']:>6.2f} | "
+            f"{m['max_dd_pct']:>+6.2f}% | {m['avg_invested']/10000:>6.1f}万 | {m['avg_turnover_oku']:>7.1f}億円 | "
+            f"{m['net_pnl']/10000:>+8.1f}万 | {m['final_eq']/10000:>8.1f}万円"
         )
 
-    for label, prio_map, trades in results:
-        print("\n" + "=" * 98)
-        print(f"■ 【{label}】戦略別内訳")
-        print("=" * 98)
-        s_header = (
-            f"  {'順位・戦略名':<24} | {'回数':>4} | {'勝敗':>7} | {'勝率':>6} | "
-            f"{'総利益':>9} | {'総損失':>9} | {'純損益':>9} | {'PF':>6}"
-        )
-        print(s_header)
-        print("  " + "-" * (len(s_header) + 6))
-
-        ordered_keys = sorted(prio_map.keys(), key=lambda k: prio_map[k])
-        for k in ordered_keys:
-            st_trades = [t for t in trades if t["strategy"] == k]
-            m = calc_metrics(st_trades)
-            wl_str = f"{m['wins']}勝{m['losses']}敗"
-            pf_str = "  INF " if m["gross_loss"] == 0 and m["gross_profit"] > 0 else f"{m['pf']:>6.2f}"
-            st_label = f"{prio_map[k]}位:{STRATEGY_NAMES[k]}"
+    for target_idx in (3, 4):
+        label, init_cap, _, trades = scenario_results[target_idx]
+        print("\n" + "=" * 96)
+        print(f"■ 【{label}】年次別損益内訳（1年目 vs 2年目）")
+        print("=" * 96)
+        all_years = sorted({t["exit_date"].strftime("%Y") for t in trades})
+        eq = float(init_cap)
+        for yr in all_years:
+            yt = [t for t in trades if t["exit_date"].strftime("%Y") == yr]
+            ym = calc_budget_metrics(yt, int(eq))
+            eq += ym["net_pnl"]
             print(
-                f"  {st_label:<24} | {m['count']:>3}回 | {wl_str:>7} | {m['win_rate']:>5.1f}% | "
-                f"{m['gross_profit']/10000:>+8.1f}万 | {-m['gross_loss']/10000:>+8.1f}万 | "
-                f"{m['net_pnl']/10000:>+8.1f}万 | {pf_str}"
+                f"  ・{yr}年: {ym['count']:>3}回 | 勝率 {ym['win_rate']:>5.1f}% | PF {ym['pf']:>5.2f} | "
+                f"年間純損益 {ym['net_pnl']/10000:>+8.1f}万円 | 年末資産 {eq/10000:>8.1f}万円"
             )
-
 
 def main() -> None:
     t0 = time.time()
@@ -793,17 +805,16 @@ def main() -> None:
         if outcome is not None:
             resolved_signals.append({**c, **outcome})
 
-    results = []
-    for label, prio_map in PRIO_PATTERNS:
-        trades = run_portfolio_with_prio(
-            resolved_signals, prio_map, universe_count_by_date,
-            pre_panic_by_date, dsc_count_by_date, median_vr_map,
+    scenario_results = []
+    for label, init_cap, max_slot in BUDGET_SCENARIOS:
+        trades = run_portfolio_for_budget(
+            resolved_signals, init_cap, max_slot,
+            universe_count_by_date, pre_panic_by_date, dsc_count_by_date, median_vr_map,
         )
-        results.append((label, prio_map, trades))
+        scenario_results.append((label, init_cap, max_slot, trades))
 
-    print_pattern_comparison(results)
+    print_budget_report(scenario_results, resolved_signals)
     print(f"\n完了（実行時間: {time.time() - t0:.1f}秒）")
-
 
 if __name__ == "__main__":
     main()
