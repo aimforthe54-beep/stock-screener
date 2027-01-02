@@ -35,7 +35,7 @@ def get_signals_filtered(df, block_bad_hours=True, req_macd_accel=False, min_bod
     for i in range(30, len(df)):
         hr = df.index[i].hour
         if 6 <= hr <= 8: continue
-        if block_bad_hours and hr in: continue
+        if block_bad_hours and (hr == 0 or hr == 16 or hr == 17): continue
 
         row = df.iloc[i]
         slope = df["ma_m_slope"].iloc[i-20:i]
