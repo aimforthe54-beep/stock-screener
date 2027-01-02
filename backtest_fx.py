@@ -5,14 +5,16 @@ import yfinance as yf
 
 warnings.filterwarnings("ignore")
 
-PAIRS = ["USDJPY=X", "GBPJPY=X", "EURJPY=X"]
-TIMEFRAMES = [("15m", "60d"), ("30m", "60d"), ("1h", "730d")]
+PAIRS = [
+    "USDJPY=X", "GBPJPY=X", "EURJPY=X", "CADJPY=X", "CHFJPY=X", "AUDJPY=X", "NZDJPY=X",
+    "EURUSD=X", "GBPUSD=X", "AUDUSD=X", "USDCAD=X", "USDCHF=X", "EURGBP=X"
+]
 
 def get_pip(t):
     return 0.01 if "JPY" in t else 0.0001
 
-def fetch_tf(ticker, interval, period):
-    df = yf.download(ticker, period=period, interval=interval, progress=False)
+def fetch_h1(ticker):
+    df = yf.download(ticker, period="730d", interval="1h", progress=False)
     if df.empty:
         return pd.DataFrame()
     if isinstance(df.columns, pd.MultiIndex):
@@ -50,14 +52,14 @@ def get_signals(df):
                 if row["High"] >= row["ma_m"] and row["Close"] < row["Open"]:
                     sig[i] = -1
     return sig
-def run_sim(df, pip, spread, signals):
-    b_gp, b_gl, b_w, b_l = 0.0, 0.0, 0, 0
-    s_gp, s_gl, s_w, s_l = 0.0, 0.0, 0, 0
-    max_dd, eq = 0.0, 0.0
+def run_pair(df, pip, spread, signals):
+    gp, gl, wins, losses, max_dd, eq = 0.0, 0.0, 0, 0, 0.0, 0.0
     pos = None
+    trades = []
 
     for i in range(1, len(df)):
         row = df.iloc[i]
+        ts = df.index[i]
         h, l, c = row["High"], row["Low"], row["Close"]
 
         if pos is not None:
@@ -67,50 +69,56 @@ def run_sim(df, pip, spread, signals):
                     pnl = -pos["atr"] * 2.5 / pip; closed = True
                 elif (row["ma_s_slope"] <= 0 and h < row["ma_m"]) or (row["ma_s"] < row["ma_m"] and c > pos["entry"]):
                     pnl = (c - pos["entry"]) / pip; closed = True
-                if closed:
-                    if pnl > 0: b_gp += pnl; b_w += 1
-                    else: b_gl += abs(pnl); b_l += 1
             else:
                 if h >= pos["entry"] + pos["atr"] * 2.5:
                     pnl = -pos["atr"] * 2.5 / pip; closed = True
                 elif (row["ma_s_slope"] >= 0 and l > row["ma_m"]) or (row["ma_s"] > row["ma_m"] and c < pos["entry"]):
                     pnl = (pos["entry"] - c) / pip; closed = True
-                if closed:
-                    if pnl > 0: s_gp += pnl; s_w += 1
-                    else: s_gl += abs(pnl); s_l += 1
 
             if closed:
+                if pnl > 0: gp += pnl; wins += 1
+                else: gl += abs(pnl); losses += 1
                 eq += pnl
                 if eq < max_dd: max_dd = eq
+                trades.append({"time": ts, "pnl_pips": pnl, "sl_pips": (pos["atr"] * 2.5) / pip})
                 pos = None
 
         if pos is None and signals[i] != 0:
             ent = (c + spread * pip) if signals[i] == 1 else c
             pos = {"side": "BUY" if signals[i] == 1 else "SELL", "entry": ent, "atr": row["atr"]}
 
-    gp, gl = b_gp + s_gp, b_gl + s_gl
-    tot = b_w + b_l + s_w + s_l
+    tot = wins + losses
     pf = (gp / gl) if gl > 0 else 99.9
-    b_net, s_net = b_gp - b_gl, s_gp - s_gl
-    return {"純pips": gp - gl, "PF": pf, "回数": tot, "BUY純pips": b_net, "SELL純pips": s_net, "最大DD": max_dd}
+    return {"純pips": gp - gl, "PF": pf, "勝率": (wins/tot*100) if tot else 0, "回数": tot, "最大DD": max_dd}, trades
 
 if __name__ == "__main__":
-    print("時間足別（15m / 30m / 1h）＆ BUY/SELL分解 スキャン中...")
-    rows = []
-    for tf, per in TIMEFRAMES:
-        for t in PAIRS:
-            df = fetch_tf(t, tf, per)
-            if df.empty:
-                continue
-            r = run_sim(df, get_pip(t), 1.2, get_signals(df))
-            rows.append({"時間足": f"{tf}({per})", "ペア": t.replace("=X", ""), **r})
+    print("全13ペア 1時間足スキャン ＆ 複数ペア複利シミュレーション中...")
+    rows, all_trades = [], {}
+    for t in PAIRS:
+        df = fetch_h1(t)
+        if df.empty:
+            continue
+        sp = 1.2 if "JPY" in t else 1.5
+        res, tr = run_pair(df, get_pip(t), sp, get_signals(df))
+        p_name = t.replace("=X", "")
+        rows.append({"ペア": p_name, **res})
+        all_trades[p_name] = tr
 
-    out = pd.DataFrame(rows)
-    print("\n=== 【時間足比較 ＆ BUY/SELL内訳】 ===")
-    print(out.to_string(index=False, formatters={
-        "純pips": "{:+,.1f}".format,
-        "PF": "{:.2f}".format,
-        "BUY純pips": "{:+,.1f}".format,
-        "SELL純pips": "{:+,.1f}".format,
-        "最大DD": "{:+,.1f}".format
-    }))
+    out = pd.DataFrame(rows).sort_values("PF", ascending=False)
+    print("\n=== 【全13ペア 1時間足 期待値ランキング（730日）】 ===")
+    print(out.to_string(index=False, formatters={"純pips": "{:+,.1f}".format, "PF": "{:.2f}".format, "勝率": "{:.1f}%".format, "最大DD": "{:+,.1f}".format}))
+
+    for risk_pct in [2.0, 3.0, 5.0]:
+        good_pairs = out[out["PF"] >= 1.20]["ペア"].tolist()
+        merged = sorted([tr for p in good_pairs for tr in all_trades[p]], key=lambda x: x["time"])
+        cap, peak, max_dd_pct = 500000.0, 500000.0, 0.0
+        for tr in merged:
+            risk_yen = cap * (risk_pct / 100.0)
+            lot = min(max(round((risk_yen / (tr["sl_pips"] * 1000.0)), 2), 0.01), 15.0)
+            cap += tr["pnl_pips"] * (lot / 0.01) * 10.0
+            if cap > peak: peak = cap
+            dd = (cap - peak) / peak * 100
+            if dd < max_dd_pct: max_dd_pct = dd
+
+        print(f"\n【採用ペア({len(good_pairs)}ペア: {', '.join(good_pairs)}) | リスク{risk_pct}%複利（初期50万）】")
+        print(f"総回数: {len(merged)}回 | 最終資産: {cap:,.0f}円（純益 {cap-500000:+,.0f}円） | 最大DD: {max_dd_pct:.1f}%")
