@@ -1,209 +1,129 @@
-# ==============================================================================
-# lab_backtest.py [Part 1 / 3]
-# 新戦法バックテスト（決算発表日厳密照合・出尽くし急落リバウンド検証）
-# ==============================================================================
-from concurrent.futures import ThreadPoolExecutor
-import datetime
-import io
-import time
+import warnings
 import numpy as np
 import pandas as pd
-import requests
 import yfinance as yf
-from bs4 import BeautifulSoup
 
-JPX_BASE = "https://" + "www." + "jpx.co.jp"
-HEADERS = {"User-Agent": "Mozilla/5.0"}
+warnings.filterwarnings("ignore")
 
-def get_prime_sample_tickers(limit: int = 400) -> list[str]:
-    url = f"{JPX_BASE}/markets/statistics-equities/misc/01.html"
-    fallback_xls = f"{JPX_BASE}/markets/statistics-equities/misc/tvdivq0000001vg2-att/data_j.xls"
-    try:
-        res = requests.get(url, headers=HEADERS, timeout=20)
-        res.encoding = res.apparent_encoding
-        soup = BeautifulSoup(res.text, "html.parser")
-        xls_url = next(
-            (
-                a["href"] if a["href"].startswith("http") else JPX_BASE + a["href"]
-                for a in soup.find_all("a", href=True)
-                if "data_j" in a["href"] and a["href"].endswith((".xls", ".xlsx"))
-            ),
-            fallback_xls,
-        )
-        xls_data = requests.get(xls_url, headers=HEADERS, timeout=20).content
-        df = pd.read_excel(io.BytesIO(xls_data))
-        codes = []
-        for _, row in df.iterrows():
-            vals = [str(v).strip() for v in row.values]
-            if any("プライム" in v for v in vals):
-                for v in vals:
-                    if len(v) == 4 and v.isdigit():
-                        codes.append(f"{v}.T")
-                        break
-        return codes[:limit]
-    except Exception as e:
-        print(f"[Warn] JPX取得失敗: {e}")
-        return ["7203.T", "8306.T", "6758.T", "9984.T", "8035.T", "6861.T", "9432.T", "4063.T", "6501.T", "8058.T"]
+PAIRS = ["USDJPY=X", "GBPJPY=X", "CADJPY=X", "EURJPY=X", "NZDJPY=X", "USDCAD=X", "GBPUSD=X"]
 
-def fetch_past_earnings_dates(code: str) -> set[datetime.date]:
-    dates: set[datetime.date] = set()
-    try:
-        edf = yf.Ticker(code).earnings_dates
-        if edf is not None and not edf.empty:
-            for ts in edf.index:
-                d = ts.date() if hasattr(ts, "date") else ts
-                dates.add(d)
-    except Exception:
-        pass
-    return dates
+def get_pip(t):
+    return 0.01 if "JPY" in t else 0.0001
 
-def normalize_df(raw: pd.DataFrame, code: str) -> pd.DataFrame | None:
-    if raw is None or raw.empty:
-        return None
-    try:
-        sub = raw[code] if isinstance(raw.columns, pd.MultiIndex) and code in raw.columns.get_level_values(0) else raw
-        sub = sub.dropna(subset=["Open", "High", "Low", "Close"]).copy()
-        return sub if len(sub) >= 100 else None
-    except Exception:
-        return None
-# ==============================================================================
-# lab_backtest.py [Part 2 / 3]
-# 月末月初アノマリー ＋ 候補銘柄限定・決算発表日照合ロジック
-# ==============================================================================
-def backtest_month_turn_anomaly(period: str = "2y") -> None:
-    print("=== ① 月末月初アノマリー検証（1306.T TOPIX連動ETF / 過去2年） ===")
-    df = yf.download("1306.T", period=period, progress=False)
+def fetch_h1(ticker):
+    df = yf.download(ticker, period="730d", interval="1h", progress=False)
+    if df.empty:
+        return pd.DataFrame()
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
-    df = df.dropna(subset=["Open", "Close"]).copy()
-    df["ym"] = df.index.to_period("M")
+    df = df[["Open", "High", "Low", "Close"]].dropna()
+    df.index = df.index.tz_localize("UTC").tz_convert("Asia/Tokyo") if df.index.tz is None else df.index.tz_convert("Asia/Tokyo")
 
-    trades = []
-    months = sorted(df["ym"].unique())
-    for i in range(len(months) - 1):
-        cur_m = df[df["ym"] == months[i]]
-        next_m = df[df["ym"] == months[i + 1]]
-        if cur_m.empty or next_m.empty:
+    c, h, l = df["Close"], df["High"], df["Low"]
+    tr = pd.concat([h - l, (h - c.shift(1)).abs(), (l - c.shift(1)).abs()], axis=1).max(axis=1)
+    df["atr"] = tr.rolling(14).mean()
+    df["ma_s"] = c.ewm(span=20, adjust=False).mean()
+    df["ma_m"] = c.ewm(span=50, adjust=False).mean()
+    df["ema200"] = c.ewm(span=200, adjust=False).mean()
+    df["ma_s_slope"] = df["ma_s"].diff(1)
+    df["ma_m_slope"] = df["ma_m"].diff(3)
+
+    e12, e26 = c.ewm(span=12, adjust=False).mean(), c.ewm(span=26, adjust=False).mean()
+    df["macd"] = e12 - e26
+    return df.dropna()
+
+def get_filtered_signals(df, use_ema200=True):
+    sig = np.zeros(len(df))
+    for i in range(30, len(df)):
+        hr = df.index[i].hour
+        if 6 <= hr <= 8:
             continue
-        buy_p = float(cur_m["Close"].iloc[-1])
-        sell_p = float(next_m["Close"].iloc[0])
-        trades.append(((sell_p - buy_p) / buy_p) * 100.0)
+        row = df.iloc[i]
+        slope = df["ma_m_slope"].iloc[i-20:i]
 
-    if not trades:
-        return
-    wins = [r for r in trades if r > 0]
-    losses = [r for r in trades if r <= 0]
-    pf = (sum(wins) / abs(sum(losses))) if losses and sum(losses) != 0 else 99.9
-    print(f"試行回数: {len(trades)}回 | 勝率: {len(wins)/len(trades)*100:.1f}% | PF: {pf:.2f} | 平均損益: {np.mean(trades):+.2f}% | 累計単利: {sum(trades):+.2f}%\n")
+        if row["macd"] > 0 and slope.iloc[0] < 0 and row["ma_m_slope"] > 0:
+            if not use_ema200 or row["Close"] > row["ema200"]:
+                if (df["ma_s"].iloc[i-15:i] > df["ma_m"].iloc[i-15:i]).any():
+                    if row["Low"] <= row["ma_m"] and row["Close"] > row["Open"]:
+                        sig[i] = 1
+        elif row["macd"] < 0 and slope.iloc[0] > 0 and row["ma_m_slope"] < 0:
+            if not use_ema200 or row["Close"] < row["ema200"]:
+                if (df["ma_s"].iloc[i-15:i] < df["ma_m"].iloc[i-15:i]).any():
+                    if row["High"] >= row["ma_m"] and row["Close"] < row["Open"]:
+                        sig[i] = -1
+    return sig
+def sim_high_winrate(df, pip, spread, signals, sl_buf_atr=0.5, half_tp_atr=1.5):
+    gp, gl, wins, losses, max_dd, eq = 0.0, 0.0, 0, 0, 0.0, 0.0
+    pos = None
 
-def backtest_earnings_crash_rebound(tickers: list[str], period: str = "2y") -> None:
-    print(f"=== ③ 決算後出尽くし急落リバウンド検証（対象{len(tickers)}銘柄 / 過去2年） ===")
-    raw_candidates: list[dict] = []
-    chunk_size = 100
+    for i in range(1, len(df)):
+        row = df.iloc[i]
+        h, l, c = row["High"], row["Low"], row["Close"]
 
-    for i in range(0, len(tickers), chunk_size):
-        chunk = tickers[i : i + chunk_size]
-        data = yf.download(chunk, period=period, group_by="ticker", threads=True, progress=False)
-        for code in chunk:
-            df = normalize_df(data, code)
-            if df is None:
-                continue
-            dates = [ts.date() for ts in df.index]
-            c, o, h, l, v = df["Close"].values, df["Open"].values, df["High"].values, df["Low"].values, df["Volume"].values
-            ma75 = pd.Series(c).rolling(75).mean().values
-            vol20 = pd.Series(v).rolling(20).mean().values
-            turnover20 = pd.Series(c * v).rolling(20).mean().values
-            ret1d = pd.Series(c).pct_change().values * 100.0
+        if pos is not None:
+            atr0 = pos["atr"]
+            buf = atr0 * sl_buf_atr
 
-            idx = 80
-            while idx < len(df) - 8:
-                if turnover20[idx] < 500_000_000 or np.isnan(ma75[idx]):
-                    idx += 1
-                    continue
-                trend_ok = (ma75[idx] > ma75[idx - 5]) and (c[idx] >= ma75[idx] * 0.95)
-                crash_k = next(
-                    (k for k in range(1, 4) if (ret1d[idx - k] <= -8.0) and (v[idx - k] >= vol20[idx - k] * 2.5)),
-                    None,
-                )
-                rebound_bar = (c[idx] > o[idx]) and (c[idx] > c[idx - 1])
+            if pos["side"] == "BUY":
+                # 1. 半分利確（ATR×1.5到達で50%確定＆残りは建値ストップ）
+                if not pos["half_done"] and h >= pos["entry"] + atr0 * half_tp_atr:
+                    pos["half_done"] = True
+                    pos["half_pnl"] = (atr0 * half_tp_atr) / pip * 0.5
 
-                if trend_ok and crash_k is not None and rebound_bar:
-                    ep = o[idx + 1]
-                    if ep <= 0 or ep > c[idx] * 1.02:
-                        idx += 1
-                        continue
-                    tp, sl = ep * 1.06, ep * 0.96
-                    exit_ret = None
-                    for hold in range(1, 8):
-                        d_i = idx + hold
-                        if l[d_i] <= sl:
-                            exit_ret = -4.0
-                            break
-                        if h[d_i] >= tp:
-                            exit_ret = 6.0
-                            break
-                        if hold == 7:
-                            exit_ret = ((c[d_i] - ep) / ep) * 100.0
-                    if exit_ret is not None:
-                        crash_idx = idx - crash_k
-                        prev_td = dates[crash_idx - 1] if crash_idx >= 1 else dates[crash_idx]
-                        raw_candidates.append({
-                            "code": code,
-                            "crash_date": dates[crash_idx],
-                            "prev_td": prev_td,
-                            "entry_date": dates[idx + 1],
-                            "ret": exit_ret,
-                        })
-                        idx += 5
-                        continue
-                idx += 1
-        time.sleep(0.5)
+                sl_p = pos["entry"] if pos["half_done"] else (pos["entry"] - atr0 * 2.5)
+                if l <= sl_p:
+                    rem_pnl = (sl_p - pos["entry"]) / pip * (0.5 if pos["half_done"] else 1.0)
+                    tot_pnl = pos["half_pnl"] + rem_pnl
+                    if tot_pnl > 0: gp += tot_pnl; wins += 1
+                    else: gl += abs(tot_pnl); losses += 1
+                    eq += tot_pnl; pos = None
+                elif (not pos["half_done"] and row["ma_s_slope"] <= 0 and h < row["ma_m"] - buf) or (row["ma_s"] < row["ma_m"] and c > pos["entry"]):
+                    rem_pnl = (c - pos["entry"]) / pip * (0.5 if pos["half_done"] else 1.0)
+                    tot_pnl = pos["half_pnl"] + rem_pnl
+                    if tot_pnl > 0: gp += tot_pnl; wins += 1
+                    else: gl += abs(tot_pnl); losses += 1
+                    eq += tot_pnl; pos = None
 
-    unique_codes = sorted({x["code"] for x in raw_candidates})
-    print(f"チャート条件合致: {len(raw_candidates)}件（{len(unique_codes)}銘柄）→ 該当銘柄のみ過去決算日を照合中...")
-# ==============================================================================
-# lab_backtest.py [Part 3 / 3]
-# 決算日一致トレードの抽出・比較レポート出力
-# ==============================================================================
-    earnings_map: dict[str, set[datetime.date]] = {}
-    with ThreadPoolExecutor(max_workers=4) as ex:
-        fut_map = {ex.submit(fetch_past_earnings_dates, code): code for code in unique_codes}
-        for fut, code in fut_map.items():
-            earnings_map[code] = fut.result()
+            else:  # SELL
+                if not pos["half_done"] and l <= pos["entry"] - atr0 * half_tp_atr:
+                    pos["half_done"] = True
+                    pos["half_pnl"] = (atr0 * half_tp_atr) / pip * 0.5
 
-    earnings_verified = []
-    non_earnings = []
-    for cand in raw_candidates:
-        ed_set = earnings_map.get(cand["code"], set())
-        # 急落当日(場中決算)または前営業日(引け後決算)がカレンダー上の決算日と一致するか判定
-        is_post_earnings = any(
-            (cand["prev_td"] <= ed <= cand["crash_date"])
-            for ed in ed_set
-        )
-        if is_post_earnings:
-            earnings_verified.append(cand)
-        else:
-            non_earnings.append(cand)
+                sl_p = pos["entry"] if pos["half_done"] else (pos["entry"] + atr0 * 2.5)
+                if h >= sl_p:
+                    rem_pnl = (pos["entry"] - sl_p) / pip * (0.5 if pos["half_done"] else 1.0)
+                    tot_pnl = pos["half_pnl"] + rem_pnl
+                    if tot_pnl > 0: gp += tot_pnl; wins += 1
+                    else: gl += abs(tot_pnl); losses += 1
+                    eq += tot_pnl; pos = None
+                elif (not pos["half_done"] and row["ma_s_slope"] >= 0 and l > row["ma_m"] + buf) or (row["ma_s"] > row["ma_m"] and c < pos["entry"]):
+                    rem_pnl = (pos["entry"] - c) / pip * (0.5 if pos["half_done"] else 1.0)
+                    tot_pnl = pos["half_pnl"] + rem_pnl
+                    if tot_pnl > 0: gp += tot_pnl; wins += 1
+                    else: gl += abs(tot_pnl); losses += 1
+                    eq += tot_pnl; pos = None
 
-    def _print_stats(label: str, items: list[dict]) -> None:
-        if not items:
-            print(f"[{label}] 該当トレード: 0件")
-            return
-        rets = [x["ret"] for x in items]
-        wins = [r for r in rets if r > 0]
-        losses = [r for r in rets if r <= 0]
-        pf = (sum(wins) / abs(sum(losses))) if losses and sum(losses) != 0 else 99.9
-        print(f"[{label}] 取引数: {len(rets)}回 | 勝率: {len(wins)/len(rets)*100:.1f}% | PF: {pf:.2f} | 平均損益: {np.mean(rets):+.2f}%")
+            if eq < max_dd:
+                max_dd = eq
 
-    print("\n--- 検証結果比較 ---")
-    _print_stats("決算発表直後（本命）", earnings_verified)
-    _print_stats("決算以外の急落（参考）", non_earnings)
-    if earnings_verified:
-        print("\n直近の決算後リバウンド成立例（最大5件）:")
-        for sample in earnings_verified[-5:]:
-            print(f" ・{sample['code']} | 急落日:{sample['crash_date']} -> 買付日:{sample['entry_date']} | 損益:{sample['ret']:+.2f}%")
+        if pos is None and signals[i] != 0:
+            ent = (c + spread * pip) if signals[i] == 1 else c
+            pos = {"side": "BUY" if signals[i] == 1 else "SELL", "entry": ent, "atr": row["atr"], "half_done": False, "half_pnl": 0.0}
+
+    tot = wins + losses
+    pf = (gp / gl) if gl > 0 else 99.9
+    return {"純pips": gp - gl, "PF": pf, "勝率": (wins/tot*100) if tot else 0, "回数": tot, "最大DD": max_dd}
 
 if __name__ == "__main__":
-    backtest_month_turn_anomaly(period="2y")
-    sample_tickers = get_prime_sample_tickers(limit=400)
-    backtest_earnings_crash_rebound(sample_tickers, period="2y")
+    print("勝率改善版（EMA200順張り＋SL猶予＋半分利確）スキャン中...")
+    rows = []
+    for t in PAIRS:
+        df = fetch_h1(t)
+        if df.empty: continue
+        sp = 1.2 if "JPY" in t else 1.5
+        r = sim_high_winrate(df, get_pip(t), sp, get_filtered_signals(df, use_ema200=True))
+        rows.append({"ペア": t.replace("=X", ""), **r})
+
+    out = pd.DataFrame(rows).sort_values("PF", ascending=False)
+    print("\n=== 【勝率改善版：7ペア成績（730日）】 ===")
+    print(out.to_string(index=False, formatters={"純pips": "{:+,.1f}".format, "PF": "{:.2f}".format, "勝率": "{:.1f}%".format, "最大DD": "{:+,.1f}".format}))
