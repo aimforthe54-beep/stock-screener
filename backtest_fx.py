@@ -81,9 +81,6 @@ def analyze_usdjpy_losses(df):
                        "ma_gap": ma_gap_atr, "prev_rng": prev_range_atr, "cur_rng": cur_range_atr,
                        "above_200": 1 if c < row["ema200"] else 0}
     return pd.DataFrame(records)
-import pandas as pd
-from bt_v6_part1 import fetch_usdjpy, analyze_usdjpy_losses
-
 def eval_sub(sub, name, show_streak=False):
     if len(sub) == 0:
         return
@@ -128,10 +125,14 @@ if __name__ == "__main__":
     c_sym_200 = rdf["above_200"] == 1
     c_asym_200 = (rdf["side"] == "BUY") | c_sell_200
 
-    eval_sub(rdf, "0. V6 現行（EMA200制限なし）", True)
-    eval_sub(rdf[c_buy_200], "1. 買いのみ（EMA200上限定）", True)
-    eval_sub(rdf[c_sell_200], "2. 売りのみ（EMA200下限定）", True)
-    eval_sub(rdf[c_asym_200], "3. 非対称（買い自由 ＋ 売りEMA200下）", True)
-    eval_sub(rdf[c_sym_200], "4. 完全対称（買いEMA200上 ＋ 売りEMA200下）", True)
-    eval_sub(rdf[c_sym_200 & (rdf["hr"] != 23)], "5. 完全対称 ＋ JST 23時台除外", True)
-    eval_sub(rdf[c_sym_200 & (~rdf["hr"].isin([23, 2]))], "6. 完全対称 ＋ JST 23時・2時台除外", True)
+    eval_combo_list = [
+        (rdf, "0. V6 現行（EMA200制限なし）"),
+        (rdf[c_buy_200], "1. 買いのみ（EMA200上限定）"),
+        (rdf[c_sell_200], "2. 売りのみ（EMA200下限定）"),
+        (rdf[c_asym_200], "3. 非対称（買い自由 ＋ 売りEMA200下）"),
+        (rdf[c_sym_200], "4. 完全対称（買いEMA200上 ＋ 売りEMA200下）"),
+        (rdf[c_sym_200 & (rdf["hr"] != 23)], "5. 完全対称 ＋ JST 23時台除外"),
+        (rdf[c_sym_200 & (~rdf["hr"].isin([23, 2]))], "6. 完全対称 ＋ JST 23時・2時台除外"),
+    ]
+    for sub_df, label in eval_combo_list:
+        eval_sub(sub_df, label, True)
