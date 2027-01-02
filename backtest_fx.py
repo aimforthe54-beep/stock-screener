@@ -10,102 +10,130 @@ PAIRS = ["USDJPY=X", "GBPJPY=X", "CADJPY=X", "EURJPY=X", "NZDJPY=X", "USDCAD=X",
 def get_pip(t):
     return 0.01 if "JPY" in t else 0.0001
 
-def fetch_h1(ticker):
+def fetch_features(ticker):
     df = yf.download(ticker, period="730d", interval="1h", progress=False)
     if df.empty: return pd.DataFrame()
     if isinstance(df.columns, pd.MultiIndex): df.columns = df.columns.get_level_values(0)
     df = df[["Open", "High", "Low", "Close"]].dropna()
     df.index = df.index.tz_localize("UTC").tz_convert("Asia/Tokyo") if df.index.tz is None else df.index.tz_convert("Asia/Tokyo")
 
-    c, h, l = df["Close"], df["High"], df["Low"]
+    c, h, l, o = df["Close"], df["High"], df["Low"], df["Open"]
     tr = pd.concat([h - l, (h - c.shift(1)).abs(), (l - c.shift(1)).abs()], axis=1).max(axis=1)
     df["atr"] = tr.rolling(14).mean()
     df["ma_s"] = c.ewm(span=20, adjust=False).mean()
     df["ma_m"] = c.ewm(span=50, adjust=False).mean()
     df["ma_s_slope"] = df["ma_s"].diff(1)
     df["ma_m_slope"] = df["ma_m"].diff(3)
+
     e12, e26 = c.ewm(span=12, adjust=False).mean(), c.ewm(span=26, adjust=False).mean()
     df["macd"] = e12 - e26
+    df["macd_hist"] = df["macd"] - df["macd"].ewm(span=9, adjust=False).mean()
+
+    # RSI(14) & ADX(14)
+    delta = c.diff()
+    gain = delta.clip(lower=0).ewm(alpha=1/14, adjust=False).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean()
+    df["rsi"] = 100 - (100 / (1 + gain / loss.replace(0, np.nan)))
+
+    up, dn = h.diff(), -l.diff()
+    pdm = np.where((up > dn) & (up > 0), up, 0.0)
+    ndm = np.where((dn > up) & (dn > 0), dn, 0.0)
+    pdi = 100 * pd.Series(pdm, index=df.index).ewm(alpha=1/14, adjust=False).mean() / df["atr"]
+    ndi = 100 * pd.Series(ndm, index=df.index).ewm(alpha=1/14, adjust=False).mean() / df["atr"]
+    df["adx"] = (100 * (pdi - ndi).abs() / (pdi + ndi).replace(0, np.nan)).ewm(alpha=1/14, adjust=False).mean()
     return df.dropna()
 
-def get_signals(df):
-    sig = np.zeros(len(df))
+def collect_trade_features(df, pip, spread):
+    records = []
+    pos = None
+
     for i in range(30, len(df)):
-        if 6 <= df.index[i].hour <= 8: continue
-        row, slope = df.iloc[i], df["ma_m_slope"].iloc[i-20:i]
-        if row["macd"] > 0 and slope.iloc[0] < 0 and row["ma_m_slope"] > 0:
-            if (df["ma_s"].iloc[i-15:i] > df["ma_m"].iloc[i-15:i]).any() and row["Low"] <= row["ma_m"] and row["Close"] > row["Open"]:
-                sig[i] = 1
-        elif row["macd"] < 0 and slope.iloc[0] > 0 and row["ma_m_slope"] < 0:
-            if (df["ma_s"].iloc[i-15:i] < df["ma_m"].iloc[i-15:i]).any() and row["High"] >= row["ma_m"] and row["Close"] < row["Open"]:
-                sig[i] = -1
-    return sig
-def run_portfolio_capped(pairs, data, sigs, max_pos=3, risk_pct=3.0):
-    common_idx = data[pairs[0]].index
-    for t in pairs[1:]: common_idx = common_idx.intersection(data[t].index)
+        row = df.iloc[i]
+        ts = df.index[i]
+        h, l, c, o = row["High"], row["Low"], row["Close"], row["Open"]
 
-    active = {}
-    cap, peak, max_dd_pct, tot_trades = 500000.0, 500000.0, 0.0, 0
-
-    for idx_i, ts in enumerate(common_idx):
-        if idx_i < 10: continue
-
-        # 1. 保有中ポジションの決済判定
-        for t in list(active.keys()):
-            df = data[t]
-            row = df.loc[ts]
-            pip = get_pip(t)
-            pos = active[t]
-            h, l, c = row["High"], row["Low"], row["Close"]
-            closed, pnl_pips = False, 0.0
-
+        if pos is not None:
+            closed, pnl = False, 0.0
             if pos["side"] == "BUY":
-                if l <= pos["entry"] - pos["atr"] * 2.5: pnl_pips = -pos["atr"] * 2.5 / pip; closed = True
+                if l <= pos["entry"] - pos["atr"] * 2.5: pnl = -pos["atr"] * 2.5 / pip; closed = True
                 elif (row["ma_s_slope"] <= 0 and h < row["ma_m"]) or (row["ma_s"] < row["ma_m"] and c > pos["entry"]):
-                    pnl_pips = (c - pos["entry"]) / pip; closed = True
+                    pnl = (c - pos["entry"]) / pip; closed = True
             else:
-                if h >= pos["entry"] + pos["atr"] * 2.5: pnl_pips = -pos["atr"] * 2.5 / pip; closed = True
+                if h >= pos["entry"] + pos["atr"] * 2.5: pnl = -pos["atr"] * 2.5 / pip; closed = True
                 elif (row["ma_s_slope"] >= 0 and l > row["ma_m"]) or (row["ma_s"] > row["ma_m"] and c < pos["entry"]):
-                    pnl_pips = (pos["entry"] - c) / pip; closed = True
+                    pnl = (pos["entry"] - c) / pip; closed = True
 
             if closed:
-                cap += pnl_pips * (pos["lot"] / 0.01) * 10.0
-                tot_trades += 1
-                if cap > peak: peak = cap
-                dd = (cap - peak) / peak * 100.0
-                if dd < max_dd_pct: max_dd_pct = dd
-                del active[t]
+                pos["pnl"] = pnl
+                pos["is_win"] = 1 if pnl > 0 else 0
+                records.append(pos)
+                pos = None
+            continue
 
-        # 2. 新規エントリー（同時保有数 max_pos 以内に制限）
-        for t in pairs:
-            if len(active) >= max_pos: break
-            if t in active: continue
-            df = data[t]
-            loc = df.index.get_loc(ts)
-            if sigs[t][loc] != 0:
-                row = df.iloc[loc]
-                pip = get_pip(t)
-                sp = 1.2 if "JPY" in t else 1.5
-                sl_pips = (row["atr"] * 2.5) / pip
-                lot = min(max(round(((cap * (risk_pct / 100.0)) / (sl_pips * 1000.0)), 2), 0.01), 15.0)
-                ent = (row["Close"] + sp * pip) if sigs[t][loc] == 1 else row["Close"]
-                active[t] = {"side": "BUY" if sigs[t][loc] == 1 else "SELL", "entry": ent, "atr": row["atr"], "lot": lot}
+        if 6 <= ts.hour <= 8: continue
+        slope = df["ma_m_slope"].iloc[i-20:i]
+        atr = row["atr"]
+        if atr <= 0: continue
 
-    return {"最終資産": cap, "純益": cap - 500000.0, "最大DD": max_dd_pct, "回数": tot_trades}
+        # BUYエントリー特徴量記録
+        if row["macd"] > 0 and slope.iloc[0] < 0 and row["ma_m_slope"] > 0:
+            if (df["ma_s"].iloc[i-15:i] > df["ma_m"].iloc[i-15:i]).any() and l <= row["ma_m"] and c > o:
+                pos = {
+                    "side": "BUY", "entry": c + spread * pip, "atr": atr, "hour": ts.hour,
+                    "slope_norm": abs(row["ma_m_slope"]) / atr,
+                    "pen_atr": (row["ma_m"] - l) / atr,
+                    "body_atr": abs(c - o) / atr,
+                    "adx": row["adx"], "rsi": row["rsi"],
+                    "macd_accel": 1 if row["macd_hist"] > df["macd_hist"].iloc[i-1] else 0
+                }
+        # SELLエントリー特徴量記録
+        elif row["macd"] < 0 and slope.iloc[0] > 0 and row["ma_m_slope"] < 0:
+            if (df["ma_s"].iloc[i-15:i] < df["ma_m"].iloc[i-15:i]).any() and h >= row["ma_m"] and c < o:
+                pos = {
+                    "side": "SELL", "entry": c, "atr": atr, "hour": ts.hour,
+                    "slope_norm": abs(row["ma_m_slope"]) / atr,
+                    "pen_atr": (h - row["ma_m"]) / atr,
+                    "body_atr": abs(c - o) / atr,
+                    "adx": row["adx"], "rsi": 100.0 - row["rsi"],
+                    "macd_accel": 1 if row["macd_hist"] < df["macd_hist"].iloc[i-1] else 0
+                }
+    return records
 
 if __name__ == "__main__":
-    print("同時保有制限（リスク分散）シミュレーション中...")
-    data = {t: fetch_h1(t) for t in PAIRS}
-    sigs = {t: get_signals(data[t]) for t in PAIRS}
-    core4 = ["USDJPY=X", "EURJPY=X", "GBPJPY=X", "NZDJPY=X"]
+    print("全7ペアの勝ち/負けトレード特徴量を解析中...")
+    all_rec = []
+    for t in PAIRS:
+        df = fetch_features(t)
+        if df.empty: continue
+        sp = 1.2 if "JPY" in t else 1.5
+        all_rec.extend(collect_trade_features(df, get_pip(t), sp))
 
-    configs = [
-        ("7ペア・制限なし(7枠)・リスク3%", PAIRS, 7, 3.0),
-        ("7ペア・上限3枠制限・リスク3%", PAIRS, 3, 3.0),
-        ("厳選4ペア・上限2枠制限・リスク3%", core4, 2, 3.0),
-        ("厳選4ペア・上限3枠制限・リスク4%", core4, 3, 4.0),
+    rdf = pd.DataFrame(all_rec)
+    wins = rdf[rdf["is_win"] == 1]
+    loss = rdf[rdf["is_win"] == 0]
+
+    print(f"\n=== 【1】勝ちトレード({len(wins)}回) vs 負けトレード({len(loss)}回) エントリー時平均比較 ===")
+    cols = ["slope_norm", "pen_atr", "body_atr", "adx", "rsi", "macd_accel"]
+    labels = ["中期MA傾きの強さ(ATR比)", "中期MAへの押し目深さ(ATR比)", "反発足の実体大きさ(ATR比)", "ADX(トレンド強度)", "RSI(順張り余力)", "MACDヒストグラム加速率"]
+    for col, lbl in zip(cols, labels):
+        print(f"{lbl:26s} | 勝ち平均: {wins[col].mean():6.3f} | 負け平均: {loss[col].mean():6.3f}")
+
+    print("\n=== 【2】時間帯別（JST）勝率・純pipsワースト＆ベスト ===")
+    hr_grp = rdf.groupby("hour").agg(回数=("pnl", "count"), 勝率=("is_win", lambda x: x.mean()*100), 純pips=("pnl", "sum"))
+    print(hr_grp.sort_values("純pips", ascending=True).head(6).to_string(formatters={"勝率": "{:.1f}%".format, "純pips": "{:+,.1f}".format}))
+
+    print("\n=== 【3】フィルター効果テスト（地雷条件を除外した場合の変化） ===")
+    tests = [
+        ("フィルターなし（原型）", rdf),
+        ("① MACDヒストグラム加速中のみ", rdf[rdf["macd_accel"] == 1]),
+        ("② ADX >= 20（レンジ相場除外）", rdf[rdf["adx"] >= 20]),
+        ("③ 中期MA傾き強め（slope_norm >= 0.05）", rdf[rdf["slope_norm"] >= 0.05]),
+        ("④ 反発足の実体しっかり（body_atr >= 0.4）", rdf[rdf["body_atr"] >= 0.4]),
+        ("⑤ 押し目深すぎ除外（pen_atr <= 1.0）", rdf[rdf["pen_atr"] <= 1.0]),
     ]
-    print("\n=== 【最大DD抑制：同時保有枠制限 比較結果（初期50万・730日）】 ===")
-    for label, plist, mpos, rpct in configs:
-        r = run_portfolio_capped(plist, data, sigs, mpos, rpct)
-        print(f"{label:28s} | 最終:{r['最終資産']:10,.0f}円 (純益{r['純益']:+10,.0f}円) | 最大DD:{r['最大DD']:6.1f}% | 回数:{r['回数']}回")
+    for name, sub in tests:
+        gp = sub[sub["pnl"] > 0]["pnl"].sum()
+        gl = sub[sub["pnl"] < 0]["pnl"].abs().sum()
+        pf = gp / gl if gl > 0 else 99.9
+        print(f"{name:38s} | 回数:{len(sub):3d}回 | 勝率:{sub['is_win'].mean()*100:5.1f}% | PF:{pf:5.2f} | 純pips:{gp-gl:+8,.1f}")
+
