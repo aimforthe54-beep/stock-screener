@@ -5,10 +5,7 @@ import yfinance as yf
 
 warnings.filterwarnings("ignore")
 
-PAIRS = [
-    "USDJPY=X", "GBPJPY=X", "EURJPY=X", "CADJPY=X", "CHFJPY=X", "AUDJPY=X", "NZDJPY=X",
-    "EURUSD=X", "GBPUSD=X", "AUDUSD=X", "USDCAD=X", "USDCHF=X", "EURGBP=X"
-]
+PAIRS = ["USDJPY=X", "GBPJPY=X", "CADJPY=X", "EURJPY=X", "NZDJPY=X", "USDCAD=X", "GBPUSD=X"]
 
 def get_pip(t):
     return 0.01 if "JPY" in t else 0.0001
@@ -32,6 +29,7 @@ def fetch_h1(ticker):
 
     e12, e26 = c.ewm(span=12, adjust=False).mean(), c.ewm(span=26, adjust=False).mean()
     df["macd"] = e12 - e26
+    df["macd_hist"] = df["macd"] - df["macd"].ewm(span=9, adjust=False).mean()
     return df.dropna()
 
 def get_signals(df):
@@ -52,73 +50,111 @@ def get_signals(df):
                 if row["High"] >= row["ma_m"] and row["Close"] < row["Open"]:
                     sig[i] = -1
     return sig
-def run_pair(df, pip, spread, signals):
+
+def sim_tp_mode(df, pip, spread, signals, mode):
     gp, gl, wins, losses, max_dd, eq = 0.0, 0.0, 0, 0, 0.0, 0.0
     pos = None
-    trades = []
 
     for i in range(1, len(df)):
-        row = df.iloc[i]
-        ts = df.index[i]
+        row, prev = df.iloc[i], df.iloc[i-1]
         h, l, c = row["High"], row["Low"], row["Close"]
 
         if pos is not None:
             closed, pnl = False, 0.0
+            atr0 = pos["atr"]
+
             if pos["side"] == "BUY":
-                if l <= pos["entry"] - pos["atr"] * 2.5:
-                    pnl = -pos["atr"] * 2.5 / pip; closed = True
-                elif (row["ma_s_slope"] <= 0 and h < row["ma_m"]) or (row["ma_s"] < row["ma_m"] and c > pos["entry"]):
+                if h >= pos["entry"] + atr0 * 1.5:
+                    pos["be_active"] = True
+                sl_price = pos["entry"] if (mode == "2_BE_CROSS" and pos["be_active"]) else (pos["entry"] - atr0 * 2.5)
+
+                if l <= sl_price:
+                    pnl = (sl_price - pos["entry"]) / pip; closed = True
+                elif row["ma_s_slope"] <= 0 and h < row["ma_m"]:
                     pnl = (c - pos["entry"]) / pip; closed = True
-            else:
-                if h >= pos["entry"] + pos["atr"] * 2.5:
-                    pnl = -pos["atr"] * 2.5 / pip; closed = True
-                elif (row["ma_s_slope"] >= 0 and l > row["ma_m"]) or (row["ma_s"] > row["ma_m"] and c < pos["entry"]):
+                elif mode in ["1_MA_CROSS", "2_BE_CROSS"] and row["ma_s"] < row["ma_m"] and c > pos["entry"]:
+                    pnl = (c - pos["entry"]) / pip; closed = True
+                elif mode == "3_EMA20_BREAK" and c >= pos["entry"] + atr0 * 1.5 and c < row["ma_s"]:
+                    pnl = (c - pos["entry"]) / pip; closed = True
+                elif mode == "4_MACD_PEAK" and c >= pos["entry"] + atr0 * 1.5 and row["macd_hist"] < prev["macd_hist"]:
+                    pnl = (c - pos["entry"]) / pip; closed = True
+                elif mode == "5_FIXED_TP" and h >= pos["entry"] + atr0 * 6.25:
+                    pnl = (atr0 * 6.25) / pip; closed = True
+
+            else:  # SELL
+                if l <= pos["entry"] - atr0 * 1.5:
+                    pos["be_active"] = True
+                sl_price = pos["entry"] if (mode == "2_BE_CROSS" and pos["be_active"]) else (pos["entry"] + atr0 * 2.5)
+
+                if h >= sl_price:
+                    pnl = (pos["entry"] - sl_price) / pip; closed = True
+                elif row["ma_s_slope"] >= 0 and l > row["ma_m"]:
                     pnl = (pos["entry"] - c) / pip; closed = True
+                elif mode in ["1_MA_CROSS", "2_BE_CROSS"] and row["ma_s"] > row["ma_m"] and c < pos["entry"]:
+                    pnl = (pos["entry"] - c) / pip; closed = True
+                elif mode == "3_EMA20_BREAK" and c <= pos["entry"] - atr0 * 1.5 and c > row["ma_s"]:
+                    pnl = (pos["entry"] - c) / pip; closed = True
+                elif mode == "4_MACD_PEAK" and c <= pos["entry"] - atr0 * 1.5 and row["macd_hist"] > prev["macd_hist"]:
+                    pnl = (pos["entry"] - c) / pip; closed = True
+                elif mode == "5_FIXED_TP" and l <= pos["entry"] - atr0 * 6.25:
+                    pnl = (atr0 * 6.25) / pip; closed = True
 
             if closed:
                 if pnl > 0: gp += pnl; wins += 1
                 else: gl += abs(pnl); losses += 1
                 eq += pnl
                 if eq < max_dd: max_dd = eq
-                trades.append({"time": ts, "pnl_pips": pnl, "sl_pips": (pos["atr"] * 2.5) / pip})
                 pos = None
 
         if pos is None and signals[i] != 0:
             ent = (c + spread * pip) if signals[i] == 1 else c
-            pos = {"side": "BUY" if signals[i] == 1 else "SELL", "entry": ent, "atr": row["atr"]}
+            pos = {"side": "BUY" if signals[i] == 1 else "SELL", "entry": ent, "atr": row["atr"], "be_active": False}
 
     tot = wins + losses
     pf = (gp / gl) if gl > 0 else 99.9
-    return {"純pips": gp - gl, "PF": pf, "勝率": (wins/tot*100) if tot else 0, "回数": tot, "最大DD": max_dd}, trades
+    return {"純pips": gp - gl, "PF": pf, "勝率": (wins/tot*100) if tot else 0, "回数": tot, "最大DD": max_dd}
 
 if __name__ == "__main__":
-    print("全13ペア 1時間足スキャン ＆ 複数ペア複利シミュレーション中...")
-    rows, all_trades = [], {}
-    for t in PAIRS:
-        df = fetch_h1(t)
-        if df.empty:
-            continue
-        sp = 1.2 if "JPY" in t else 1.5
-        res, tr = run_pair(df, get_pip(t), sp, get_signals(df))
-        p_name = t.replace("=X", "")
-        rows.append({"ペア": p_name, **res})
-        all_trades[p_name] = tr
+    print("5大・利確トリガー 一括比較スキャン中（厳選7ペア合計）...")
+    data = {t: fetch_h1(t) for t in PAIRS}
+    sigs = {t: get_signals(data[t]) for t in PAIRS if not data[t].empty}
 
-    out = pd.DataFrame(rows).sort_values("PF", ascending=False)
-    print("\n=== 【全13ペア 1時間足 期待値ランキング（730日）】 ===")
-    print(out.to_string(index=False, formatters={"純pips": "{:+,.1f}".format, "PF": "{:.2f}".format, "勝率": "{:.1f}%".format, "最大DD": "{:+,.1f}".format}))
+    modes = [
+        ("1_MA_CROSS", "①現行：短期/中期MAクロス"),
+        ("2_BE_CROSS", "②建値移動＋MAクロス"),
+        ("3_EMA20_BREAK", "③短期EMA20実体割れ"),
+        ("4_MACD_PEAK", "④MACDヒストグラム反転"),
+        ("5_FIXED_TP", "⑤固定RR(1:2.5)指値"),
+    ]
 
-    for risk_pct in [2.0, 3.0, 5.0]:
-        good_pairs = out[out["PF"] >= 1.20]["ペア"].tolist()
-        merged = sorted([tr for p in good_pairs for tr in all_trades[p]], key=lambda x: x["time"])
-        cap, peak, max_dd_pct = 500000.0, 500000.0, 0.0
-        for tr in merged:
-            risk_yen = cap * (risk_pct / 100.0)
-            lot = min(max(round((risk_yen / (tr["sl_pips"] * 1000.0)), 2), 0.01), 15.0)
-            cap += tr["pnl_pips"] * (lot / 0.01) * 10.0
-            if cap > peak: peak = cap
-            dd = (cap - peak) / peak * 100
-            if dd < max_dd_pct: max_dd_pct = dd
+    summary = []
+    for m_code, m_label in modes:
+        tot_pips, tot_gp_proxy, tot_gl_proxy, tot_tr, worst_dd, wr_list = 0.0, 0.0, 0.0, 0, 0.0, []
+        for t in PAIRS:
+            if data[t].empty: continue
+            sp = 1.2 if "JPY" in t else 1.5
+            r = sim_tp_mode(data[t], get_pip(t), sp, sigs[t], m_code)
+            tot_pips += r["純pips"]
+            tot_tr += r["回数"]
+            wr_list.append(r["勝率"])
+            if r["最大DD"] < worst_dd: worst_dd = r["最大DD"]
+            # 概算PF集計
+            if r["純pips"] > 0: tot_gp_proxy += r["純pips"]
+            else: tot_gl_proxy += abs(r["純pips"])
 
-        print(f"\n【採用ペア({len(good_pairs)}ペア: {', '.join(good_pairs)}) | リスク{risk_pct}%複利（初期50万）】")
-        print(f"総回数: {len(merged)}回 | 最終資産: {cap:,.0f}円（純益 {cap-500000:+,.0f}円） | 最大DD: {max_dd_pct:.1f}%")
+        summary.append({
+            "利確トリガー": m_label,
+            "7ペア合計純pips": tot_pips,
+            "平均勝率": np.mean(wr_list),
+            "総回数": tot_tr,
+            "ワーストDD": worst_dd
+        })
+
+    df_sum = pd.DataFrame(summary).sort_values("7ペア合計純pips", ascending=False)
+    print("\n=== 【5大・利確トリガー 7ペア合計パフォーマンス比較（730日）】 ===")
+    print(df_sum.to_string(index=False, formatters={
+        "7ペア合計純pips": "{:+,.1f}pips".format,
+        "平均勝率": "{:.1f}%".format,
+        "ワーストDD": "{:+,.1f}pips".format
+    }))
+
