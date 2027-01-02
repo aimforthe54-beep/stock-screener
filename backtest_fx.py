@@ -1,6 +1,6 @@
 # ==============================================================================
-# backtest_fx_v42_final_combo.py [Part 1 / 2]
-# FX V42最終候補検証: 両建4段 ＋ 早朝停止(6-8時) ＋ EMA200乖離禁止 ＋ 金曜夜停止
+# backtest_fx_v43_pair_custom.py [Part 1 / 2]
+# FX V43候補検証: 通貨ペア別ナンピン幅・段数 ＆ 優先ペア待機（予約ロック）比較
 # ==============================================================================
 import logging
 import math
@@ -16,20 +16,21 @@ logging.getLogger("yfinance").setLevel(logging.CRITICAL)
 
 CFG = {
     "INITIAL_CAPITAL": 500_000, "MAX_FIRST_LOT": 0.50, "PERIOD_1H": "730d", "INTERVAL_1H": "1h",
-    "BB_PERIOD": 21, "BB_STD": 2.8, "REENTRY_BARS": 4, "SL_PIPS": 250.0, "TP1_PIPS": 60.0,
-    "MAX_USD": 1, "MAX_JPY": 2, "MAX_ADX": 28.0, "MAX_STEPS": 8, "SPACE_PIPS": 85.0,
-    "MINI_START_STEP": 6, "LATE_START_IDX": 5, "LATE_MULT": 1.6, "PREV_BODY_LIMIT_PIPS": 45.0,
+    "BB_PERIOD": 21, "BB_STD": 2.8, "WAIT_BB_STD": 2.4, "REENTRY_BARS": 4, "SL_PIPS": 250.0,
+    "TP1_PIPS": 60.0, "MAX_USD": 1, "MAX_JPY": 2, "MAX_ADX": 28.0, "MINI_START_STEP": 6,
+    "LATE_START_IDX": 5, "LATE_MULT": 1.6, "PREV_BODY_LIMIT_PIPS": 45.0,
     "MAX_HEDGE_STEP": 4, "EMA200_MAX_DIST_PIPS": 250.0,
 }
 WEBHOOK_URL = os.environ.get("DISCORD_FX_WEBHOOK_URL", "").strip()
 
-BEST6_PAIRS: dict[str, tuple[str, float, float, float, str]] = {
-    "USDJPY=X": ("USD/JPY", 0.5, 0.01,   10.0, "JPY_CROSS"),
-    "EURJPY=X": ("EUR/JPY", 0.8, 0.01,   10.0, "JPY_CROSS"),
-    "AUDJPY=X": ("AUD/JPY", 1.0, 0.01,   10.0, "JPY_CROSS"),
-    "EURUSD=X": ("EUR/USD", 0.5, 0.0001, 15.0, "USD_STRAIGHT"),
-    "GBPUSD=X": ("GBP/USD", 0.8, 0.0001, 15.0, "USD_STRAIGHT"),
-    "EURGBP=X": ("EUR/GBP", 0.8, 0.0001, 19.5, "OTHER"),
+# (表示名, スプレッドpips, pip単位, 0.01lot1pip円, グループ, 個別ナンピン幅, 個別最大段数, 優先順位1=最優先)
+PAIR_SPECS: dict[str, tuple[str, float, float, float, str, float, int, int]] = {
+    "EURUSD=X": ("EUR/USD", 0.5, 0.0001, 15.0, "USD_STRAIGHT", 85.0,  8, 1),
+    "GBPUSD=X": ("GBP/USD", 0.8, 0.0001, 15.0, "USD_STRAIGHT", 110.0, 7, 2),
+    "USDJPY=X": ("USD/JPY", 0.5, 0.01,   10.0, "JPY_CROSS",    85.0,  8, 1),
+    "EURJPY=X": ("EUR/JPY", 0.8, 0.01,   10.0, "JPY_CROSS",    90.0,  8, 2),
+    "AUDJPY=X": ("AUD/JPY", 1.0, 0.01,   10.0, "JPY_CROSS",    100.0, 7, 3),
+    "EURGBP=X": ("EUR/GBP", 0.8, 0.0001, 19.5, "OTHER",        60.0,  8, 1),
 }
 
 def calc_indicators(df: pd.DataFrame) -> pd.DataFrame:
@@ -49,7 +50,7 @@ def calc_indicators(df: pd.DataFrame) -> pd.DataFrame:
 def fetch_data() -> tuple[pd.DatetimeIndex, dict[str, pd.DataFrame]]:
     raw_map: dict[str, pd.DataFrame] = {}
     all_times: set[pd.Timestamp] = set()
-    for tk in BEST6_PAIRS:
+    for tk in PAIR_SPECS:
         raw = yf.download(tk, period=CFG["PERIOD_1H"], interval=CFG["INTERVAL_1H"], progress=False)
         if raw is None or raw.empty: continue
         df = raw.copy()
@@ -61,6 +62,7 @@ def fetch_data() -> tuple[pd.DatetimeIndex, dict[str, pd.DataFrame]]:
         c = df["Close"]
         ma21, std21 = c.rolling(CFG["BB_PERIOD"]).mean(), c.rolling(CFG["BB_PERIOD"]).std(ddof=0)
         df["BB_UP"], df["BB_LO"] = ma21 + std21 * CFG["BB_STD"], ma21 - std21 * CFG["BB_STD"]
+        df["WAIT_UP"], df["WAIT_LO"] = ma21 + std21 * CFG["WAIT_BB_STD"], ma21 - std21 * CFG["WAIT_BB_STD"]
         df["MACD"] = c.ewm(span=12, adjust=False).mean() - c.ewm(span=26, adjust=False).mean()
         raw_map[tk] = calc_indicators(df)
         all_times.update(df.index)
@@ -75,34 +77,36 @@ def get_taper_mult(equity: float) -> float:
     else: m = 9 + math.floor((equity - 5_400_000.0) / 2_000_000.0)
     return min(max_m, max(1.0, float(m)))
 
-def is_guard_locked(ts: pd.Timestamp, fri_guard: bool) -> bool:
+def is_guard_locked(ts: pd.Timestamp) -> bool:
     wd, hr, day = ts.weekday(), ts.hour, ts.day
-    if fri_guard and wd == 4 and hr >= 21: return True
+    if wd == 4 and hr >= 21: return True
     if (wd == 4 and 1 <= day <= 7 and hr >= 21) or (wd == 5 and 2 <= day <= 8 and hr == 0): return True
     if day in (12, 13, 14) and wd in (1, 2, 3, 4) and (hr >= 21 or hr <= 2): return True
     if 15 <= day <= 21 and ((wd == 3 and hr <= 4) or (wd == 3 and 13 <= hr <= 16)): return True
     return False
 # ==============================================================================
-# backtest_fx_v42_final_combo.py [Part 2 / 2]
-# シミュレーション実行・合算比較レポート出力
+# backtest_fx_v43_pair_custom.py [Part 2 / 2]
+# シミュレーション実行・比較レポート出力
 # ==============================================================================
-def run_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], dawn_guard: bool, ema_guard: bool, fri_guard: bool) -> dict[str, Any]:
+def run_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], use_custom_pair: bool, use_prio_wait: bool) -> dict[str, Any]:
     init_cap = float(CFG["INITIAL_CAPITAL"])
     equity, peak_eq, max_dd_closed, max_dd_float, recover_ts = init_cap, init_cap, 0.0, 0.0, None
-    max_pos, space_pips, mini_start, late_idx, late_mult = CFG["MAX_STEPS"], CFG["SPACE_PIPS"], CFG["MINI_START_STEP"], CFG["LATE_START_IDX"], CFG["LATE_MULT"]
-    nanpin_profit_yen, mini_profit_yen = 1000.0 * (space_pips / 50.0), 100.0 * (space_pips / 50.0)
+    mini_start, late_idx, late_mult = CFG["MINI_START_STEP"], CFG["LATE_START_IDX"], CFG["LATE_MULT"]
     states = {tk: {"BUY": {"pos": [], "last_exit": -999, "mult": 1.0}, "SELL": {"pos": [], "last_exit": -999, "mult": 1.0}} for tk in aligned}
     trades, deep_cnt = [], 0
+    ordered_tks = sorted(aligned.keys(), key=lambda k: PAIR_SPECS[k][7])
 
     for i in range(210, len(timeline)):
         ts = timeline[i]
-        cal_locked = is_guard_locked(ts, fri_guard)
-        is_dawn = dawn_guard and (6 <= ts.hour <= 8)
+        cal_locked, is_dawn = is_guard_locked(ts), (6 <= ts.hour <= 8)
 
-        for tk, df in aligned.items():
-            row = df.iloc[i]
+        for tk in ordered_tks:
+            row = aligned[tk].iloc[i]
             if pd.isna(row["Close"]) or pd.isna(row["BB_UP"]): continue
-            _, spread_pips, pip_size, yen_per_pip_001, _ = BEST6_PAIRS[tk]
+            _, spread_pips, pip_size, yen_per_pip_001, _, c_space, c_steps, _ = PAIR_SPECS[tk]
+            space_pips = c_space if use_custom_pair else 85.0
+            max_pos = c_steps if use_custom_pair else 8
+            nanpin_profit_yen, mini_profit_yen = 1000.0 * (space_pips / 50.0), 100.0 * (space_pips / 50.0)
             spread_px, space_px, o_px, h_px, l_px = spread_pips * pip_size, space_pips * pip_size, row["Open"], row["High"], row["Low"]
 
             for side in ("BUY", "SELL"):
@@ -138,10 +142,10 @@ def run_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], dawn_g
                         pos.append((max(o_px, max(ep for ep, _ in pos) + space_px) - spread_px, next_unit))
 
         floating_worst = 0.0
-        for tk, df in aligned.items():
-            row = df.iloc[i]
+        for tk in ordered_tks:
+            row = aligned[tk].iloc[i]
             if pd.isna(row["Close"]): continue
-            _, spread_pips, pip_size, yen_per_pip_001, _ = BEST6_PAIRS[tk]
+            _, spread_pips, pip_size, yen_per_pip_001, _, _, _, _ = PAIR_SPECS[tk]
             spread_px = spread_pips * pip_size
             for side in ("BUY", "SELL"):
                 st = states[tk][side]
@@ -150,19 +154,23 @@ def run_sim(timeline: pd.DatetimeIndex, aligned: dict[str, pd.DataFrame], dawn_g
         max_dd_float = min(max_dd_float, (((equity + floating_worst) - peak_eq) / peak_eq) * 100.0)
 
         if cal_locked or is_dawn: continue
-        for tk, df in aligned.items():
+        for tk in ordered_tks:
+            df = aligned[tk]
             row = df.iloc[i]
             if pd.isna(row["Close"]) or pd.isna(row["BB_UP"]) or (not pd.isna(row["ADX_4H"]) and row["ADX_4H"] >= CFG["MAX_ADX"]): continue
-            _, spread_pips, pip_size, _, grp = BEST6_PAIRS[tk]
+            _, spread_pips, pip_size, _, grp, _, _, prio = PAIR_SPECS[tk]
             if not (states[tk]["BUY"]["pos"] or states[tk]["SELL"]["pos"]):
-                grp_cnt = sum(1 for k in states if BEST6_PAIRS[k][4] == grp and (states[k]["BUY"]["pos"] or states[k]["SELL"]["pos"]))
+                grp_cnt = sum(1 for k in states if PAIR_SPECS[k][4] == grp and (states[k]["BUY"]["pos"] or states[k]["SELL"]["pos"]))
+                if use_prio_wait:
+                    higher_near = sum(1 for k in ordered_tks if PAIR_SPECS[k][4] == grp and PAIR_SPECS[k][7] < prio and not (states[k]["BUY"]["pos"] or states[k]["SELL"]["pos"]) and not pd.isna(aligned[k].iloc[i]["WAIT_LO"]) and (aligned[k].iloc[i]["Low"] <= aligned[k].iloc[i]["WAIT_LO"] or aligned[k].iloc[i]["High"] >= aligned[k].iloc[i]["WAIT_UP"]))
+                    grp_cnt += higher_near
                 if (grp == "USD_STRAIGHT" and grp_cnt >= CFG["MAX_USD"]) or (grp == "JPY_CROSS" and grp_cnt >= CFG["MAX_JPY"]): continue
             if abs(df.iloc[i - 1]["Close"] - df.iloc[i - 1]["Open"]) / pip_size >= CFG["PREV_BODY_LIMIT_PIPS"]: continue
             spread_px, cur_mult, macds = spread_pips * pip_size, get_taper_mult(equity), df["MACD"].values
             ema_dist_pips = ((row["Close"] - row["EMA200"]) / pip_size) if not pd.isna(row["EMA200"]) else 0.0
             for side in ("BUY", "SELL"):
                 if len(states[tk]["SELL" if side == "BUY" else "BUY"]["pos"]) > CFG["MAX_HEDGE_STEP"]: continue
-                if ema_guard and ((side == "BUY" and ema_dist_pips <= -CFG["EMA200_MAX_DIST_PIPS"]) or (side == "SELL" and ema_dist_pips >= CFG["EMA200_MAX_DIST_PIPS"])): continue
+                if (side == "BUY" and ema_dist_pips <= -CFG["EMA200_MAX_DIST_PIPS"]) or (side == "SELL" and ema_dist_pips >= CFG["EMA200_MAX_DIST_PIPS"]): continue
                 st = states[tk][side]
                 if st["pos"] or (i - st["last_exit"] <= CFG["REENTRY_BARS"]): continue
                 if sum(1 for a in range(1, 9) if i - a >= 0 and (macds[i - a] < 0 if side == "BUY" else macds[i - a] > 0)) >= 8: continue
@@ -177,13 +185,14 @@ def main() -> None:
     tl, al = fetch_data()
     start_ts = tl[210]
     cases = [
-        ("① 現行V41 (両建4段制限のみ)", False, False, False),
-        ("② V42候補A (早朝6-8時＋EMA200)", True, True, False),
-        ("③ V42候補B (早朝6-8時＋EMA200＋金曜夜)", True, True, True),
+        ("① 現行V42 (一律85pips・優先なし)", False, False),
+        ("② ＋ペア別ナンピン幅・段数のみ", True, False),
+        ("③ ＋優先ペア待機(2.4σ予約)のみ", False, True),
+        ("④ V43候補 (ペア別＋優先待機)", True, True),
     ]
-    lines = ["🏆 **FX V42最終候補 合算検証（730日｜複利本番）**"]
-    for lbl, f_dawn, f_ema, f_fri in cases:
-        r = run_sim(tl, al, f_dawn, f_ema, f_fri)
+    lines = ["🎯 **FX V43候補 ペア別設定 ＆ 優先順位待機 検証（730日）**"]
+    for lbl, f_cust, f_prio in cases:
+        r = run_sim(tl, al, f_cust, f_prio)
         rec = f"**{(r['recover_ts'] - start_ts).days/30.4:.1f}ヶ月**" if r["recover_ts"] else "未達成"
         lines.append(f"・**{lbl}**：{r['cnt']}回 | PF **{r['pf']:.2f}** (SL {r['sl']}/6段+{r['deep']}) | 確定DD {r['mdd_closed']:.1f}% (瞬間 **`{r['mdd']:.1f}%`**) | 回収:{rec} | 最終 **{r['final']/10000:,.1f}万**")
     report = "\n".join(lines)
