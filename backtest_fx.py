@@ -27,10 +27,14 @@ def fetch_h1(ticker):
 
     e12, e26 = c.ewm(span=12, adjust=False).mean(), c.ewm(span=26, adjust=False).mean()
     df["macd"] = e12 - e26
-    df["macd_sig"] = df["macd"].ewm(span=9, adjust=False).mean()
+
+    delta = c.diff()
+    gain = delta.clip(lower=0).ewm(alpha=1/14, adjust=False).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean()
+    df["rsi"] = 100 - (100 / (1 + gain / loss.replace(0, np.nan)))
     return df.dropna()
 
-def get_signals_adv(df, mode="BASE"):
+def get_v5_plus_signals(df, extra="NONE"):
     sig = np.zeros(len(df))
     for i in range(30, len(df)):
         hr = df.index[i].hour
@@ -39,28 +43,28 @@ def get_signals_adv(df, mode="BASE"):
         row, prev = df.iloc[i], df.iloc[i-1]
         c, o, h, l = row["Close"], row["Open"], row["High"], row["Low"]
         slope = df["ma_m_slope"].iloc[i-20:i]
-        body = abs(c - o)
+        prev_mid = (prev["Open"] + prev["Close"]) * 0.5
 
-        # BUY基本条件
+        # BUY (V5基本条件)
         if row["macd"] > 0 and slope.iloc[0] < 0 and row["ma_m_slope"] > 0:
-            if (df["ma_s"].iloc[i-15:i] > df["ma_m"].iloc[i-15:i]).any() and l <= row["ma_m"] and c > o:
-                lower_wick = o - l
+            if (df["ma_s"].iloc[i-15:i] > df["ma_m"].iloc[i-15:i]).any() and l <= row["ma_m"] and c > o and c > prev_mid:
                 ok = True
-                if mode == "1_WICK" and lower_wick < body * 0.8: ok = False
-                if mode == "2_KEEP_GC" and row["ma_s"] <= row["ma_m"]: ok = False
-                if mode == "3_MACD_SIG" and row["macd"] <= row["macd_sig"]: ok = False
-                if mode == "4_PREV_MID" and c <= (prev["Open"] + prev["Close"]) * 0.5: ok = False
+                if extra == "1_RSI50" and row["rsi"] <= 50.0: ok = False
+                if extra == "2_SLOPE_ACCEL" and row["ma_m_slope"] <= df["ma_m_slope"].iloc[i-1]: ok = False
+                if extra == "3_MAS_UP" and row["ma_s_slope"] <= 0: ok = False
+                if extra == "4_PREV_BEAR" and prev["Close"] >= prev["Open"]: ok = False
+                if extra == "5_HIGH_BRK" and c <= prev["High"]: ok = False
                 if ok: sig[i] = 1
 
-        # SELL基本条件
+        # SELL (V5基本条件)
         elif row["macd"] < 0 and slope.iloc[0] > 0 and row["ma_m_slope"] < 0:
-            if (df["ma_s"].iloc[i-15:i] < df["ma_m"].iloc[i-15:i]).any() and h >= row["ma_m"] and c < o:
-                upper_wick = h - o
+            if (df["ma_s"].iloc[i-15:i] < df["ma_m"].iloc[i-15:i]).any() and h >= row["ma_m"] and c < o and c < prev_mid:
                 ok = True
-                if mode == "1_WICK" and upper_wick < body * 0.8: ok = False
-                if mode == "2_KEEP_GC" and row["ma_s"] >= row["ma_m"]: ok = False
-                if mode == "3_MACD_SIG" and row["macd"] >= row["macd_sig"]: ok = False
-                if mode == "4_PREV_MID" and c >= (prev["Open"] + prev["Close"]) * 0.5: ok = False
+                if extra == "1_RSI50" and row["rsi"] >= 50.0: ok = False
+                if extra == "2_SLOPE_ACCEL" and row["ma_m_slope"] >= df["ma_m_slope"].iloc[i-1]: ok = False
+                if extra == "3_MAS_UP" and row["ma_s_slope"] >= 0: ok = False
+                if extra == "4_PREV_BEAR" and prev["Close"] <= prev["Open"]: ok = False
+                if extra == "5_HIGH_BRK" and c >= prev["Low"]: ok = False
                 if ok: sig[i] = -1
     return sig
 def run_portfolio_sim(pairs, data, sigs, risk_pct=3.0):
@@ -114,18 +118,19 @@ def run_portfolio_sim(pairs, data, sigs, risk_pct=3.0):
     return {"純pips": gp - gl, "PF": pf, "勝率": wr, "回数": wins + losses, "最終資産": cap, "最大DD": max_dd_pct}
 
 if __name__ == "__main__":
-    print("追加条件（ヒゲ反発・GC維持・MACDシグナル・前足半値超え）検証中...")
+    print("V5＋追加ダマシ除去フィルター 5パターン検証中...")
     data = {t: fetch_h1(t) for t in PAIRS}
 
     configs = [
-        ("BASE（地雷時間除外のみ）", "BASE"),
-        ("① ヒゲ反発(ヒゲ>=実体0.8倍)", "1_WICK"),
-        ("② 短期MA>中期MA維持(DC前限定)", "2_KEEP_GC"),
-        ("③ MACD > MACDシグナル限定", "3_MACD_SIG"),
-        ("④ 前足実体の半値超え反発", "4_PREV_MID"),
+        ("V5（現在の基準：1,055万）", "NONE"),
+        ("① RSI(14) > 50 モメンタム確認", "1_RSI50"),
+        ("② 中期MA傾きの加速確認", "2_SLOPE_ACCEL"),
+        ("③ 短期MA自体が上向き確定", "3_MAS_UP"),
+        ("④ 1本前が陰線(明確な押し目)", "4_PREV_BEAR"),
+        ("⑤ 1本前の高値完全ブレイク", "5_HIGH_BRK"),
     ]
-    print("\n=== 【追加エントリー条件 比較結果（7ペア・リスク3%複利・初期50万）】 ===")
-    for label, m in configs:
-        sigs = {t: get_signals_adv(data[t], m) for t in PAIRS}
+    print("\n=== 【V5＋ダマシ除去フィルター 比較（7ペア・リスク3%複利・初期50万）】 ===")
+    for label, ext in configs:
+        sigs = {t: get_v5_plus_signals(data[t], ext) for t in PAIRS}
         r = run_portfolio_sim(PAIRS, data, sigs, risk_pct=3.0)
         print(f"{label:28s} | 純pips:{r['純pips']:+8,.1f} | PF:{r['PF']:4.2f} | 勝率:{r['勝率']:4.1f}% | 回数:{r['回数']:3d} | 最終:{r['最終資産']:10,.0f}円 | DD:{r['最大DD']:5.1f}%")
