@@ -23,25 +23,23 @@ def fetch_bb_data(ticker):
     tr = pd.concat([h - l, (h - c.shift(1)).abs(), (l - c.shift(1)).abs()], axis=1).max(axis=1)
     df["atr"] = tr.rolling(14).mean()
 
-    # BB (期間20, 2.0σ)
     df["bb_mid"] = c.rolling(20).mean()
     df["bb_std"] = c.rolling(20).std()
     df["bb_up"] = df["bb_mid"] + 2.0 * df["bb_std"]
     df["bb_dn"] = df["bb_mid"] - 2.0 * df["bb_std"]
     df["bb_width"] = df["bb_up"] - df["bb_dn"]
 
-    # 上下バンドの傾き（同方向エクスパンション判定用）
     df["up_slope"] = df["bb_up"].diff(1)
     df["dn_slope"] = df["bb_dn"].diff(1)
 
-    # 中期MA(50)とその傾き
-    df["ma_m"] = c.ewm(span=50, adjust=False).mean()
-    df["ma_m_slope"] = df["ma_m"].diff(3)
+    # 中期MA(50)をEMA25またはEMA40にすると反応が良くなるためEMA40で検証
+    df["ma_m"] = c.ewm(span=40, adjust=False).mean()
+    df["ma_m_slope"] = df["ma_m"].diff(1)
     return df.dropna()
 
 def get_bb_squeeze_signals(df, pip):
     sig = np.zeros(len(df))
-    flat_th = 2.0 * pip  # フラット判定閾値（2pips以内）
+    flat_th = 0.5 * pip  # 1本あたり0.5pips以内をフラットと判定
 
     for i in range(40, len(df)):
         hr = df.index[i].hour
@@ -49,27 +47,23 @@ def get_bb_squeeze_signals(df, pip):
             continue
 
         row = df.iloc[i]
-        # 過去35〜10本前に「上下バンドとも同方向に下落エクスパンション」していたか
-        past_up = df["up_slope"].iloc[i-35:i-10]
-        past_dn = df["dn_slope"].iloc[i-35:i-10]
-        down_exp = ((past_up < 0) & (past_dn < 0)).sum() >= 6
+        past_up = df["up_slope"].iloc[i-30:i-5]
+        past_dn = df["dn_slope"].iloc[i-30:i-5]
 
-        # 直近でスクイーズ（バンド幅が過去35本最大値の55%以下に収縮）
-        max_w = df["bb_width"].iloc[i-35:i].max()
-        is_squeeze = (row["bb_width"] <= max_w * 0.55)
+        # 過去30〜5本前に「上下バンドが同方向に3回以上進行」していた
+        down_exp = ((past_up < 0) & (past_dn < 0)).sum() >= 3
+        up_exp   = ((past_up > 0) & (past_dn > 0)).sum() >= 3
 
-        # 中期MA傾きがフラット（直前3本が±flat_th以内）からプラス転換
-        prev_slopes = df["ma_m_slope"].iloc[i-4:i].abs()
-        was_flat = (prev_slopes <= flat_th).all()
-        turned_pos = (row["ma_m_slope"] > flat_th)
+        # 直近のバンド幅が過去30本最大の65%以下に収縮（スクイーズ）
+        max_w = df["bb_width"].iloc[i-30:i].max()
+        is_squeeze = (row["bb_width"] <= max_w * 0.65)
 
-        if down_exp and is_squeeze and was_flat and turned_pos and row["Close"] < row["ma_m"]:
+        # 中期MAの傾きがフラット（直前3本平均の絶対値がflat_th以下）からプラス/マイナスへ転換
+        was_flat = (df["ma_m_slope"].iloc[i-4:i].abs().mean() <= flat_th)
+
+        if down_exp and is_squeeze and was_flat and row["ma_m_slope"] > flat_th and row["Close"] > row["Open"]:
             sig[i] = 1
-
-        # 売り（完全対称：上昇エクスパンション -> スクイーズ -> 中期MAフラットからマイナス転換）
-        up_exp = ((past_up > 0) & (past_dn > 0)).sum() >= 6
-        turned_neg = (row["ma_m_slope"] < -flat_th)
-        if up_exp and is_squeeze and was_flat and turned_neg and row["Close"] > row["ma_m"]:
+        elif up_exp and is_squeeze and was_flat and row["ma_m_slope"] < -flat_th and row["Close"] < row["Open"]:
             sig[i] = -1
 
     return sig
@@ -84,7 +78,6 @@ def run_bb_sim(df, pip, spread, signals, tp_mode="MID_MA"):
         if pos is not None:
             closed, pnl = False, 0.0
             if pos["side"] == "BUY":
-                # 損切り：再びBB上下バンドが同方向（下向き）にエクスパンション、または緊急ATR×2.5逆行
                 re_down_exp = (row["up_slope"] < 0 and row["dn_slope"] < 0 and c < row["bb_dn"])
                 hard_sl = (l <= pos["entry"] - pos["atr"] * 2.5)
                 tp_hit = (h >= row["ma_m"]) if tp_mode == "MID_MA" else (h >= row["bb_up"])
@@ -96,7 +89,7 @@ def run_bb_sim(df, pip, spread, signals, tp_mode="MID_MA"):
                 elif tp_hit and c > pos["entry"]:
                     pnl = (c - pos["entry"]) / pip; closed = True
 
-            else:  # SELL
+            else:
                 re_up_exp = (row["up_slope"] > 0 and row["dn_slope"] > 0 and c > row["bb_up"])
                 hard_sl = (h >= pos["entry"] + pos["atr"] * 2.5)
                 tp_hit = (l <= row["ma_m"]) if tp_mode == "MID_MA" else (l <= row["bb_dn"])
@@ -124,22 +117,21 @@ def run_bb_sim(df, pip, spread, signals, tp_mode="MID_MA"):
     return {"純pips": gp - gl, "PF": pf, "勝率": (wins/tot*100) if tot else 0, "回数": tot, "最大DD": max_dd}
 
 if __name__ == "__main__":
-    print("BBエクスパンション->スクイーズ->MA傾き転換 スキャン中...")
+    print("BBエクスパンション->スクイーズ->MA傾き転換（条件調整版）スキャン中...")
     rows = []
     for t in PAIRS:
         df = fetch_bb_data(t)
-        if df.empty:
-            continue
+        if df.empty: continue
         pip = get_pip(t)
         sp = 1.2 if "JPY" in t else 1.5
         sig = get_bb_squeeze_signals(df, pip)
         p_name = t.replace("=X", "")
 
         r1 = run_bb_sim(df, pip, sp, sig, tp_mode="MID_MA")
-        rows.append({"利確型": "①中期MA到達で利確(原型)", "ペア": p_name, **r1})
+        rows.append({"利確型": "①中期MA到達で利確", "ペア": p_name, **r1})
 
         r2 = run_bb_sim(df, pip, sp, sig, tp_mode="BB_OPP")
-        rows.append({"利確型": "②反対側BB(±2σ)まで伸ばし", "ペア": p_name, **r2})
+        rows.append({"利確型": "②反対側BBまで伸ばし", "ペア": p_name, **r2})
 
     out = pd.DataFrame(rows).sort_values("PF", ascending=False)
     print("\n=== 【BBスクイーズ＆MA傾き転換 検証結果（730日）】 ===")
