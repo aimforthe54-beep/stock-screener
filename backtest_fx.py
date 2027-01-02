@@ -5,12 +5,12 @@ import yfinance as yf
 
 warnings.filterwarnings("ignore")
 
-PAIRS = ["USDJPY=X", "GBPJPY=X", "CADJPY=X", "EURJPY=X", "NZDJPY=X", "USDCAD=X", "GBPUSD=X"]
+PAIRS = ["USDJPY=X", "GBPJPY=X", "EURJPY=X", "CADJPY=X", "EURUSD=X", "GBPUSD=X", "AUDUSD=X"]
 
 def get_pip(t):
     return 0.01 if "JPY" in t else 0.0001
 
-def fetch_h1(ticker):
+def fetch_bb_data(ticker):
     df = yf.download(ticker, period="730d", interval="1h", progress=False)
     if df.empty:
         return pd.DataFrame()
@@ -22,82 +22,91 @@ def fetch_h1(ticker):
     c, h, l = df["Close"], df["High"], df["Low"]
     tr = pd.concat([h - l, (h - c.shift(1)).abs(), (l - c.shift(1)).abs()], axis=1).max(axis=1)
     df["atr"] = tr.rolling(14).mean()
-    df["ma_s"] = c.ewm(span=20, adjust=False).mean()
-    df["ma_m"] = c.ewm(span=50, adjust=False).mean()
-    df["ma_s_slope"] = df["ma_s"].diff(1)
-    df["ma_m_slope"] = df["ma_m"].diff(3)
 
-    e12, e26 = c.ewm(span=12, adjust=False).mean(), c.ewm(span=26, adjust=False).mean()
-    df["macd"] = e12 - e26
-    df["macd_hist"] = df["macd"] - df["macd"].ewm(span=9, adjust=False).mean()
+    # BB (期間20, 2.0σ)
+    df["bb_mid"] = c.rolling(20).mean()
+    df["bb_std"] = c.rolling(20).std()
+    df["bb_up"] = df["bb_mid"] + 2.0 * df["bb_std"]
+    df["bb_dn"] = df["bb_mid"] - 2.0 * df["bb_std"]
+    df["bb_width"] = df["bb_up"] - df["bb_dn"]
+
+    # 上下バンドの傾き（同方向エクスパンション判定用）
+    df["up_slope"] = df["bb_up"].diff(1)
+    df["dn_slope"] = df["bb_dn"].diff(1)
+
+    # 中期MA(50)とその傾き
+    df["ma_m"] = c.ewm(span=50, adjust=False).mean()
+    df["ma_m_slope"] = df["ma_m"].diff(3)
     return df.dropna()
 
-def get_signals(df):
+def get_bb_squeeze_signals(df, pip):
     sig = np.zeros(len(df))
-    for i in range(30, len(df)):
+    flat_th = 2.0 * pip  # フラット判定閾値（2pips以内）
+
+    for i in range(40, len(df)):
         hr = df.index[i].hour
         if 6 <= hr <= 8:
             continue
+
         row = df.iloc[i]
-        slope = df["ma_m_slope"].iloc[i-20:i]
+        # 過去35〜10本前に「上下バンドとも同方向に下落エクスパンション」していたか
+        past_up = df["up_slope"].iloc[i-35:i-10]
+        past_dn = df["dn_slope"].iloc[i-35:i-10]
+        down_exp = ((past_up < 0) & (past_dn < 0)).sum() >= 6
 
-        if row["macd"] > 0 and slope.iloc[0] < 0 and row["ma_m_slope"] > 0:
-            if (df["ma_s"].iloc[i-15:i] > df["ma_m"].iloc[i-15:i]).any():
-                if row["Low"] <= row["ma_m"] and row["Close"] > row["Open"]:
-                    sig[i] = 1
-        elif row["macd"] < 0 and slope.iloc[0] > 0 and row["ma_m_slope"] < 0:
-            if (df["ma_s"].iloc[i-15:i] < df["ma_m"].iloc[i-15:i]).any():
-                if row["High"] >= row["ma_m"] and row["Close"] < row["Open"]:
-                    sig[i] = -1
+        # 直近でスクイーズ（バンド幅が過去35本最大値の55%以下に収縮）
+        max_w = df["bb_width"].iloc[i-35:i].max()
+        is_squeeze = (row["bb_width"] <= max_w * 0.55)
+
+        # 中期MA傾きがフラット（直前3本が±flat_th以内）からプラス転換
+        prev_slopes = df["ma_m_slope"].iloc[i-4:i].abs()
+        was_flat = (prev_slopes <= flat_th).all()
+        turned_pos = (row["ma_m_slope"] > flat_th)
+
+        if down_exp and is_squeeze and was_flat and turned_pos and row["Close"] < row["ma_m"]:
+            sig[i] = 1
+
+        # 売り（完全対称：上昇エクスパンション -> スクイーズ -> 中期MAフラットからマイナス転換）
+        up_exp = ((past_up > 0) & (past_dn > 0)).sum() >= 6
+        turned_neg = (row["ma_m_slope"] < -flat_th)
+        if up_exp and is_squeeze and was_flat and turned_neg and row["Close"] > row["ma_m"]:
+            sig[i] = -1
+
     return sig
-
-def sim_tp_mode(df, pip, spread, signals, mode):
+def run_bb_sim(df, pip, spread, signals, tp_mode="MID_MA"):
     gp, gl, wins, losses, max_dd, eq = 0.0, 0.0, 0, 0, 0.0, 0.0
     pos = None
 
     for i in range(1, len(df)):
-        row, prev = df.iloc[i], df.iloc[i-1]
+        row = df.iloc[i]
         h, l, c = row["High"], row["Low"], row["Close"]
 
         if pos is not None:
             closed, pnl = False, 0.0
-            atr0 = pos["atr"]
-
             if pos["side"] == "BUY":
-                if h >= pos["entry"] + atr0 * 1.5:
-                    pos["be_active"] = True
-                sl_price = pos["entry"] if (mode == "2_BE_CROSS" and pos["be_active"]) else (pos["entry"] - atr0 * 2.5)
+                # 損切り：再びBB上下バンドが同方向（下向き）にエクスパンション、または緊急ATR×2.5逆行
+                re_down_exp = (row["up_slope"] < 0 and row["dn_slope"] < 0 and c < row["bb_dn"])
+                hard_sl = (l <= pos["entry"] - pos["atr"] * 2.5)
+                tp_hit = (h >= row["ma_m"]) if tp_mode == "MID_MA" else (h >= row["bb_up"])
 
-                if l <= sl_price:
-                    pnl = (sl_price - pos["entry"]) / pip; closed = True
-                elif row["ma_s_slope"] <= 0 and h < row["ma_m"]:
+                if hard_sl:
+                    pnl = -pos["atr"] * 2.5 / pip; closed = True
+                elif re_down_exp:
                     pnl = (c - pos["entry"]) / pip; closed = True
-                elif mode in ["1_MA_CROSS", "2_BE_CROSS"] and row["ma_s"] < row["ma_m"] and c > pos["entry"]:
+                elif tp_hit and c > pos["entry"]:
                     pnl = (c - pos["entry"]) / pip; closed = True
-                elif mode == "3_EMA20_BREAK" and c >= pos["entry"] + atr0 * 1.5 and c < row["ma_s"]:
-                    pnl = (c - pos["entry"]) / pip; closed = True
-                elif mode == "4_MACD_PEAK" and c >= pos["entry"] + atr0 * 1.5 and row["macd_hist"] < prev["macd_hist"]:
-                    pnl = (c - pos["entry"]) / pip; closed = True
-                elif mode == "5_FIXED_TP" and h >= pos["entry"] + atr0 * 6.25:
-                    pnl = (atr0 * 6.25) / pip; closed = True
 
             else:  # SELL
-                if l <= pos["entry"] - atr0 * 1.5:
-                    pos["be_active"] = True
-                sl_price = pos["entry"] if (mode == "2_BE_CROSS" and pos["be_active"]) else (pos["entry"] + atr0 * 2.5)
+                re_up_exp = (row["up_slope"] > 0 and row["dn_slope"] > 0 and c > row["bb_up"])
+                hard_sl = (h >= pos["entry"] + pos["atr"] * 2.5)
+                tp_hit = (l <= row["ma_m"]) if tp_mode == "MID_MA" else (l <= row["bb_dn"])
 
-                if h >= sl_price:
-                    pnl = (pos["entry"] - sl_price) / pip; closed = True
-                elif row["ma_s_slope"] >= 0 and l > row["ma_m"]:
+                if hard_sl:
+                    pnl = -pos["atr"] * 2.5 / pip; closed = True
+                elif re_up_exp:
                     pnl = (pos["entry"] - c) / pip; closed = True
-                elif mode in ["1_MA_CROSS", "2_BE_CROSS"] and row["ma_s"] > row["ma_m"] and c < pos["entry"]:
+                elif tp_hit and c < pos["entry"]:
                     pnl = (pos["entry"] - c) / pip; closed = True
-                elif mode == "3_EMA20_BREAK" and c <= pos["entry"] - atr0 * 1.5 and c > row["ma_s"]:
-                    pnl = (pos["entry"] - c) / pip; closed = True
-                elif mode == "4_MACD_PEAK" and c <= pos["entry"] - atr0 * 1.5 and row["macd_hist"] > prev["macd_hist"]:
-                    pnl = (pos["entry"] - c) / pip; closed = True
-                elif mode == "5_FIXED_TP" and l <= pos["entry"] - atr0 * 6.25:
-                    pnl = (atr0 * 6.25) / pip; closed = True
 
             if closed:
                 if pnl > 0: gp += pnl; wins += 1
@@ -108,53 +117,35 @@ def sim_tp_mode(df, pip, spread, signals, mode):
 
         if pos is None and signals[i] != 0:
             ent = (c + spread * pip) if signals[i] == 1 else c
-            pos = {"side": "BUY" if signals[i] == 1 else "SELL", "entry": ent, "atr": row["atr"], "be_active": False}
+            pos = {"side": "BUY" if signals[i] == 1 else "SELL", "entry": ent, "atr": row["atr"]}
 
     tot = wins + losses
     pf = (gp / gl) if gl > 0 else 99.9
     return {"純pips": gp - gl, "PF": pf, "勝率": (wins/tot*100) if tot else 0, "回数": tot, "最大DD": max_dd}
 
 if __name__ == "__main__":
-    print("5大・利確トリガー 一括比較スキャン中（厳選7ペア合計）...")
-    data = {t: fetch_h1(t) for t in PAIRS}
-    sigs = {t: get_signals(data[t]) for t in PAIRS if not data[t].empty}
+    print("BBエクスパンション->スクイーズ->MA傾き転換 スキャン中...")
+    rows = []
+    for t in PAIRS:
+        df = fetch_bb_data(t)
+        if df.empty:
+            continue
+        pip = get_pip(t)
+        sp = 1.2 if "JPY" in t else 1.5
+        sig = get_bb_squeeze_signals(df, pip)
+        p_name = t.replace("=X", "")
 
-    modes = [
-        ("1_MA_CROSS", "①現行：短期/中期MAクロス"),
-        ("2_BE_CROSS", "②建値移動＋MAクロス"),
-        ("3_EMA20_BREAK", "③短期EMA20実体割れ"),
-        ("4_MACD_PEAK", "④MACDヒストグラム反転"),
-        ("5_FIXED_TP", "⑤固定RR(1:2.5)指値"),
-    ]
+        r1 = run_bb_sim(df, pip, sp, sig, tp_mode="MID_MA")
+        rows.append({"利確型": "①中期MA到達で利確(原型)", "ペア": p_name, **r1})
 
-    summary = []
-    for m_code, m_label in modes:
-        tot_pips, tot_gp_proxy, tot_gl_proxy, tot_tr, worst_dd, wr_list = 0.0, 0.0, 0.0, 0, 0.0, []
-        for t in PAIRS:
-            if data[t].empty: continue
-            sp = 1.2 if "JPY" in t else 1.5
-            r = sim_tp_mode(data[t], get_pip(t), sp, sigs[t], m_code)
-            tot_pips += r["純pips"]
-            tot_tr += r["回数"]
-            wr_list.append(r["勝率"])
-            if r["最大DD"] < worst_dd: worst_dd = r["最大DD"]
-            # 概算PF集計
-            if r["純pips"] > 0: tot_gp_proxy += r["純pips"]
-            else: tot_gl_proxy += abs(r["純pips"])
+        r2 = run_bb_sim(df, pip, sp, sig, tp_mode="BB_OPP")
+        rows.append({"利確型": "②反対側BB(±2σ)まで伸ばし", "ペア": p_name, **r2})
 
-        summary.append({
-            "利確トリガー": m_label,
-            "7ペア合計純pips": tot_pips,
-            "平均勝率": np.mean(wr_list),
-            "総回数": tot_tr,
-            "ワーストDD": worst_dd
-        })
-
-    df_sum = pd.DataFrame(summary).sort_values("7ペア合計純pips", ascending=False)
-    print("\n=== 【5大・利確トリガー 7ペア合計パフォーマンス比較（730日）】 ===")
-    print(df_sum.to_string(index=False, formatters={
-        "7ペア合計純pips": "{:+,.1f}pips".format,
-        "平均勝率": "{:.1f}%".format,
-        "ワーストDD": "{:+,.1f}pips".format
+    out = pd.DataFrame(rows).sort_values("PF", ascending=False)
+    print("\n=== 【BBスクイーズ＆MA傾き転換 検証結果（730日）】 ===")
+    print(out.to_string(index=False, formatters={
+        "純pips": "{:+,.1f}".format,
+        "PF": "{:.2f}".format,
+        "勝率": "{:.1f}%".format,
+        "最大DD": "{:+,.1f}".format
     }))
-
